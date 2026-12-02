@@ -1,0 +1,8 @@
+Hi {{ display_name }},
+
+Use this one-time code to confirm your identity (requested from {{ remote_ip }}):
+
+    {{ code }}
+
+The code expires in {{ lifespan }}.
+If this wasn't you, revoke the code: {{ revoke_link }}

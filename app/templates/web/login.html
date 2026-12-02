@@ -1,0 +1,29 @@
+{% extends "web/_layout.html" %}
+{% block title %}Sign in{% endblock %}
+{% block content %}
+<form method="post" action="/login" class="form" autocomplete="on">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="rd" value="{{ target }}">
+  <input type="hidden" name="rm" value="{{ target_method }}">
+  <label>Username
+    <input name="username" value="{{ username|default('') }}" autocomplete="username webauthn" required autofocus>
+  </label>
+  <label>Password
+    <input name="password" type="password" autocomplete="current-password" required>
+  </label>
+  {% if remember_me %}
+  <label class="check"><input type="checkbox" name="keep_me_logged_in" value="true"> Remember me</label>
+  {% endif %}
+  <button type="submit" class="primary">Sign in</button>
+</form>
+{% if passkey_login %}
+<div class="divider"><span>or</span></div>
+<button type="button" class="secondary" id="passkey-login"
+        data-target="{{ target }}">Sign in with a passkey</button>
+<p class="status" id="passkey-status" aria-live="polite"></p>
+{% endif %}
+{% if password_reset_enabled %}
+<p class="links"><a href="/reset-password/start">Reset password?</a></p>
+{% endif %}
+{% endblock %}
+{% block scripts %}{% if passkey_login %}<script src="/static/portal.js" defer></script>{% endif %}{% endblock %}

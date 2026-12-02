@@ -1,0 +1,77 @@
+[project]
+name = "authelia-py"
+version = "0.1.0"
+description = "Python port of Authelia: SSO portal, forward-auth server, 2FA and OpenID Connect provider."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "jinja2>=3.1",
+    "python-multipart>=0.0.18",
+    "pydantic>=2.10",
+    "pydantic-settings[yaml]>=2.7",
+    "email-validator>=2.2",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "aiomysql>=0.2",
+    "alembic>=1.14",
+    "redis[hiredis]>=5.2",
+    "httpx>=0.28",
+    "argon2-cffi>=23.1",
+    "bcrypt>=4.2",
+    "cryptography>=44",
+    "joserfc>=1.0",
+    "pyotp>=2.9",
+    "segno>=1.6",
+    "webauthn>=2.4",
+    "duo-client>=5.3",
+    "ldap3>=2.9",
+    "aiosmtplib>=3.0",
+    "zxcvbn>=4.4",
+    "typer>=0.15",
+    "gunicorn>=23.0",
+    "uvicorn-worker>=0.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "fakeredis>=2.26",
+    "aiosqlite>=0.20",
+    "ruff>=0.8",
+]
+sqlite = ["aiosqlite>=0.20"]
+postgres = ["asyncpg>=0.30"]
+memory = ["fakeredis>=2.26"]
+sentry = ["sentry-sdk[fastapi]>=2.19"]
+aws = ["boto3>=1.35"]
+
+[project.scripts]
+authelia-py = "app.entrypoints.cli.main:main"
+authelia-py-cleanup = "app.entrypoints.cli.cleanup:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+# 포맷터 폭 88, E501(lint)은 100까지 허용 (wanted-iam 과 동일 규칙)
+line-length = 88
+target-version = "py314"
+extend-exclude = ["migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.pycodestyle]
+max-line-length = 100

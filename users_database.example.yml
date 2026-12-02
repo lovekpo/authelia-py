@@ -1,0 +1,14 @@
+# File authentication backend. Generate hashes with:
+#   uv run authelia-py crypto hash --password 'secret'
+users:
+  john:
+    displayname: John Doe
+    # password: "password" (argon2id) — CHANGE ME
+    password: "$argon2id$v=19$m=65536,t=3,p=4$xUNEoYdB7bXMiRH67xavWw$u/xDh73ArTLgCmaEHCL/kjY3j9O+1VZtrkgFDtN5Dpw"
+    email: john@example.com
+    groups: [admins, dev]
+  harry:
+    displayname: Harry Potter
+    password: "$argon2id$v=19$m=65536,t=3,p=4$xUNEoYdB7bXMiRH67xavWw$u/xDh73ArTLgCmaEHCL/kjY3j9O+1VZtrkgFDtN5Dpw"
+    email: harry@example.com
+    groups: [dev]

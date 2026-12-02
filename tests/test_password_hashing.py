@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+import pytest
+
+from app.domain.user.services.password_hashing import (
+    UnsupportedHashError,
+    hash_password,
+    verify_password,
+    verify_secret,
+)
+from app.domain.user.services.password_policy import (
+    PasswordPolicyError,
+    PasswordPolicyService,
+)
+from app.infrastructure.config import PasswordHashingConfig, PasswordPolicyConfig
+
+
+@pytest.mark.parametrize("algorithm", ["argon2", "bcrypt", "pbkdf2", "scrypt"])
+def test_round_trip(algorithm: str) -> None:
+    config = PasswordHashingConfig(
+        algorithm=algorithm,  # type: ignore[arg-type]
+        argon2_time_cost=1,
+        argon2_memory_cost=8192,
+        bcrypt_cost=10,
+        pbkdf2_iterations=1000,
+    )
+    encoded = hash_password("correct horse", config)
+    assert verify_password("correct horse", encoded)
+    assert not verify_password("wrong horse", encoded)
+
+
+def test_pbkdf2_adapted_base64_layout() -> None:
+    """``$pbkdf2-sha512$<rounds>$<salt>$<digest>`` with passlib's adapted base64
+    (standard alphabet, ``+`` → ``.``, no padding), built independently here."""
+    import base64
+    import hashlib
+
+    salt = bytes(range(16))
+    digest = hashlib.pbkdf2_hmac("sha512", b"password", salt, 1000)
+
+    def ab64(data: bytes) -> str:
+        return base64.b64encode(data).decode().rstrip("=").replace("+", ".")
+
+    encoded = f"$pbkdf2-sha512$1000${ab64(salt)}${ab64(digest)}"
+    assert verify_password("password", encoded)
+    assert not verify_password("Password", encoded)
+
+
+def test_unknown_scheme() -> None:
+    with pytest.raises(UnsupportedHashError):
+        verify_password("x", "$md5$abc")
+    with pytest.raises(UnsupportedHashError):
+        verify_password("x", "plain")
+
+
+def test_verify_secret_plain_and_hashed() -> None:
+    assert verify_secret("s3cret", "s3cret")
+    assert not verify_secret("s3cret", "other")
+    assert verify_secret("s3cret", "$plaintext$s3cret")
+
+
+def test_standard_policy() -> None:
+    policy = PasswordPolicyService(
+        PasswordPolicyConfig.model_validate(
+            {"standard": {"enabled": True, "min_length": 10, "require_number": True}}
+        )
+    )
+    policy.validate("abcdefghij1")
+    with pytest.raises(PasswordPolicyError):
+        policy.validate("short1")
+    with pytest.raises(PasswordPolicyError):
+        policy.validate("abcdefghijk")
+
+
+def test_zxcvbn_policy() -> None:
+    policy = PasswordPolicyService(
+        PasswordPolicyConfig.model_validate(
+            {"zxcvbn": {"enabled": True, "min_score": 3}}
+        )
+    )
+    policy.validate("correct-horse-battery-staple-91")
+    with pytest.raises(PasswordPolicyError):
+        policy.validate("password")

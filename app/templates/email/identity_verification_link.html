@@ -1,0 +1,7 @@
+{% extends "email/_layout.html" %}
+{% block content %}
+<p>A password reset was requested for your account from <strong>{{ remote_ip }}</strong>.</p>
+<p style="margin:24px 0"><a href="{{ link }}" style="background:#1976d2;color:#fff;padding:12px 20px;border-radius:6px;text-decoration:none">Reset password</a></p>
+<p>This link expires in {{ lifespan }} and can be used once.</p>
+<p>If this wasn't you, <a href="{{ revoke_link }}">revoke the link</a>.</p>
+{% endblock %}

@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Env / secrets
+.env
+.env.local
+config.yml
+users_database.yml
+*.pem
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# DB / build artifacts / dev notifier output
+*.db
+*.sqlite3
+notification.txt
+dist/
+build/

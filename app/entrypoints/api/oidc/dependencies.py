@@ -1,0 +1,101 @@
+"""Composition root for the OIDC provider (extends app.entrypoints.api.dependencies)."""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import Depends, Request
+
+from app.domain.oidc.repositories.oidc_repository import OIDCRepository
+from app.domain.oidc.services.authorize_service import AuthorizeService
+from app.domain.oidc.services.clients import ClientRegistry
+from app.domain.oidc.services.keys import KeyManager
+from app.domain.oidc.services.token_service import TokenService
+from app.entrypoints.api.dependencies import (
+    CookieResolverDep,
+    DBSession,
+    UserServiceDep,
+    forwarded_host,
+    forwarded_proto,
+)
+from app.infrastructure.config import OIDCConfig, settings
+from app.infrastructure.exceptions import NotFoundError
+
+# Keyed by the config object so an ephemeral development key stays stable per process.
+_key_managers: dict[int, KeyManager] = {}
+
+
+def require_oidc() -> OIDCConfig:
+    """Every OIDC route 404s when no provider is configured."""
+    if settings.oidc is None:
+        raise NotFoundError
+    return settings.oidc
+
+
+OIDCConfigDep = Annotated[OIDCConfig, Depends(require_oidc)]
+
+
+def get_key_manager(config: OIDCConfigDep) -> KeyManager:
+    manager = _key_managers.get(id(config))
+    if manager is None:
+        manager = KeyManager.from_config(
+            config, allow_ephemeral=settings.app_env != "production"
+        )
+        _key_managers[id(config)] = manager
+    return manager
+
+
+def get_client_registry(config: OIDCConfigDep) -> ClientRegistry:
+    return ClientRegistry(config)
+
+
+def get_issuer(request: Request, resolver: CookieResolverDep) -> str:
+    """The issuer is the portal URL of the cookie domain serving this host."""
+    host = forwarded_host(request)
+    cookie = resolver.for_host(host)
+    if cookie is not None:
+        return cookie.authelia_url
+    return f"{forwarded_proto(request)}://{host}"
+
+
+KeyManagerDep = Annotated[KeyManager, Depends(get_key_manager)]
+ClientRegistryDep = Annotated[ClientRegistry, Depends(get_client_registry)]
+Issuer = Annotated[str, Depends(get_issuer)]
+
+
+def get_authorize_service(
+    session: DBSession,
+    config: OIDCConfigDep,
+    registry: ClientRegistryDep,
+    issuer: Issuer,
+) -> AuthorizeService:
+    return AuthorizeService(
+        OIDCRepository(session),
+        registry,
+        config,
+        issuer=issuer,
+        hmac_secret=settings.oidc_hmac_secret.get_secret_value(),
+    )
+
+
+def get_token_service(
+    session: DBSession,
+    config: OIDCConfigDep,
+    registry: ClientRegistryDep,
+    keys: KeyManagerDep,
+    users: UserServiceDep,
+    issuer: Issuer,
+) -> TokenService:
+    return TokenService(
+        OIDCRepository(session),
+        registry,
+        keys,
+        users,
+        config,
+        issuer=issuer,
+        hmac_secret=settings.oidc_hmac_secret.get_secret_value(),
+    )
+
+
+AuthorizeServiceDep = Annotated[AuthorizeService, Depends(get_authorize_service)]
+TokenServiceDep = Annotated[TokenService, Depends(get_token_service)]

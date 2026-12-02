@@ -1,0 +1,89 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Overview
+
+authelia-py는 [Authelia](https://github.com/authelia/authelia)(Go)의 기능을 Python 3.14로 다시 구현한
+SSO 인증 포털이다. 코드 복사가 아니라 **기능 이식**이며, 메시지·데이터·DB 구조는 Python 방식으로 새로 설계했다.
+
+- 리버스 프록시(Traefik/Caddy/NGINX/Envoy)용 **forward-auth** 인가 서버
+- 1차 인증(파일 YAML / LDAP), 2차 인증(TOTP · WebAuthn/패스키 · Duo Push)
+- 접근 제어 규칙(domain/regex/resources/methods/networks/subject), 세션(Redis), 브루트포스 규제
+- 이메일 링크 비밀번호 재설정, 이메일 OTC 세션 상승(elevation), 비밀번호 변경
+- OpenID Connect 1.0 / OAuth 2.0 프로바이더(인가 코드+PKCE, refresh, client_credentials,
+  introspection, revocation, userinfo, discovery/JWKS, consent)
+- Jinja2 서버 렌더링 포털(`app/templates/web`) + 이메일 템플릿(`app/templates/email`)
+
+## Commands
+
+```bash
+uv sync --extra dev                  # 의존성 설치 (Python 3.14 — .python-version)
+uv run authelia-py serve --reload    # 로컬 실행 (:9091, /api/docs Swagger)
+uv run pytest                        # 전체 테스트 (in-memory sqlite + fakeredis)
+uv run pytest tests/test_authz.py::test_basic_auth   # 단일 테스트
+uv run ruff check .                  # 린트 (반드시 통과)
+uv run ruff format .                 # 포맷 (폭 88; E501만 100까지 허용)
+
+uv run authelia-py validate-config   # CONFIG_FILE + env 검증
+uv run authelia-py storage migrate   # alembic upgrade head (MYSQL_URL)
+uv run authelia-py storage cleanup   # 만료 토큰/코드·오래된 인증 로그 정리 (cron 워커)
+uv run authelia-py crypto hash       # 사용자 비밀번호 / OIDC client secret 해시
+uv run authelia-py crypto rsa --output oidc.pem      # OIDC 서명키
+uv run alembic revision --autogenerate -m "..."      # MySQL 없으면 MYSQL_URL=sqlite+aiosqlite:///./_x.db
+docker build -t authelia-py .
+```
+
+## Architecture
+
+`python-backend-architecture` 청사진(3-layer, async-first)과 wanted-iam 구성을 따른다.
+
+```
+entrypoints(controller) →  domain.services  →  domain.repositories  →  infrastructure(ORM)
+   *RequestSchema (in)         domain *Schema        domain *Schema            ORM 모델
+   *ResponseSchema (out)     ← domain *Schema      ← domain *Schema         (ORM은 여기서만)
+```
+
+- `app/infrastructure/` — `config`(pydantic-settings: env > SSM > YAML > .env), `database`(async
+  SQLAlchemy, MySQL 기본), `redis`(`memory://` = fakeredis), `exceptions`(도메인 예외 + HTTP 매핑),
+  `orm_registry`(모델 자동 탐색), `crypto`(AES-GCM, 토큰 digest), `templating`(Jinja2), `clock`
+- `app/domain/<feature>/{schemas,repositories(/models),services}` — 피처:
+  `user`(백엔드·해싱·정책), `regulation`, `session`, `authorization`(규칙 엔진 + forward-auth 판정),
+  `authentication`(1FA 오케스트레이션), `preference`, `identity`(재설정 링크·elevation 코드),
+  `notification`(SMTP/파일 + Jinja 메일), `totp`, `webauthn`, `duo`, `oidc`
+- `app/entrypoints/api/` — `dependencies.py`(조립 루트), `session_cookie.py`(쿠키·리다이렉트),
+  `health.py`, `v1/{router,endpoints,schemas}`(JSON API, `/api/v1`), `oidc/`(OIDC 엔드포인트)
+- `app/entrypoints/web/` — Jinja2 포털 페이지(`router.py`), CSRF(`rendering.py`)
+- `app/entrypoints/cli/` — typer CLI(`main.py`), 정리 워커(`cleanup.py`)
+
+### 핵심 흐름
+
+- **forward-auth** (`v1/endpoints/authz.py`): 대상 URL(X-Forwarded-* / X-Original-URL / Envoy 경로) →
+  대상 도메인의 쿠키 설정으로 세션 로드(`load_active_session`) 또는 `Proxy-Authorization: Basic` →
+  `AuthzService.decide`(규칙 정책 × 인증 레벨) → 200(+Remote-* 헤더) / 302·303·401(포털로) / 403.
+- **규칙 엔진** (`authorization/services/authorizer.py`): 첫 매칭 규칙 승. 익명 사용자에게 subject
+  기반 규칙(또는 `{user}`/`{group}` 플레이스홀더)이 걸리면 `one_factor`를 반환해 로그인을 먼저 요구.
+- **세션** (`session/services/session_service.py`): Redis에 세션 ID의 SHA-256 digest 키로 저장.
+  권한 변경(1FA/2FA)마다 ID 재발급(fixation 방지), 비활성 타임아웃, remember-me, 사용자 정보 주기 갱신.
+- **규제** (`regulation/services/regulation_service.py`): 최근 `max_retries`번이 모두 실패이고
+  `find_time` 내면 `ban_time` 동안 차단. 실패 응답은 사유와 무관하게 동일(401) + 최소 지연 패딩.
+- **elevation** (`identity/services/elevation_service.py`): 2FA 장치 등록/삭제·비밀번호 변경 전
+  이메일 OTC로 세션 상승. 엔드포인트는 `ElevatedSession` 의존성으로 강제.
+
+### 규약 / 주의점
+
+- ORM 모델은 `domain/{feature}/repositories/models/` — `orm_registry`가 자동 import. 새 모델은 Alembic 리비전 필수.
+- 레포지토리가 트랜잭션을 소유(commit/rollback)하고 DB 오류는 `StorageError`로 변환. 서비스·엔드포인트는
+  `AsyncSession`/`SQLAlchemyError`를 모른다. 계층 규칙은 `tests/test_architecture.py`가 강제.
+- 엔드포인트는 파싱 → 서비스 호출 → `*ResponseSchema` 반환. 에러는 `infrastructure/exceptions.py`
+  예외로 raise. forward-auth/OIDC/HTML 페이지는 자체 응답 규격이라 로컬에서 변환한다.
+- 인증 실패 사유(미존재/불일치/차단/비활성)는 응답으로 구분하지 않는다 — 로그에만.
+- X-Forwarded-* 헤더는 `server.trusted_proxies` 피어에서 온 경우에만 신뢰(`dependencies.client_ip`).
+- HTML 폼 POST는 double-submit CSRF(`web/rendering.py`). JSON API는 JSON 본문 + SameSite 쿠키에 의존.
+- MySQL 전용 SQL이 필요하면 SQLite 번역은 `tests/sqlite_compat.py`에만 추가(앱 코드 dialect 분기 금지).
+
+## 작업 규칙
+
+- 새 기능/수정 후 `uv run pytest`와 `uv run ruff check .`를 통과시키고 `uv run ruff format .`으로 포맷한다.
+- 설정 필드를 바꾸면 `config.example.yml`, `.env.example`, `README.md`를 함께 갱신한다.
+- 커밋·푸시는 사용자가 요청할 때만 한다.

@@ -1,0 +1,26 @@
+{% extends "web/_layout.html" %}
+{% block title %}Consent Request{% endblock %}
+{% block content %}
+<p class="lead">Hi {{ username }}, <strong>{{ consent.client_name }}</strong> is requesting access to your account.</p>
+<form method="post" action="/consent" class="stack">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="id" value="{{ consent.challenge_id }}">
+  {% if consent.scopes %}
+  <ul class="scopes">
+    {% for scope in consent.scopes %}
+    <li><strong>{{ scope }}</strong><span>{{ scope_descriptions.get(scope, "Access to " ~ scope) }}</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if consent.audience %}
+  <p class="hint">Audience: {{ consent.audience | join(", ") }}</p>
+  {% endif %}
+  {% if consent.can_remember %}
+  <label class="checkbox"><input type="checkbox" name="remember" value="on"> Remember this consent{% if consent.remember_for_seconds %} for {{ (consent.remember_for_seconds // 86400) or 1 }} day(s){% endif %}</label>
+  {% endif %}
+  <div class="actions">
+    <button type="submit" name="decision" value="reject" class="button secondary">Deny</button>
+    <button type="submit" name="decision" value="accept" class="button primary">Accept</button>
+  </div>
+</form>
+{% endblock %}

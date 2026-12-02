@@ -1,0 +1,735 @@
+"""Application settings: the single source of truth for every configurable value.
+
+Source priority (first wins)::
+
+    init kwargs > environment > SSM Parameter Store > YAML config file > .env > defaults
+
+Infrastructure values (``MYSQL_URL``, ``REDIS_URL``, ``STORAGE_ENCRYPTION_KEY`` …) are
+flat fields, so they can be supplied per environment from env vars or SSM SecureStrings.
+
+Feature configuration (access control rules, session cookies, OIDC clients …) is nested and normally
+lives in a YAML file shaped like Authelia's ``configuration.yml`` (not byte-compatible with it). Its
+path comes from ``CONFIG_FILE`` (default ``config.yml``). Nested values can still be overridden from
+the environment with ``__`` as the delimiter, e.g. ``SESSION__INACTIVITY=10m``.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import os
+import re
+from datetime import timedelta
+from enum import StrEnum
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from dotenv import dotenv_values
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
+from pydantic_settings import (
+    BaseSettings,
+    EnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    YamlConfigSettingsSource,
+)
+from pydantic_settings.sources.providers.env import parse_env_vars
+
+logger = logging.getLogger(__name__)
+
+CONFIG_FILE_ENV = "CONFIG_FILE"
+SSM_PARAMETER_PATH_ENV = "SSM_PARAMETER_PATH"
+
+# --------------------------------------------------------------------------------------
+# Durations: accept Authelia-style strings ("1h30m", "5 minutes", "2d"), plain seconds, or ISO-8601.
+# --------------------------------------------------------------------------------------
+
+_DURATION_UNITS = {
+    "s": 1, "sec": 1, "second": 1, "seconds": 1,
+    "m": 60, "min": 60, "minute": 60, "minutes": 60,
+    "h": 3600, "hour": 3600, "hours": 3600,
+    "d": 86400, "day": 86400, "days": 86400,
+    "w": 604800, "week": 604800, "weeks": 604800,
+    "mo": 2592000, "month": 2592000, "months": 2592000,
+    "y": 31536000, "year": 31536000, "years": 31536000,
+}  # fmt: skip
+_DURATION_PART = re.compile(r"(\d+)\s*([a-z]+)")
+
+
+def parse_duration(value: Any) -> Any:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return timedelta(seconds=value)
+    if not isinstance(value, str):
+        return value
+    # Authelia uses a capital "M" for months; normalise it before lower-casing.
+    text = re.sub(r"(\d)\s*M\b", r"\1mo", value.strip()).lower()
+    if text.isdigit():
+        return timedelta(seconds=int(text))
+    if text.startswith("p"):  # ISO-8601 → let pydantic handle it
+        return value
+    parts = _DURATION_PART.findall(text)
+    if not parts or _DURATION_PART.sub("", text).strip():
+        raise ValueError(f"invalid duration {value!r}")
+    total = 0
+    for amount, unit in parts:
+        if unit not in _DURATION_UNITS:
+            raise ValueError(f"invalid duration unit {unit!r} in {value!r}")
+        total += int(amount) * _DURATION_UNITS[unit]
+    return timedelta(seconds=total)
+
+
+type Duration = Annotated[timedelta, BeforeValidator(parse_duration)]
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+# --------------------------------------------------------------------------------------
+# Sections
+# --------------------------------------------------------------------------------------
+
+
+class ServerConfig(_Section):
+    host: str = "0.0.0.0"
+    port: int = Field(default=9091, gt=0, lt=65536)
+    # Networks whose X-Forwarded-* headers are trusted (the reverse proxies).
+    trusted_proxies: list[str] = [
+        "127.0.0.1/32",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ]
+
+
+class LogConfig(_Section):
+    level: Literal["debug", "info", "warning", "error"] = "info"
+
+
+class TOTPConfig(_Section):
+    disable: bool = False
+    issuer: str = "Authelia"
+    algorithm: Literal["SHA1", "SHA256", "SHA512"] = "SHA1"
+    digits: Literal[6, 8] = 6
+    period: int = Field(default=30, ge=15)
+    skew: int = Field(default=1, ge=0, le=2)
+    secret_size: int = Field(default=32, ge=20)
+
+
+class WebAuthnConfig(_Section):
+    disable: bool = False
+    enable_passkey_login: bool = False
+    display_name: str = "Authelia"
+    attestation_conveyance_preference: Literal["none", "indirect", "direct"] = (
+        "indirect"
+    )
+    user_verification: Literal["discouraged", "preferred", "required"] = "preferred"
+    timeout: Duration = timedelta(seconds=60)
+
+
+class DuoConfig(_Section):
+    disable: bool = False
+    hostname: str = ""
+    integration_key: str = ""
+    secret_key: SecretStr = SecretStr("")
+    enable_self_enrollment: bool = False
+
+    @property
+    def enabled(self) -> bool:
+        return not self.disable and bool(self.hostname and self.integration_key)
+
+
+class PasswordHashingConfig(_Section):
+    algorithm: Literal["argon2", "bcrypt", "pbkdf2", "scrypt"] = "argon2"
+    argon2_time_cost: int = 3
+    argon2_memory_cost: int = 65536
+    argon2_parallelism: int = 4
+    bcrypt_cost: int = Field(default=12, ge=10, le=31)
+    pbkdf2_iterations: int = 310000
+
+
+class FileBackendConfig(_Section):
+    path: Path = Path("users_database.yml")
+    password: PasswordHashingConfig = PasswordHashingConfig()
+    search_email: bool = False
+    search_case_insensitive: bool = False
+
+
+class LDAPAttributesConfig(_Section):
+    username: str = "uid"
+    display_name: str = "displayName"
+    mail: str = "mail"
+    member_of: str = "memberOf"
+    group_name: str = "cn"
+    distinguished_name: str = "distinguishedName"
+
+
+class LDAPConfig(_Section):
+    address: str = "ldap://127.0.0.1:389"
+    implementation: Literal[
+        "custom", "activedirectory", "freeipa", "lldap", "glauth"
+    ] = "custom"
+    timeout: Duration = timedelta(seconds=5)
+    start_tls: bool = False
+    tls_skip_verify: bool = False
+    base_dn: str = ""
+    additional_users_dn: str = "ou=users"
+    users_filter: str = "(&({username_attribute}={input})(objectClass=person))"
+    additional_groups_dn: str = "ou=groups"
+    groups_filter: str = "(&(member={dn})(objectClass=groupOfNames))"
+    user: str = ""
+    password: SecretStr = SecretStr("")
+    attributes: LDAPAttributesConfig = LDAPAttributesConfig()
+
+
+class PasswordResetConfig(_Section):
+    disable: bool = False
+    custom_url: str = ""
+
+
+class PasswordChangeConfig(_Section):
+    disable: bool = False
+
+
+class AuthenticationBackendConfig(_Section):
+    password_reset: PasswordResetConfig = PasswordResetConfig()
+    password_change: PasswordChangeConfig = PasswordChangeConfig()
+    # How often a session's user details are re-read from the backend (0 = every request).
+    refresh_interval: Duration = timedelta(minutes=5)
+    file: FileBackendConfig | None = None
+    ldap: LDAPConfig | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one_backend(self) -> AuthenticationBackendConfig:
+        if self.file is not None and self.ldap is not None:
+            raise ValueError(
+                "authentication_backend: configure either 'file' or 'ldap', not both"
+            )
+        if self.file is None and self.ldap is None:
+            self.file = FileBackendConfig()
+        return self
+
+
+class StandardPasswordPolicy(_Section):
+    enabled: bool = False
+    min_length: int = Field(default=8, ge=1)
+    max_length: int = Field(default=0, ge=0)
+    require_uppercase: bool = False
+    require_lowercase: bool = False
+    require_number: bool = False
+    require_special: bool = False
+
+
+class ZxcvbnPasswordPolicy(_Section):
+    enabled: bool = False
+    min_score: int = Field(default=3, ge=0, le=4)
+
+
+class PasswordPolicyConfig(_Section):
+    standard: StandardPasswordPolicy = StandardPasswordPolicy()
+    zxcvbn: ZxcvbnPasswordPolicy = ZxcvbnPasswordPolicy()
+
+    @model_validator(mode="after")
+    def _one_policy(self) -> PasswordPolicyConfig:
+        if self.standard.enabled and self.zxcvbn.enabled:
+            raise ValueError(
+                "password_policy: only one of 'standard' or 'zxcvbn' may be enabled"
+            )
+        return self
+
+
+class Policy(StrEnum):
+    BYPASS = "bypass"
+    ONE_FACTOR = "one_factor"
+    TWO_FACTOR = "two_factor"
+    DENY = "deny"
+
+
+def _as_list(value: Any) -> Any:
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else value
+
+
+type StrList = Annotated[list[str], BeforeValidator(_as_list)]
+
+
+class AccessControlRuleConfig(_Section):
+    domain: StrList = []
+    domain_regex: StrList = []
+    policy: Policy
+    # Each entry is an AND-group; entries are OR-ed.
+    # e.g. "user:john", "group:admins", "oauth2:client:my-app"
+    subject: list[StrList] = []
+    networks: StrList = []
+    resources: StrList = []
+    methods: StrList = []
+
+    @field_validator("subject", mode="before")
+    @classmethod
+    def _normalise_subject(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [[value]]
+        return [[item] if isinstance(item, str) else item for item in value]
+
+    @field_validator("methods")
+    @classmethod
+    def _upper_methods(cls, value: list[str]) -> list[str]:
+        return [m.upper() for m in value]
+
+    @model_validator(mode="after")
+    def _requires_domain(self) -> AccessControlRuleConfig:
+        if not self.domain and not self.domain_regex:
+            raise ValueError("access_control rule requires 'domain' or 'domain_regex'")
+        if self.policy is Policy.BYPASS and self.subject:
+            raise ValueError(
+                "access_control rule with policy 'bypass' cannot have a 'subject'"
+            )
+        return self
+
+
+class AccessControlNetworkConfig(_Section):
+    name: str
+    networks: StrList
+
+
+class AccessControlConfig(_Section):
+    default_policy: Policy = Policy.DENY
+    networks: list[AccessControlNetworkConfig] = []
+    rules: list[AccessControlRuleConfig] = []
+
+
+class SessionCookieConfig(_Section):
+    domain: str
+    authelia_url: str
+    default_redirection_url: str = ""
+    name: str | None = None
+    same_site: Literal["lax", "strict", "none"] | None = None
+    expiration: Duration | None = None
+    inactivity: Duration | None = None
+    remember_me: Duration | None = None
+
+    @field_validator("domain")
+    @classmethod
+    def _strip_leading_dot(cls, value: str) -> str:
+        return value.lower().lstrip(".")
+
+
+class SessionConfig(_Section):
+    name: str = "authelia_session"
+    same_site: Literal["lax", "strict", "none"] = "lax"
+    expiration: Duration = timedelta(hours=1)
+    inactivity: Duration = timedelta(minutes=5)
+    # Negative timedelta disables "remember me".
+    remember_me: Duration = timedelta(days=30)
+    cookies: list[SessionCookieConfig] = []
+    key_prefix: str = "authelia"
+
+
+class RegulationConfig(_Section):
+    max_retries: int = Field(default=3, ge=0)  # 0 disables regulation
+    find_time: Duration = timedelta(minutes=2)
+    ban_time: Duration = timedelta(minutes=5)
+
+
+class FilesystemNotifierConfig(_Section):
+    filename: Path
+
+
+class SMTPNotifierConfig(_Section):
+    # smtp:// (STARTTLS if offered), submission:// (STARTTLS required), smtps:// (TLS)
+    address: str = "smtp://127.0.0.1:25"
+    timeout: Duration = timedelta(seconds=5)
+    username: str = ""
+    password: SecretStr = SecretStr("")
+    sender: str = "Authelia <admin@example.com>"
+    identifier: str = "localhost"
+    subject: str = "[Authelia] {title}"
+    startup_check_address: str = "test@authelia.com"
+    disable_require_tls: bool = False
+    tls_skip_verify: bool = False
+
+
+class NotifierConfig(_Section):
+    disable_startup_check: bool = False
+    filesystem: FilesystemNotifierConfig | None = None
+    smtp: SMTPNotifierConfig | None = None
+
+    @model_validator(mode="after")
+    def _one_notifier(self) -> NotifierConfig:
+        if self.filesystem is not None and self.smtp is not None:
+            raise ValueError(
+                "notifier: configure either 'filesystem' or 'smtp', not both"
+            )
+        if self.filesystem is None and self.smtp is None:
+            self.filesystem = FilesystemNotifierConfig(
+                filename=Path("notification.txt")
+            )
+        return self
+
+
+class ResetPasswordValidationConfig(_Section):
+    token_lifespan: Duration = timedelta(minutes=5)
+
+
+class ElevatedSessionConfig(_Section):
+    code_lifespan: Duration = timedelta(minutes=5)
+    elevation_lifespan: Duration = timedelta(minutes=10)
+    characters: int = Field(default=8, ge=6, le=20)
+    require_second_factor: bool = False
+    # Users who already completed 2FA in this session are considered elevated without an email code.
+    skip_second_factor: bool = False
+
+
+class IdentityValidationConfig(_Section):
+    reset_password: ResetPasswordValidationConfig = ResetPasswordValidationConfig()
+    elevated_session: ElevatedSessionConfig = ElevatedSessionConfig()
+
+
+class OIDCJWKConfig(_Section):
+    key_id: str = ""
+    algorithm: Literal["RS256", "ES256"] = "RS256"
+    key: SecretStr  # PEM encoded private key
+
+
+class OIDCLifespansConfig(_Section):
+    access_token: Duration = timedelta(hours=1)
+    authorize_code: Duration = timedelta(minutes=1)
+    id_token: Duration = timedelta(hours=1)
+    refresh_token: Duration = timedelta(minutes=90)
+
+
+ConsentMode = Literal["auto", "explicit", "implicit", "pre-configured"]
+GrantType = Literal["authorization_code", "refresh_token", "client_credentials"]
+TokenEndpointAuthMethod = Literal["client_secret_basic", "client_secret_post", "none"]
+
+
+class OIDCClientConfig(_Section):
+    client_id: str = Field(min_length=1)
+    client_name: str = ""
+    # Plain text or a hash from `authelia-py crypto hash` ($argon2id$…, $pbkdf2-sha512$…).
+    client_secret: SecretStr = SecretStr("")
+    public: bool = False
+    authorization_policy: Literal["one_factor", "two_factor"] = "two_factor"
+    consent_mode: ConsentMode = "auto"
+    pre_configured_consent_duration: Duration | None = None
+    redirect_uris: StrList = []
+    audience: StrList = []
+    scopes: StrList = ["openid", "groups", "profile", "email"]
+    grant_types: list[GrantType] = ["authorization_code"]
+    response_types: StrList = ["code"]
+    token_endpoint_auth_method: TokenEndpointAuthMethod | None = None
+    require_pkce: bool = False
+    pkce_challenge_method: Literal["", "S256", "plain"] = ""
+
+    @model_validator(mode="after")
+    def _validate(self) -> OIDCClientConfig:
+        if self.public:
+            if self.client_secret.get_secret_value():
+                raise ValueError(
+                    f"oidc client {self.client_id!r}: public clients must not have a secret"
+                )
+            if self.token_endpoint_auth_method not in (None, "none"):
+                raise ValueError(
+                    f"oidc client {self.client_id!r}: public clients must use 'none' auth"
+                )
+            self.token_endpoint_auth_method = "none"
+        else:
+            if not self.client_secret.get_secret_value():
+                raise ValueError(
+                    f"oidc client {self.client_id!r}: confidential clients require a secret"
+                )
+            if self.token_endpoint_auth_method in (None, "none"):
+                self.token_endpoint_auth_method = "client_secret_basic"
+        if "client_credentials" in self.grant_types and self.public:
+            raise ValueError(
+                f"oidc client {self.client_id!r}: client_credentials needs a confidential client"
+            )
+        if "authorization_code" in self.grant_types and not self.redirect_uris:
+            raise ValueError(
+                f"oidc client {self.client_id!r}: redirect_uris is required"
+            )
+        if self.consent_mode == "auto":
+            self.consent_mode = (
+                "pre-configured" if self.pre_configured_consent_duration else "explicit"
+            )
+        if (
+            self.consent_mode == "pre-configured"
+            and self.pre_configured_consent_duration is None
+        ):
+            self.pre_configured_consent_duration = timedelta(days=7)
+        return self
+
+
+class OIDCConfig(_Section):
+    issuer_private_keys: list[OIDCJWKConfig] = Field(default=[], alias="jwks")
+    lifespans: OIDCLifespansConfig = OIDCLifespansConfig()
+    enforce_pkce: Literal["public_clients_only", "always", "never"] = (
+        "public_clients_only"
+    )
+    enable_pkce_plain_challenge: bool = False
+    cors_allowed_origins: StrList = []
+    clients: list[OIDCClientConfig] = []
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    @model_validator(mode="after")
+    def _unique_clients(self) -> OIDCConfig:
+        ids = [c.client_id for c in self.clients]
+        if len(ids) != len(set(ids)):
+            raise ValueError("identity_providers.oidc: client_id values must be unique")
+        return self
+
+
+class IdentityProvidersConfig(_Section):
+    oidc: OIDCConfig | None = None
+
+
+# --------------------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------------------
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_nested_delimiter="__",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_ignore_empty=True,
+        extra="ignore",
+    )
+
+    app_env: Literal["development", "test", "production"] = "development"
+    debug: bool = False
+    ssm_parameter_path: str = ""
+    sentry_dsn: str = ""
+
+    # --- infrastructure (flat: env / SSM friendly) ---
+    mysql_url: str = "mysql+aiomysql://authelia:authelia@localhost:3306/authelia"
+    sqlalchemy_echo: bool = False
+    db_pool_size: int = Field(default=10, gt=0)
+    db_max_overflow: int = Field(default=20, ge=0)
+    # "memory://" uses an in-process fake (requires the `memory` extra) — dev only.
+    redis_url: str = "redis://localhost:6379/0"
+    # Encrypts TOTP secrets at rest. At least 20 characters; required in production.
+    storage_encryption_key: SecretStr = SecretStr("")
+    # Signs OIDC opaque tokens (HMAC). At least 32 characters when OIDC is enabled.
+    oidc_hmac_secret: SecretStr = SecretStr("")
+    theme: Literal["light", "dark", "auto"] = "auto"
+    default_2fa_method: Literal["", "totp", "webauthn", "mobile_push"] = ""
+
+    server: ServerConfig = ServerConfig()
+    log: LogConfig = LogConfig()
+    totp: TOTPConfig = TOTPConfig()
+    webauthn: WebAuthnConfig = WebAuthnConfig()
+    duo_api: DuoConfig = DuoConfig()
+    authentication_backend: AuthenticationBackendConfig = AuthenticationBackendConfig()
+    password_policy: PasswordPolicyConfig = PasswordPolicyConfig()
+    access_control: AccessControlConfig = AccessControlConfig()
+    session: SessionConfig = SessionConfig()
+    regulation: RegulationConfig = RegulationConfig()
+    notifier: NotifierConfig = NotifierConfig()
+    identity_validation: IdentityValidationConfig = IdentityValidationConfig()
+    identity_providers: IdentityProvidersConfig = IdentityProvidersConfig()
+
+    @model_validator(mode="after")
+    def _validate_cross_fields(self) -> Settings:
+        named = {n.name for n in self.access_control.networks}
+        for rule in self.access_control.rules:
+            for net in rule.networks:
+                if net not in named:
+                    try:
+                        ipaddress.ip_network(net, strict=False)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"access_control: unknown network {net!r}"
+                        ) from exc
+        key = self.storage_encryption_key.get_secret_value()
+        if key and len(key) < 20:
+            raise ValueError("storage_encryption_key must be at least 20 characters")
+        hmac_secret = self.oidc_hmac_secret.get_secret_value()
+        if self.oidc is not None and hmac_secret and len(hmac_secret) < 32:
+            raise ValueError("oidc_hmac_secret must be at least 32 characters")
+        if self.app_env == "production":
+            missing = []
+            if not key:
+                missing.append("STORAGE_ENCRYPTION_KEY")
+            if self.oidc is not None and not hmac_secret:
+                missing.append("OIDC_HMAC_SECRET")
+            if self.oidc is not None and not self.oidc.issuer_private_keys:
+                missing.append("identity_providers.oidc.jwks")
+            if not self.session.cookies:
+                missing.append("session.cookies")
+            if missing:
+                raise ValueError("required in production: " + ", ".join(missing))
+        for cookie in self.session.cookies:
+            if (
+                not cookie.authelia_url.startswith("https://")
+                and self.app_env == "production"
+            ):
+                raise ValueError(
+                    f"session.cookies[{cookie.domain}].authelia_url must use https"
+                )
+        return self
+
+    # ---- helpers
+
+    @property
+    def oidc(self) -> OIDCConfig | None:
+        return self.identity_providers.oidc
+
+    @property
+    def available_second_factor_methods(self) -> list[str]:
+        methods = []
+        if not self.totp.disable:
+            methods.append("totp")
+        if not self.webauthn.disable:
+            methods.append("webauthn")
+        if self.duo_api.enabled:
+            methods.append("mobile_push")
+        return methods
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        env_file = getattr(dotenv_settings, "env_file", None)
+        sources = (
+            init_settings,
+            env_settings,
+            SsmParameterStoreSource(settings_cls, env_file=env_file),
+            YamlConfigSettingsSource(settings_cls, yaml_file=config_file_path()),
+            dotenv_settings,
+            file_secret_settings,
+        )
+        _capture_field_sources(settings_cls, sources)
+        return sources
+
+
+def config_file_path() -> Path:
+    return Path(os.environ.get(CONFIG_FILE_ENV, "config.yml"))
+
+
+# --------------------------------------------------------------------------------------
+# SSM Parameter Store source (optional; silently skipped without boto3 / a configured path)
+# --------------------------------------------------------------------------------------
+
+_ssm_log_records: list[tuple[int, str]] = []
+
+
+@lru_cache(maxsize=8)
+def _load_ssm_parameters(path: str) -> tuple[tuple[str, str], ...]:
+    try:
+        import boto3
+    except ImportError:
+        _ssm_log_records.append(
+            (logging.WARNING, "[config] boto3 not installed; SSM source skipped")
+        )
+        return ()
+    try:
+        paginator = boto3.client("ssm").get_paginator("get_parameters_by_path")
+        collected: dict[str, str] = {}
+        for page in paginator.paginate(Path=path, Recursive=True, WithDecryption=True):
+            for param in page.get("Parameters", []):
+                collected[param["Name"].rsplit("/", 1)[-1]] = param["Value"]
+    except (
+        Exception
+    ) as exc:  # credentials/permissions → fall back to the file / defaults
+        _ssm_log_records.append((logging.WARNING, f"[config] SSM lookup failed: {exc}"))
+        return ()
+    _ssm_log_records.append(
+        (logging.INFO, f"[config] loaded {len(collected)} SSM parameters from {path}")
+    )
+    return tuple(collected.items())
+
+
+class SsmParameterStoreSource(EnvSettingsSource):
+    def __init__(self, settings_cls: type[BaseSettings], env_file: Any = None) -> None:
+        self._ssm_env_file = env_file
+        super().__init__(settings_cls)
+
+    def _resolve_ssm_path(self) -> str:
+        if value := os.environ.get(SSM_PARAMETER_PATH_ENV, "").strip():
+            return value
+        env_file = self._ssm_env_file
+        if not env_file:
+            return ""
+        candidates = env_file if isinstance(env_file, list | tuple) else [env_file]
+        for candidate in candidates:
+            values = dotenv_values(candidate, encoding="utf-8")
+            if value := (values.get(SSM_PARAMETER_PATH_ENV) or "").strip():
+                return value
+        return ""
+
+    def _load_env_vars(self) -> Any:
+        path = self._resolve_ssm_path()
+        if not path:
+            return {}
+        return parse_env_vars(
+            dict(_load_ssm_parameters(path)),
+            self.case_sensitive,
+            self.env_ignore_empty,
+            self.env_parse_none_str,
+        )
+
+
+# --------------------------------------------------------------------------------------
+# Per-field source logging (captured at import, replayed once logging is configured)
+# --------------------------------------------------------------------------------------
+
+_field_sources: dict[str, str] = {}
+_config_sources_logged = False
+
+
+def _capture_field_sources(
+    settings_cls: type[BaseSettings], sources: tuple[PydanticBaseSettingsSource, ...]
+) -> None:
+    _field_sources.clear()
+    provided: list[tuple[str, set[str]]] = []
+    for source in sources:
+        try:
+            keys = set(source().keys())
+        except Exception:
+            keys = set()
+        provided.append((type(source).__name__, keys))
+    for field in settings_cls.model_fields:
+        _field_sources[field] = next(
+            (name for name, keys in provided if field in keys), "default"
+        )
+
+
+def log_config_sources() -> None:
+    global _config_sources_logged
+    if _config_sources_logged:
+        return
+    _config_sources_logged = True
+    for level, msg in _ssm_log_records:
+        logger.log(level, msg)
+    logger.info(
+        "[config] file: %s (exists=%s)",
+        config_file_path(),
+        config_file_path().is_file(),
+    )
+    for field, source in _field_sources.items():
+        if source != "default":
+            logger.info("[config] %s ← %s", field, source)
+
+
+settings = Settings()

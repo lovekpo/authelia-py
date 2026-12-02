@@ -1,0 +1,44 @@
+{% extends "web/_layout.html" %}
+{% block title %}Second factor{% endblock %}
+{% block content %}
+<p class="lead">Hi {{ display_name }}, confirm it's you.</p>
+<div id="second-factor" data-target="{{ target }}" data-methods="{{ available_methods|join(',') }}">
+  <nav class="tabs" role="tablist">
+    {% if 'totp' in available_methods %}<button type="button" role="tab" data-method="totp">One-time password</button>{% endif %}
+    {% if 'webauthn' in available_methods %}<button type="button" role="tab" data-method="webauthn">Security key</button>{% endif %}
+    {% if 'mobile_push' in available_methods %}<button type="button" role="tab" data-method="mobile_push">Push notification</button>{% endif %}
+  </nav>
+
+  <section class="panel" data-panel="totp" hidden>
+    <form id="totp-form" class="form">
+      <label>Enter the code from your authenticator app
+        <input name="token" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,8}" maxlength="8" required>
+      </label>
+      <button type="submit" class="primary">Verify</button>
+    </form>
+    <p class="hint" data-unregistered hidden>You have not registered an authenticator app yet.
+      <a href="/settings">Register one</a>.</p>
+  </section>
+
+  <section class="panel" data-panel="webauthn" hidden>
+    <p>Insert or touch your security key, or use your device's passkey.</p>
+    <button type="button" class="primary" id="webauthn-start">Use security key</button>
+    <p class="hint" data-unregistered hidden>You have not registered a security key yet.
+      <a href="/settings">Register one</a>.</p>
+  </section>
+
+  <section class="panel" data-panel="mobile_push" hidden>
+    <p>A push notification will be sent to your Duo device.</p>
+    <label data-devices hidden>Device <select id="duo-device"></select></label>
+    <button type="button" class="primary" id="duo-start">Send push</button>
+    {% if duo_self_enrollment %}<p class="hint" data-enroll hidden><a id="duo-enroll" href="#" target="_blank" rel="noopener">Enroll a Duo device</a></p>{% endif %}
+  </section>
+
+  <p class="status" id="status" aria-live="polite"></p>
+</div>
+<form method="post" action="/logout" class="links">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="link">Sign out</button>
+</form>
+{% endblock %}
+{% block scripts %}<script src="/static/portal.js" defer></script>{% endblock %}

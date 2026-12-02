@@ -1,0 +1,10 @@
+Hi {{ display_name }},
+
+This is a notification about an important event on your account: {{ event }}.
+
+Time: {{ when }}
+{% for key, value in details.items() %}
+{{ key }}: {{ value }}
+{% endfor %}
+
+If you did not make this change, contact your administrator immediately.

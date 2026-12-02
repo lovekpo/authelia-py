@@ -1,0 +1,21 @@
+users:
+  john:
+    displayname: John Doe
+    password: "$argon2id$v=19$m=8192,t=1,p=1$C8w6/sXdkmpSDF/BjuYpBw$t1wQLyqJbQH2AuMHX+gtj5WCpG70mq+kmq4npQVAVHU"
+    email: john@example.com
+    groups: [admins, dev]
+  harry:
+    displayname: Harry Potter
+    password: "$argon2id$v=19$m=8192,t=1,p=1$C8w6/sXdkmpSDF/BjuYpBw$t1wQLyqJbQH2AuMHX+gtj5WCpG70mq+kmq4npQVAVHU"
+    email: harry@example.com
+    groups: [dev]
+  bob:
+    displayname: Bob Dylan
+    password: "$argon2id$v=19$m=8192,t=1,p=1$C8w6/sXdkmpSDF/BjuYpBw$t1wQLyqJbQH2AuMHX+gtj5WCpG70mq+kmq4npQVAVHU"
+    emails: [bob@example.com, bob.dylan@example.com]
+    groups: []
+  disabled:
+    disabled: true
+    displayname: Disabled User
+    password: "$argon2id$v=19$m=8192,t=1,p=1$C8w6/sXdkmpSDF/BjuYpBw$t1wQLyqJbQH2AuMHX+gtj5WCpG70mq+kmq4npQVAVHU"
+    email: disabled@example.com

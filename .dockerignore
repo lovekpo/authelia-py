@@ -1,0 +1,13 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+tests
+docs
+.env
+config.yml
+users_database.yml
+*.db
+notification.txt

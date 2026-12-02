@@ -1,0 +1,8 @@
+Hi {{ display_name }},
+
+A password reset was requested for your account from {{ remote_ip }}.
+
+Reset your password: {{ link }}
+
+This link expires in {{ lifespan }} and can be used once.
+If this wasn't you, revoke the link: {{ revoke_link }}

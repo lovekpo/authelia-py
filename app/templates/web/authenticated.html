@@ -1,0 +1,14 @@
+{% extends "web/_layout.html" %}
+{% block title %}Authenticated{% endblock %}
+{% block content %}
+<p class="lead">You are signed in as <strong>{{ display_name }}</strong>
+  ({{ "two factors" if level == 2 else "one factor" }}).</p>
+{% if level == 1 and available_methods %}
+<p><a class="button secondary" href="/2fa">Complete second factor</a></p>
+{% endif %}
+<p><a class="button secondary" href="/settings">Security settings</a></p>
+<form method="post" action="/logout">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="primary">Sign out</button>
+</form>
+{% endblock %}

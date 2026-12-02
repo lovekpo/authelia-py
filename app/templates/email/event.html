@@ -1,0 +1,11 @@
+{% extends "email/_layout.html" %}
+{% block content %}
+<p>This is a notification about an important event on your account: <strong>{{ event }}</strong>.</p>
+<table role="presentation" cellpadding="4" style="font-size:14px;margin:16px 0">
+  <tr><td style="color:#6b7280">Time</td><td>{{ when }}</td></tr>
+  {% for key, value in details.items() %}
+  <tr><td style="color:#6b7280">{{ key }}</td><td>{{ value }}</td></tr>
+  {% endfor %}
+</table>
+<p>If you did not make this change, contact your administrator immediately.</p>
+{% endblock %}

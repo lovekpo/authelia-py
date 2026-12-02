@@ -1,0 +1,63 @@
+:root {
+  --bg: #f4f5f7; --card: #ffffff; --text: #1f2933; --muted: #6b7280;
+  --primary: #1976d2; --primary-text: #ffffff; --border: #d8dde3;
+  --danger: #c62828; --ok: #2e7d32; --radius: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #121418; --card: #1c1f25; --text: #e6e8eb; --muted: #9aa3ad;
+    --primary: #64b5f6; --primary-text: #0b1520; --border: #333a44;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #121418; --card: #1c1f25; --text: #e6e8eb; --muted: #9aa3ad;
+  --primary: #64b5f6; --primary-text: #0b1520; --border: #333a44;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; padding: 24px 16px; background: var(--bg); color: var(--text);
+  font: 15px/1.5 -apple-system, "Segoe UI", Roboto, "Noto Sans KR", sans-serif; }
+.card { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 32px 28px; }
+.brand { display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--primary); }
+.brand h1 { margin: 0 0 16px; font-size: 22px; color: var(--text); }
+.lead { text-align: center; }
+.form { display: flex; flex-direction: column; gap: 14px; }
+.form.inline { flex-direction: row; align-items: center; }
+.form.inline input { flex: 1; }
+label { display: flex; flex-direction: column; gap: 6px; font-size: 14px; color: var(--muted); }
+label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+input, select { font: inherit; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--card); color: var(--text); }
+input:focus, select:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+button, .button { font: inherit; padding: 10px 16px; border-radius: var(--radius); border: 1px solid transparent;
+  cursor: pointer; text-decoration: none; display: inline-block; text-align: center; }
+button.primary, .button.primary { background: var(--primary); color: var(--primary-text); width: 100%; }
+button.secondary, .button.secondary { background: transparent; border-color: var(--primary); color: var(--primary); width: 100%; }
+button.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
+button.link { background: none; border: none; color: var(--primary); padding: 0; width: auto; }
+button:disabled { opacity: .6; cursor: progress; }
+.links { text-align: center; margin-top: 18px; font-size: 14px; }
+a { color: var(--primary); }
+.alert { padding: 10px 12px; border-radius: var(--radius); margin-bottom: 16px; font-size: 14px; }
+.alert-error { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+.alert-info { background: color-mix(in srgb, var(--primary) 12%, transparent); }
+.status { min-height: 1.5em; text-align: center; font-size: 14px; color: var(--muted); }
+.status.error { color: var(--danger); } .status.ok { color: var(--ok); }
+.divider { display: flex; align-items: center; gap: 8px; color: var(--muted); margin: 18px 0; font-size: 13px; }
+.divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
+.tabs { display: flex; gap: 6px; margin-bottom: 16px; flex-wrap: wrap; }
+.tabs button { flex: 1; background: transparent; border-color: var(--border); color: var(--text); font-size: 13px; }
+.tabs button[aria-selected="true"] { border-color: var(--primary); color: var(--primary); }
+.panel { display: flex; flex-direction: column; gap: 12px; }
+.hint { font-size: 13px; color: var(--muted); }
+.box { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
+.box h2 { font-size: 16px; margin: 0 0 8px; }
+.box button { margin-top: 6px; }
+.list { list-style: none; padding: 0; margin: 0 0 8px; }
+.list li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0;
+  border-bottom: 1px solid var(--border); font-size: 14px; }
+.list li button { width: auto; padding: 4px 10px; font-size: 13px; }
+.qr { display: flex; justify-content: center; } .qr img { width: 200px; height: 200px; background: #fff; padding: 8px; border-radius: var(--radius); }
+code { word-break: break-all; }
+.footer { margin-top: 16px; font-size: 12px; color: var(--muted); }
