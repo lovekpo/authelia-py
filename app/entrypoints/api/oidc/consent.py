@@ -9,7 +9,8 @@ from fastapi import APIRouter, Form, Query, Request, Response
 from fastapi.responses import RedirectResponse
 
 from app.entrypoints.api.dependencies import CurrentSession, SessionCookie
-from app.entrypoints.api.oidc.dependencies import AuthorizeServiceDep
+from app.entrypoints.api.oidc.dependencies import AuthorizeServiceDep, OIDCConfigDep
+from app.entrypoints.api.oidc.responses import deliver
 from app.entrypoints.api.session_cookie import portal_login_url
 from app.entrypoints.web.rendering import CSRFProtected, render
 from app.infrastructure.exceptions import ForbiddenError, NotFoundError
@@ -40,6 +41,7 @@ async def consent_page(
     session: CurrentSession,
     cookie: SessionCookie,
     service: AuthorizeServiceDep,
+    config: OIDCConfigDep,
     id: Annotated[str, Query(max_length=64)] = "",
 ) -> Response:
     if session.is_anonymous:
@@ -57,7 +59,14 @@ async def consent_page(
         {
             "consent": view,
             "username": session.display_name or session.username,
-            "scope_descriptions": SCOPE_DESCRIPTIONS,
+            "scope_descriptions": {
+                **SCOPE_DESCRIPTIONS,
+                **{
+                    name: scope.description
+                    for name, scope in config.scopes.items()
+                    if scope.description
+                },
+            },
         },
     )
 
@@ -85,4 +94,4 @@ async def consent_submit(
         return _error_page(request, exc, 404)
     except ForbiddenError as exc:
         return _error_page(request, exc, 403)
-    return RedirectResponse(target, status_code=303)
+    return deliver(request, target, status_code=303)

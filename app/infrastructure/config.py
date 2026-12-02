@@ -167,6 +167,12 @@ _DEFAULT_RATE_LIMIT_BUCKETS: dict[str, list[tuple[float, int]]] = {
     "openid_connect_userinfo": [(60, 30), (120, 40), (600, 50), (3600, 100)],
     "openid_connect_introspection": [(60, 30), (120, 40), (600, 50), (3600, 100)],
     "openid_connect_revocation": [(60, 30), (120, 40), (600, 50), (3600, 100)],
+    "openid_connect_pushed_authorization": [
+        (60, 30),
+        (120, 40),
+        (600, 50),
+        (3600, 100),
+    ],
 }
 
 
@@ -184,6 +190,9 @@ class RateLimitsConfig(_Section):
     openid_connect_userinfo: EndpointRateLimitConfig = EndpointRateLimitConfig()
     openid_connect_introspection: EndpointRateLimitConfig = EndpointRateLimitConfig()
     openid_connect_revocation: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    openid_connect_pushed_authorization: EndpointRateLimitConfig = (
+        EndpointRateLimitConfig()
+    )
 
     def get(self, name: str) -> EndpointRateLimitConfig:
         return getattr(self, name)
@@ -305,11 +314,44 @@ class PasswordHashingConfig(_Section):
     sha2crypt_iterations: int = Field(default=50000, ge=1000, le=999999999)
 
 
+class ExtraAttributeConfig(_Section):
+    """A user attribute beyond the standard ones (released as OIDC custom claims)."""
+
+    value_type: Literal["string", "integer", "boolean"] = "string"
+    multi_valued: bool = False
+
+
+# Standard user attribute names; extra attributes must not reuse them.
+STANDARD_USER_ATTRIBUTES = frozenset(
+    {"username", "display_name", "email", "emails", "groups"}
+)
+_ATTRIBUTE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+
+def _check_attribute_name(name: str, where: str) -> None:
+    if not _ATTRIBUTE_NAME.match(name):
+        raise ValueError(f"{where}: invalid attribute name {name!r}")
+    if name in STANDARD_USER_ATTRIBUTES:
+        raise ValueError(f"{where}: {name!r} is a standard attribute")
+
+
 class FileBackendConfig(_Section):
     path: Path = Path("users_database.yml")
     password: PasswordHashingConfig = PasswordHashingConfig()
     search_email: bool = False
     search_case_insensitive: bool = False
+    # Read from each user's `extra:` map in the users database.
+    extra_attributes: dict[str, ExtraAttributeConfig] = {}
+
+    @model_validator(mode="after")
+    def _validate_extra(self) -> FileBackendConfig:
+        for name in self.extra_attributes:
+            _check_attribute_name(name, "authentication_backend.file.extra_attributes")
+        return self
+
+
+class LDAPExtraAttributeConfig(ExtraAttributeConfig):
+    name: str = ""  # attribute name exposed to the app (default: the LDAP name)
 
 
 class LDAPAttributesConfig(_Section):
@@ -319,6 +361,23 @@ class LDAPAttributesConfig(_Section):
     member_of: str = "memberOf"
     group_name: str = "cn"
     distinguished_name: str = "distinguishedName"
+    # LDAP attribute -> app attribute (e.g. `departmentNumber: {name: department}`).
+    extra: dict[str, LDAPExtraAttributeConfig] = {}
+
+    @model_validator(mode="after")
+    def _validate_extra(self) -> LDAPAttributesConfig:
+        names = []
+        for ldap_name, item in self.extra.items():
+            item.name = item.name or ldap_name
+            _check_attribute_name(
+                item.name, "authentication_backend.ldap.attributes.extra"
+            )
+            names.append(item.name)
+        if len(names) != len(set(names)):
+            raise ValueError(
+                "authentication_backend.ldap.attributes.extra: duplicate names"
+            )
+        return self
 
 
 class LDAPConfig(_Section):
@@ -581,7 +640,28 @@ ConsentMode = Literal["auto", "explicit", "implicit", "pre-configured"]
 # Scope that lets an access token authenticate forward-auth requests (Bearer scheme).
 BEARER_AUTHZ_SCOPE = "authelia.bearer.authz"
 GrantType = Literal["authorization_code", "refresh_token", "client_credentials"]
-TokenEndpointAuthMethod = Literal["client_secret_basic", "client_secret_post", "none"]
+TokenEndpointAuthMethod = Literal[
+    "client_secret_basic", "client_secret_post", "private_key_jwt", "none"
+]
+ResponseMode = Literal["query", "fragment", "form_post"]
+ClientAssertionAlgorithm = Literal["RS256", "PS256", "ES256"]
+# Scopes with built-in claims (custom scopes cannot reuse these names).
+STANDARD_SCOPES = frozenset({"openid", "offline_access", "profile", "email", "groups"})
+# Claims the provider sets itself (custom claims cannot override them).
+RESERVED_CLAIMS = frozenset(
+    {
+        "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "auth_time", "nonce", "acr",
+        "amr", "azp", "at_hash", "c_hash", "sid", "scope", "client_id",
+    }
+)  # fmt: skip
+
+
+class OIDCClientPublicKeyConfig(_Section):
+    """A client's public key for ``private_key_jwt`` client assertions."""
+
+    key_id: str = ""
+    algorithm: ClientAssertionAlgorithm = "RS256"
+    key: str  # PEM encoded public key
 
 
 class OIDCClientConfig(_Section):
@@ -599,28 +679,49 @@ class OIDCClientConfig(_Section):
     grant_types: list[GrantType] = ["authorization_code"]
     response_types: StrList = ["code"]
     token_endpoint_auth_method: TokenEndpointAuthMethod | None = None
+    # private_key_jwt: the keys client assertions are signed with, and the allowed alg.
+    public_keys: list[OIDCClientPublicKeyConfig] = []
+    token_endpoint_auth_signing_alg: ClientAssertionAlgorithm | None = None
     require_pkce: bool = False
     pkce_challenge_method: Literal["", "S256", "plain"] = ""
+    response_modes: list[ResponseMode] = ["form_post", "query"]
+    require_pushed_authorization_requests: bool = False
+    claims_policy: str = ""
 
     @model_validator(mode="after")
     def _validate(self) -> OIDCClientConfig:
+        name = f"oidc client {self.client_id!r}"
+        has_secret = bool(self.client_secret.get_secret_value())
         if self.public:
-            if self.client_secret.get_secret_value():
-                raise ValueError(
-                    f"oidc client {self.client_id!r}: public clients must not have a secret"
-                )
+            if has_secret:
+                raise ValueError(f"{name}: public clients must not have a secret")
             if self.token_endpoint_auth_method not in (None, "none"):
-                raise ValueError(
-                    f"oidc client {self.client_id!r}: public clients must use 'none' auth"
-                )
+                raise ValueError(f"{name}: public clients must use 'none' auth")
             self.token_endpoint_auth_method = "none"
-        else:
-            if not self.client_secret.get_secret_value():
+        elif self.token_endpoint_auth_method == "private_key_jwt":
+            if has_secret:
                 raise ValueError(
-                    f"oidc client {self.client_id!r}: confidential clients require a secret"
+                    f"{name}: private_key_jwt clients must not have a secret"
                 )
+            if not self.public_keys:
+                raise ValueError(f"{name}: private_key_jwt requires public_keys")
+        else:
+            if not has_secret:
+                raise ValueError(f"{name}: confidential clients require a secret")
             if self.token_endpoint_auth_method in (None, "none"):
                 self.token_endpoint_auth_method = "client_secret_basic"
+        if self.public_keys and self.token_endpoint_auth_method != "private_key_jwt":
+            raise ValueError(f"{name}: public_keys are only used with private_key_jwt")
+        if self.token_endpoint_auth_signing_alg and not any(
+            k.algorithm == self.token_endpoint_auth_signing_alg
+            for k in self.public_keys
+        ):
+            raise ValueError(
+                f"{name}: no public key uses token_endpoint_auth_signing_alg "
+                f"{self.token_endpoint_auth_signing_alg}"
+            )
+        if not self.response_modes:
+            raise ValueError(f"{name}: response_modes must not be empty")
         if "client_credentials" in self.grant_types and self.public:
             raise ValueError(
                 f"oidc client {self.client_id!r}: client_credentials needs a confidential client"
@@ -655,6 +756,35 @@ class OIDCClientConfig(_Section):
                 )
             if self.consent_mode != "explicit":
                 raise ValueError(f"{name}: consent_mode must be explicit")
+            if not self.require_pushed_authorization_requests:
+                raise ValueError(
+                    f"{name}: require_pushed_authorization_requests: true is required"
+                )
+
+
+class OIDCPushedAuthorizationsConfig(_Section):
+    # Require PAR for every client (per client: require_pushed_authorization_requests).
+    enforce: bool = False
+    # How long a pushed request_uri stays usable (it must outlive login + 2FA + consent).
+    context_lifespan: Duration = timedelta(minutes=5)
+
+
+class OIDCCustomClaimConfig(_Section):
+    attribute: (
+        str  # user attribute (standard or an extra attribute) the value comes from
+    )
+
+
+class OIDCClaimsPolicyConfig(_Section):
+    # Claims of granted custom scopes to put in the ID token too (always in userinfo).
+    id_token: StrList = []
+    # Claim name -> user attribute (default: the attribute named like the claim).
+    custom_claims: dict[str, OIDCCustomClaimConfig] = {}
+
+
+class OIDCScopeConfig(_Section):
+    claims: StrList = []
+    description: str = ""  # shown on the consent page
 
 
 class OIDCConfig(_Section):
@@ -665,15 +795,42 @@ class OIDCConfig(_Section):
     )
     enable_pkce_plain_challenge: bool = False
     cors_allowed_origins: StrList = []
+    pushed_authorizations: OIDCPushedAuthorizationsConfig = (
+        OIDCPushedAuthorizationsConfig()
+    )
+    claims_policies: dict[str, OIDCClaimsPolicyConfig] = {}
+    scopes: dict[str, OIDCScopeConfig] = {}
     clients: list[OIDCClientConfig] = []
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     @model_validator(mode="after")
-    def _unique_clients(self) -> OIDCConfig:
+    def _validate(self) -> OIDCConfig:
+        where = "identity_providers.oidc"
         ids = [c.client_id for c in self.clients]
         if len(ids) != len(set(ids)):
-            raise ValueError("identity_providers.oidc: client_id values must be unique")
+            raise ValueError(f"{where}: client_id values must be unique")
+        for scope, definition in self.scopes.items():
+            if scope in STANDARD_SCOPES or scope == BEARER_AUTHZ_SCOPE:
+                raise ValueError(f"{where}.scopes: {scope!r} is a built-in scope")
+            for claim in definition.claims:
+                if claim in RESERVED_CLAIMS:
+                    raise ValueError(f"{where}.scopes.{scope}: {claim!r} is reserved")
+        for policy_name, policy in self.claims_policies.items():
+            for claim in policy.custom_claims:
+                if claim in RESERVED_CLAIMS:
+                    raise ValueError(
+                        f"{where}.claims_policies.{policy_name}: {claim!r} is reserved"
+                    )
+        for client in self.clients:
+            if (
+                client.claims_policy
+                and client.claims_policy not in self.claims_policies
+            ):
+                raise ValueError(
+                    f"oidc client {client.client_id!r}: unknown claims_policy "
+                    f"{client.claims_policy!r}"
+                )
         return self
 
 

@@ -11,6 +11,10 @@ class TokenKind(StrEnum):
     CODE = "code"
     ACCESS = "access"
     REFRESH = "refresh"
+    # A pushed authorization request (RFC 9126); ``extra["params"]`` holds the request.
+    PUSHED_REQUEST = "par"
+    # A seen client assertion ``jti`` (private_key_jwt replay protection).
+    CLIENT_ASSERTION = "assertion"
 
 
 class TokenRecordSchema(BaseModel):
@@ -72,6 +76,7 @@ class AuthorizationRequestSchema(BaseModel):
     client_id: str
     redirect_uri: str
     response_type: str
+    response_mode: str = "query"
     scopes: list[str]
     audience: list[str] = []
     state: str | None = None
@@ -83,7 +88,10 @@ class AuthorizationRequestSchema(BaseModel):
     auth_after: int | None = None
     consent_id: str | None = None
     # Raw parameters (without consent_id) used to resume the request after login/consent.
+    # For a pushed request only client_id + request_uri (the rest stays server side).
     params: dict[str, str] = Field(default_factory=dict)
+    # Digest of the pushed request_uri, consumed when the code is issued.
+    pushed_request: str | None = None
 
     @property
     def is_openid(self) -> bool:
@@ -106,10 +114,20 @@ class AuthorizeOutcomeKind(StrEnum):
     REDIRECT = "redirect"  # back to the client (code)
 
 
+class AuthorizationResponseSchema(BaseModel):
+    """Parameters for the client's redirect_uri, delivered per ``response_mode``."""
+
+    redirect_uri: str
+    params: dict[str, str] = {}
+    mode: str = "query"  # "query" | "fragment" | "form_post"
+
+
 class AuthorizeOutcomeSchema(BaseModel):
     kind: AuthorizeOutcomeKind
-    # LOGIN: the authorize URL to come back to; REDIRECT: the client callback URL.
+    # LOGIN: the authorize URL to come back to.
     url: str = ""
+    # REDIRECT: the response for the client (code, or an error).
+    response: AuthorizationResponseSchema | None = None
     # LOGIN: the current session must be dropped first (prompt=login / max_age).
     force_reauthentication: bool = False
     consent_id: str = ""
@@ -123,6 +141,11 @@ class ConsentViewSchema(BaseModel):
     audience: list[str]
     can_remember: bool
     remember_for_seconds: int = 0
+
+
+class PushedRequestSchema(BaseModel):
+    request_uri: str
+    expires_in: int
 
 
 class IssuedTokensSchema(BaseModel):

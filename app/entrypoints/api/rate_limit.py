@@ -57,6 +57,9 @@ _ROUTES: dict[tuple[str, str], _Route] = {
     ("POST", "/api/oidc/userinfo"): _Route("openid_connect_userinfo", "oidc", _OK),
     ("POST", "/api/oidc/introspection"): _Route("openid_connect_introspection", "oidc"),
     ("POST", "/api/oidc/revocation"): _Route("openid_connect_revocation", "oidc", _OK),
+    ("POST", "/api/oidc/pushed-authorization-request"): _Route(
+        "openid_connect_pushed_authorization", "oidc"
+    ),
 }
 
 _BODIES = {

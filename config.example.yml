@@ -32,7 +32,8 @@ server:
     # with `buckets`, or `enable: false`. Endpoints: health, reset_password_start,
     # reset_password_finish, second_factor_totp, second_factor_duo,
     # session_elevation_start, session_elevation_finish, openid_connect_token,
-    # openid_connect_userinfo, openid_connect_introspection, openid_connect_revocation.
+    # openid_connect_userinfo, openid_connect_introspection, openid_connect_revocation,
+    # openid_connect_pushed_authorization.
     # rate_limits:
     #   second_factor_totp:
     #     enable: true
@@ -89,6 +90,10 @@ authentication_backend:
       algorithm: argon2         # argon2 | bcrypt | pbkdf2 | scrypt | sha2crypt
       # sha2crypt_variant: sha512 # sha256 | sha512 ($5$ / $6$, verify works regardless)
       # sha2crypt_iterations: 50000
+    # extra_attributes:         # user `extra:` keys exposed to OIDC claims
+    #   department: {}
+    #   employee_number: {value_type: integer}   # string | integer | boolean
+    #   projects: {multi_valued: true}
   # ldap:                       # use either `file` or `ldap`
   #   address: ldaps://ldap.example.com
   #   implementation: custom    # custom | activedirectory | freeipa | lldap | glauth
@@ -106,6 +111,10 @@ authentication_backend:
   #     display_name: displayName
   #     mail: mail
   #     group_name: cn
+  #     extra:                  # LDAP attribute -> exposed name (default: same name)
+  #       employeeNumber:
+  #         name: employee_number
+  #         value_type: integer
 
 password_policy:
   standard:
@@ -197,6 +206,18 @@ identity_validation:
 #       refresh_token: 90m
 #     enforce_pkce: public_clients_only   # public_clients_only | always | never
 #     cors_allowed_origins: []
+#     pushed_authorizations:    # RFC 9126 PAR
+#       enforce: false          # true: every client must use PAR
+#       context_lifespan: 5m
+#     scopes:                   # custom scopes -> claims (from user attributes)
+#       hr:
+#         claims: [department, employee_id]
+#         description: Access your HR profile   # shown on the consent page
+#     claims_policies:
+#       hr-policy:
+#         id_token: [department]          # custom claims also put in the ID token
+#         custom_claims:
+#           employee_id: {attribute: employee_number}   # default: same name
 #     clients:
 #       - client_id: my-app
 #         client_name: My App
@@ -207,11 +228,15 @@ identity_validation:
 #         redirect_uris: ["https://app.example.com/oauth2/callback"]
 #         scopes: [openid, profile, email, groups, offline_access]
 #         grant_types: [authorization_code, refresh_token]
+#         response_modes: [form_post, query]    # + fragment
+#         require_pushed_authorization_requests: false
+#         claims_policy: ""                     # a key of claims_policies
 #       - client_id: my-cli         # tokens usable as "Authorization: Bearer" at forward-auth
 #         client_secret: "$pbkdf2-sha512$..."
 #         consent_mode: explicit            # required with authelia.bearer.authz
 #         require_pkce: true                # required (S256)
 #         pkce_challenge_method: S256
+#         require_pushed_authorization_requests: true   # required (PAR)
 #         redirect_uris: ["http://localhost:8080/callback"]
 #         scopes: [openid, offline_access, authelia.bearer.authz]
 #         grant_types: [authorization_code, refresh_token]
@@ -220,3 +245,15 @@ identity_validation:
 #         public: true
 #         redirect_uris: ["https://spa.example.com/callback"]
 #         scopes: [openid, profile, email]
+#       - client_id: my-service     # private_key_jwt (RFC 7523) instead of a secret
+#         token_endpoint_auth_method: private_key_jwt
+#         token_endpoint_auth_signing_alg: RS256   # optional: RS256 | PS256 | ES256
+#         public_keys:
+#           - key_id: svc-1
+#             algorithm: RS256
+#             key: |
+#               -----BEGIN PUBLIC KEY-----
+#               ...
+#               -----END PUBLIC KEY-----
+#         grant_types: [client_credentials]
+#         scopes: [read]

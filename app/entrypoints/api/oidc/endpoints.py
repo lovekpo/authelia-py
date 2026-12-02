@@ -12,8 +12,20 @@ from typing import Annotated
 from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from app.domain.oidc.schemas.oidc import AuthenticatedUserSchema, AuthorizeOutcomeKind
+from app.domain.oidc.schemas.oidc import (
+    AuthenticatedUserSchema,
+    AuthorizationResponseSchema,
+    AuthorizeOutcomeKind,
+)
 from app.domain.oidc.services.authorize_service import AUTHORIZATION_PATH
+from app.domain.oidc.services.claims import STANDARD_CLAIMS, ClaimsResolver
+from app.domain.oidc.services.client_auth import (
+    ASSERTION_ALGORITHMS,
+    INTROSPECTION_PATH,
+    PAR_PATH,
+    REVOCATION_PATH,
+    TOKEN_PATH,
+)
 from app.domain.oidc.services.errors import OAuth2Error
 from app.domain.session.schemas.session import UserSessionSchema
 from app.entrypoints.api.dependencies import (
@@ -23,15 +35,19 @@ from app.entrypoints.api.dependencies import (
 )
 from app.entrypoints.api.oidc.dependencies import (
     AuthorizeServiceDep,
+    ClaimsResolverDep,
+    ClientAuthenticatorDep,
     Issuer,
     KeyManagerDep,
     OIDCConfigDep,
     TokenServiceDep,
 )
+from app.entrypoints.api.oidc.responses import deliver
 from app.entrypoints.api.oidc.schemas import (
     DiscoveryResponseSchema,
     IntrospectionResponseSchema,
     JWKSResponseSchema,
+    PushedRequestResponseSchema,
     TokenResponseSchema,
 )
 from app.entrypoints.api.session_cookie import clear_session_cookie, portal_login_url
@@ -42,10 +58,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["oidc"])
 
-TOKEN_PATH = "/api/oidc/token"
 USERINFO_PATH = "/api/oidc/userinfo"
-INTROSPECTION_PATH = "/api/oidc/introspection"
-REVOCATION_PATH = "/api/oidc/revocation"
 JWKS_PATH = "/jwks.json"
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
@@ -105,13 +118,18 @@ def _authenticated_user(session: UserSessionSchema) -> AuthenticatedUserSchema |
 
 
 def _discovery(
-    issuer: str, config: OIDCConfig, algorithms: list[str]
+    issuer: str, config: OIDCConfig, algorithms: list[str], claims: ClaimsResolver
 ) -> DiscoveryResponseSchema:
     grant_types = sorted({g for c in config.clients for g in c.grant_types}) or [
         "authorization_code"
     ]
     methods = ["S256", "plain"] if config.enable_pkce_plain_challenge else ["S256"]
-    auth_methods = ["client_secret_basic", "client_secret_post", "none"]
+    auth_methods = [
+        "client_secret_basic",
+        "client_secret_post",
+        "private_key_jwt",
+        "none",
+    ]
     return DiscoveryResponseSchema(
         issuer=issuer,
         authorization_endpoint=issuer + AUTHORIZATION_PATH,
@@ -120,12 +138,21 @@ def _discovery(
         jwks_uri=issuer + JWKS_PATH,
         introspection_endpoint=issuer + INTROSPECTION_PATH,
         revocation_endpoint=issuer + REVOCATION_PATH,
+        pushed_authorization_request_endpoint=issuer + PAR_PATH,
+        require_pushed_authorization_requests=config.pushed_authorizations.enforce,
         response_types_supported=["code"],
-        response_modes_supported=["query"],
+        response_modes_supported=["form_post", "query", "fragment"],
         grant_types_supported=grant_types,
         subject_types_supported=["public"],
         id_token_signing_alg_values_supported=algorithms,
-        scopes_supported=["openid", "offline_access", "profile", "email", "groups"],
+        scopes_supported=[
+            "openid",
+            "offline_access",
+            "profile",
+            "email",
+            "groups",
+            *claims.custom_scopes,
+        ],
         claims_supported=[
             "iss",
             "sub",
@@ -137,16 +164,13 @@ def _discovery(
             "amr",
             "azp",
             "at_hash",
-            "name",
-            "preferred_username",
-            "email",
-            "email_verified",
-            "alt_emails",
-            "groups",
-        ],  # fmt: skip
+            *STANDARD_CLAIMS,
+            *claims.custom_claims,
+        ],
         code_challenge_methods_supported=methods,
         token_endpoint_auth_methods_supported=auth_methods,
-        introspection_endpoint_auth_methods_supported=auth_methods[:2],
+        token_endpoint_auth_signing_alg_values_supported=ASSERTION_ALGORITHMS,
+        introspection_endpoint_auth_methods_supported=auth_methods[:3],
         revocation_endpoint_auth_methods_supported=auth_methods,
         prompt_values_supported=["none", "login", "consent"],
     )
@@ -160,9 +184,10 @@ async def discovery(
     issuer: Issuer,
     config: OIDCConfigDep,
     keys: KeyManagerDep,
+    claims: ClaimsResolverDep,
 ) -> DiscoveryResponseSchema:
     _cors(request, response, config)
-    return _discovery(issuer, config, keys.algorithms)
+    return _discovery(issuer, config, keys.algorithms, claims)
 
 
 @router.get(JWKS_PATH)
@@ -188,11 +213,10 @@ async def authorization(
     if request.method == "POST":
         params.update(await _form(request))
     try:
-        parsed = service.parse(params)
+        parsed = await service.parse(params)
     except OAuth2Error as exc:
-        target = service.redirect_for_unvalidated(params, exc)
-        if target is not None:
-            return RedirectResponse(target, status_code=302)
+        if isinstance(exc.response, AuthorizationResponseSchema):
+            return deliver(request, exc.response)
         logger.info("oidc: rejected authorization request: %s", exc)
         return render(
             request,
@@ -203,7 +227,7 @@ async def authorization(
     try:
         outcome = await service.authorize(parsed, _authenticated_user(session))
     except OAuth2Error as exc:
-        return RedirectResponse(service.error_redirect(parsed, exc), status_code=302)
+        return deliver(request, service.error_response(parsed, exc))
 
     match outcome.kind:
         case AuthorizeOutcomeKind.LOGIN:
@@ -220,7 +244,31 @@ async def authorization(
                 status_code=302,
             )
         case _:
-            return RedirectResponse(outcome.url, status_code=302)
+            assert outcome.response is not None
+            return deliver(request, outcome.response)
+
+
+@router.post(
+    PAR_PATH,
+    status_code=201,
+    response_model=PushedRequestResponseSchema,
+)
+async def pushed_authorization_request(
+    request: Request,
+    response: Response,
+    service: AuthorizeServiceDep,
+    clients: ClientAuthenticatorDep,
+    authorization: Annotated[str | None, Header()] = None,
+) -> PushedRequestResponseSchema | JSONResponse:
+    """RFC 9126: the client pushes the authorization request, gets a request_uri."""
+    form = await _form(request)
+    try:
+        client = await clients.authenticate(form, authorization, PAR_PATH)
+        pushed = await service.push(client, form)
+    except OAuth2Error as exc:
+        return oauth2_error_response(exc)
+    response.headers.update(_NO_STORE)
+    return PushedRequestResponseSchema.model_validate(pushed.model_dump())
 
 
 # ---- token -------------------------------------------------------------------------

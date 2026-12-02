@@ -16,6 +16,7 @@ from ldap3 import SUBTREE, Connection, Server, Tls
 from ldap3.core.exceptions import LDAPBindError, LDAPException
 from ldap3.utils.conv import escape_filter_chars
 
+from app.domain.user.repositories.attributes import coerce_extra_attributes
 from app.domain.user.repositories.user_backend import UserBackendError
 from app.domain.user.schemas.user import UserDetailsSchema
 from app.infrastructure.config import LDAPConfig
@@ -88,6 +89,7 @@ class LDAPUserRepository:
                 attrs.display_name,
                 attrs.mail,
                 attrs.member_of,
+                *attrs.extra,
             ],
             size_limit=2,
         )
@@ -167,6 +169,14 @@ class LDAPUserRepository:
             display_name=self._first(values, attrs.display_name) or canonical,
             emails=[str(v) for v in values.get(attrs.mail) or []],
             groups=groups,
+            extra=coerce_extra_attributes(
+                canonical,
+                {
+                    item.name: values.get(ldap_name)
+                    for ldap_name, item in attrs.extra.items()
+                },
+                {item.name: item for item in attrs.extra.values()},
+            ),
         )
 
     async def get_details(self, username: str) -> UserDetailsSchema | None:

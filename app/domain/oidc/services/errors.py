@@ -20,12 +20,20 @@ class OAuth2Error(Exception):
     ) -> None:
         self.description = description or self.default_description
         self.redirectable = redirectable
+        # Set by the authorization endpoint once the client's redirect_uri is validated:
+        # the error is then delivered to the client (an AuthorizationResponseSchema).
+        self.response: object | None = None
         super().__init__(f"{self.error}: {self.description}")
 
 
 class InvalidRequestError(OAuth2Error):
     error = "invalid_request"
     default_description = "The request is missing a required parameter or is malformed."
+
+
+class InvalidRequestURIError(OAuth2Error):
+    error = "invalid_request_uri"
+    default_description = "The request_uri is invalid, expired or already used."
 
 
 class InvalidClientError(OAuth2Error):

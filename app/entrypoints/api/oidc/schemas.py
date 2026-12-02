@@ -4,7 +4,11 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from app.domain.oidc.schemas.oidc import IntrospectionSchema, IssuedTokensSchema
+from app.domain.oidc.schemas.oidc import (
+    IntrospectionSchema,
+    IssuedTokensSchema,
+    PushedRequestSchema,
+)
 
 
 class DiscoveryResponseSchema(BaseModel):
@@ -15,6 +19,8 @@ class DiscoveryResponseSchema(BaseModel):
     jwks_uri: str
     introspection_endpoint: str
     revocation_endpoint: str
+    pushed_authorization_request_endpoint: str
+    require_pushed_authorization_requests: bool
     response_types_supported: list[str]
     response_modes_supported: list[str]
     grant_types_supported: list[str]
@@ -24,6 +30,7 @@ class DiscoveryResponseSchema(BaseModel):
     claims_supported: list[str]
     code_challenge_methods_supported: list[str]
     token_endpoint_auth_methods_supported: list[str]
+    token_endpoint_auth_signing_alg_values_supported: list[str]
     introspection_endpoint_auth_methods_supported: list[str]
     revocation_endpoint_auth_methods_supported: list[str]
     prompt_values_supported: list[str]
@@ -42,4 +49,8 @@ class TokenResponseSchema(IssuedTokensSchema):
 
 
 class IntrospectionResponseSchema(IntrospectionSchema):
+    pass
+
+
+class PushedRequestResponseSchema(PushedRequestSchema):
     pass

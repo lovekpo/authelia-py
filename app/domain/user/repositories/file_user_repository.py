@@ -7,6 +7,8 @@
         password: "$argon2id$v=19$m=65536,t=3,p=4$..."
         email: john@example.com        # or `emails: [a@x, b@x]`
         groups: [admins, dev]
+        extra:                         # only keys listed in `extra_attributes`
+          department: R&D
 
 The file is re-read whenever its mtime changes and rewritten atomically on password
 changes. Disk IO runs in a worker thread so the event loop never blocks.
@@ -24,6 +26,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.domain.user.repositories.attributes import coerce_extra_attributes
 from app.domain.user.repositories.user_backend import UserBackendError
 from app.domain.user.schemas.user import UserDetailsSchema
 from app.domain.user.services.password_hashing import (
@@ -41,6 +44,7 @@ class _FileUser(BaseModel):
     email: str | None = None
     emails: list[str] = Field(default_factory=list)
     groups: list[str] = Field(default_factory=list)
+    extra: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("groups", "emails", mode="before")
     @classmethod
@@ -127,6 +131,9 @@ class FileUserRepository:
             display_name=user.displayname or name,
             emails=user.all_emails(),
             groups=user.groups,
+            extra=coerce_extra_attributes(
+                name, user.extra, self._config.extra_attributes
+            ),
         )
 
     async def get_details(self, username: str) -> UserDetailsSchema | None:

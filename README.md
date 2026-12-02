@@ -15,7 +15,7 @@
 | 보안 | 브루트포스 규제(사용자/IP 단위 ban), 엔드포인트별 요청 수 제한(429), 실패 응답 균일화 + 지연 패딩, CSRF(double-submit), 신뢰 프록시 기반 X-Forwarded-* |
 | 계정 | 이메일 링크 비밀번호 재설정/취소, 비밀번호 변경, 이메일 OTC 세션 상승(elevation), 비밀번호 정책(standard/zxcvbn) |
 | 알림 | SMTP(aiosmtplib) / 파일, Jinja2 HTML+텍스트 메일 |
-| OIDC | 인가 코드 + PKCE, refresh_token, client_credentials, introspection, revocation, userinfo, discovery, JWKS, consent(explicit/implicit/pre-configured) |
+| OIDC | 인가 코드 + PKCE, refresh_token, client_credentials, introspection, revocation, userinfo, discovery, JWKS, consent(explicit/implicit/pre-configured), PAR, `response_mode`(query/fragment/form_post), `private_key_jwt`, 커스텀 스코프·클레임 |
 | 포털 | Jinja2 서버 렌더링 (로그인, 2FA, 설정, 재설정, consent) + 바닐라 JS |
 
 ## 빠른 시작
@@ -91,7 +91,7 @@ server:
 
 ### 요청 수 제한 (`server.endpoints.rate_limits`)
 
-비밀번호 재설정, TOTP·Duo, 세션 상승, OIDC 토큰·userinfo·introspection·revocation, 헬스체크에
+비밀번호 재설정, TOTP·Duo, 세션 상승, OIDC 토큰·userinfo·introspection·revocation·PAR, 헬스체크에
 클라이언트 IP별 제한을 건다(초과 시 429 + `Retry-After`). 모든 엔드포인트에 기본값이 있으며
 `buckets`로 바꾸거나 `enable: false`로 끈다. IPv6는 `ipv6_mask`(기본 /64) 단위로 묶는다.
 카운터는 Redis에 있어 워커 여러 개가 같은 한도를 공유한다.
@@ -129,7 +129,23 @@ http:
 | `/authz/*` | forward-auth (위 표) |
 
 **OIDC**: `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`, `/jwks.json`,
-`/api/oidc/{authorization,token,userinfo,introspection,revocation}`
+`/api/oidc/{authorization,token,userinfo,introspection,revocation}`,
+`POST /api/oidc/pushed-authorization-request` (PAR, 201)
+
+### OIDC 호환성 옵션
+
+- **응답 모드** — 클라이언트별 `response_modes`(기본 `[form_post, query]`, `fragment` 추가 가능).
+  `form_post`는 자동 제출 HTML 폼으로 코드/에러를 POST한다. 허용되지 않은 모드는 `invalid_request`.
+- **PAR (RFC 9126)** — 클라이언트 인증 후 인가 파라미터를 미리 보내고 받은 `request_uri`로 인가
+  엔드포인트를 호출한다. 로그인·동의를 거쳐도 `client_id`+`request_uri`만 이어지며, 코드 발급 시 소모된다
+  (재사용 → `invalid_request_uri`). `pushed_authorizations.enforce`(전체) 또는 클라이언트
+  `require_pushed_authorization_requests`로 강제한다. `authelia.bearer.authz` 코드 흐름 클라이언트는 필수.
+- **`private_key_jwt` (RFC 7523)** — `public_keys`(PEM, RS256/PS256/ES256)에 등록된 키로 서명한
+  `client_assertion`으로 token·introspection·revocation·PAR에서 인증한다. `iss`=`sub`=client_id,
+  `aud`는 issuer 또는 호출한 엔드포인트 URL, `exp` 필수(최대 1시간), `jti`는 한 번만 사용 가능.
+- **커스텀 스코프·클레임** — 사용자 속성(파일 `extra_attributes` / LDAP `attributes.extra`)을
+  `scopes.<이름>.claims`로 노출한다. 클레임은 userinfo에 들어가고, ID 토큰에는 클라이언트
+  `claims_policy`의 `id_token`에 나열한 것만 들어간다. `custom_claims`로 클레임 이름 ↔ 속성 이름을 바꾼다.
 
 **헬스체크**: `/health`, `/api/health` (DB · Redis · 인증 백엔드, 하나라도 실패하면 503)
 
@@ -281,8 +297,9 @@ uv run authelia-py storage encryption change-key        # 새 키 입력(프롬�
 ## 원본과의 차이 / 제약
 
 - 설정 파일·DB 스키마·API 메시지는 Authelia와 호환되지 않는다 (기능 동등성 목표)
-- 미구현: 다국어(i18n), Prometheus 메트릭, OIDC PAR·JAR·device flow·implicit grant, `private_key_jwt` 클라이언트 인증
-- `authelia.bearer.authz` 클라이언트: 원본은 PAR(`require_pushed_authorization_requests`)도 요구하지만 PAR이 없어 PKCE(S256) + explicit consent만 강제한다
+- 미구현: 다국어(i18n), Prometheus 메트릭, OIDC JAR(`request` 객체)·device flow·implicit grant·`client_secret_jwt`
+- `private_key_jwt` 공개키는 설정에 직접 등록한다 (클라이언트 `jwks_uri` 조회는 미지원)
+- `authelia.bearer.authz` 코드 흐름 클라이언트는 원본처럼 PKCE(S256) + explicit consent + PAR(`require_pushed_authorization_requests: true`)를 모두 요구한다
 - 요청 수 제한은 고정 창 방식이라 창 경계에서 순간적으로 최대 2배까지 허용될 수 있다 (원본은 토큰 버킷)
 - 인증 전략 `HeaderLegacy`와 `scheme_basic_cache_lifespan`은 지원하지 않는다
 - Redis: Sentinel 복제본 읽기 분산(`route_by_latency`/`route_randomly`)과 최소 유휴 연결 수는 지원하지 않는다(항상 마스터 사용)

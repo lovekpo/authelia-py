@@ -1,83 +1,58 @@
-"""Registered OAuth2 clients (from configuration) and client authentication."""
+"""Registered OAuth2 clients (from configuration)."""
 
 from __future__ import annotations
 
-import base64
-import binascii
-import logging
-from urllib.parse import unquote
+from joserfc.jwk import ECKey, KeySet, RSAKey
 
-from app.domain.oidc.services.errors import InvalidClientError
-from app.domain.user.services.password_hashing import (
-    UnsupportedHashError,
-    verify_secret,
+from app.infrastructure.config import (
+    OIDCClientConfig,
+    OIDCClientPublicKeyConfig,
+    OIDCConfig,
 )
-from app.infrastructure.config import OIDCClientConfig, OIDCConfig
 
-logger = logging.getLogger(__name__)
+
+def client_key_set(keys: list[OIDCClientPublicKeyConfig]) -> KeySet:
+    imported = []
+    for item in keys:
+        key_type = ECKey if item.algorithm.startswith("ES") else RSAKey
+        key = key_type.import_key(item.key)
+        if key.is_private:
+            raise ValueError("client public_keys must be public keys")
+        params = {"alg": item.algorithm, "use": "sig"}
+        if item.key_id:
+            params["kid"] = item.key_id
+        imported.append(key_type.import_key(key.as_dict(private=False), params))
+    return KeySet(imported)
 
 
 class ClientRegistry:
+    # One registry per configuration object (client keys are parsed once).
+    _instances: dict[int, ClientRegistry] = {}
+
+    @classmethod
+    def for_config(cls, config: OIDCConfig) -> ClientRegistry:
+        registry = cls._instances.get(id(config))
+        if registry is None or registry._config is not config:
+            registry = cls(config)
+            cls._instances[id(config)] = registry
+        return registry
+
     def __init__(self, config: OIDCConfig) -> None:
+        self._config = config
         self._clients = {c.client_id: c for c in config.clients}
+        self._public_keys: dict[str, KeySet] = {}
+        for client in config.clients:  # fail at startup, not at the first token call
+            if client.public_keys:
+                self.public_keys(client.client_id)
 
     def get(self, client_id: str | None) -> OIDCClientConfig | None:
         return self._clients.get(client_id or "")
 
-    def authenticate(
-        self,
-        authorization: str | None,
-        form_client_id: str | None,
-        form_client_secret: str | None,
-    ) -> OIDCClientConfig:
-        """Authenticate the calling client (token/introspection/revocation endpoints).
-
-        Raises ``InvalidClientError`` for unknown clients, wrong secrets and methods the
-        client is not registered for — without telling them apart.
-        """
-        method, client_id, secret = "none", form_client_id, form_client_secret
-        if authorization and authorization.lower().startswith("basic "):
-            try:
-                decoded = base64.b64decode(
-                    authorization[6:].strip(), validate=True
-                ).decode()
-            except (binascii.Error, UnicodeDecodeError) as exc:
-                raise InvalidClientError from exc
-            raw_id, sep, raw_secret = decoded.partition(":")
-            if not sep:
-                raise InvalidClientError
-            # RFC 6749 §2.3.1: both parts are form-urlencoded before base64.
-            client_id, secret, method = (
-                unquote(raw_id),
-                unquote(raw_secret),
-                "client_secret_basic",
-            )
-            if form_client_id and form_client_id != client_id:
-                raise InvalidClientError
-        elif form_client_secret:
-            method = "client_secret_post"
-        client = self.get(client_id)
-        if client is None:
-            logger.info("oidc: unknown client %r", client_id)
-            raise InvalidClientError
-        if client.token_endpoint_auth_method != method:
-            logger.info(
-                "oidc: client %r used %s, registered %s",
-                client.client_id,
-                method,
-                client.token_endpoint_auth_method,
-            )
-            raise InvalidClientError
-        if method != "none":
-            try:
-                ok = verify_secret(
-                    secret or "", client.client_secret.get_secret_value()
-                )
-            except UnsupportedHashError:
-                logger.error(
-                    "oidc: client %r has an unsupported secret hash", client_id
-                )
-                ok = False
-            if not ok:
-                raise InvalidClientError
-        return client
+    def public_keys(self, client_id: str) -> KeySet:
+        """The client's private_key_jwt verification keys (parsed once)."""
+        keys = self._public_keys.get(client_id)
+        if keys is None:
+            client = self._clients[client_id]
+            keys = client_key_set(client.public_keys)
+            self._public_keys[client_id] = keys
+        return keys

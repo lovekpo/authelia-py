@@ -4,11 +4,19 @@ users:
     password: "$argon2id$v=19$m=8192,t=1,p=1$C8w6/sXdkmpSDF/BjuYpBw$t1wQLyqJbQH2AuMHX+gtj5WCpG70mq+kmq4npQVAVHU"
     email: john@example.com
     groups: [admins, dev]
+    extra:
+      department: R&D
+      employee_number: "1001"
+      contractor: "no"
+      projects: [apollo, gemini]
+      not_configured: ignored
   harry:
     displayname: Harry Potter
     password: "$argon2id$v=19$m=8192,t=1,p=1$C8w6/sXdkmpSDF/BjuYpBw$t1wQLyqJbQH2AuMHX+gtj5WCpG70mq+kmq4npQVAVHU"
     email: harry@example.com
     groups: [dev]
+    extra:
+      employee_number: not-a-number
   bob:
     displayname: Bob Dylan
     password: "$argon2id$v=19$m=8192,t=1,p=1$C8w6/sXdkmpSDF/BjuYpBw$t1wQLyqJbQH2AuMHX+gtj5WCpG70mq+kmq4npQVAVHU"

@@ -53,6 +53,19 @@ class OIDCRepository:
         self._session.add(OAuth2Token(**record.model_dump()))
         await self._commit()
 
+    async def create_token_once(self, record: TokenRecordSchema) -> bool:
+        """Insert unless the signature exists (False) — e.g. a replayed assertion jti."""
+        self._session.add(OAuth2Token(**record.model_dump()))
+        try:
+            await self._session.commit()
+        except IntegrityError:
+            await self._session.rollback()
+            return False
+        except SQLAlchemyError as exc:
+            await self._session.rollback()
+            raise StorageError(str(exc)) from exc
+        return True
+
     async def get_token(self, signature: str) -> TokenRecordSchema | None:
         result = await self._execute(
             select(OAuth2Token).where(OAuth2Token.signature == signature)

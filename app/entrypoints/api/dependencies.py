@@ -323,7 +323,7 @@ def get_bearer_authz_service(session: DBSession) -> BearerAuthzService | None:
         return None
     return BearerAuthzService(
         OIDCRepository(session),
-        ClientRegistry(settings.oidc),
+        ClientRegistry.for_config(settings.oidc),
         hmac_secret=settings.oidc_hmac_secret.get_secret_value(),
     )
 

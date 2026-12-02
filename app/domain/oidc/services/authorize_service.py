@@ -1,24 +1,30 @@
 """Authorization endpoint logic: request validation, authentication level, consent and
-authorization code issuance (OAuth 2.0 authorization code grant + PKCE, OIDC Core).
+authorization code issuance (OAuth 2.0 authorization code grant + PKCE, OIDC Core),
+pushed authorization requests (RFC 9126) and response modes (query, fragment,
+form_post).
 """
 
 from __future__ import annotations
 
+import hmac
 import logging
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from app.domain.oidc.repositories.oidc_repository import OIDCRepository
 from app.domain.oidc.schemas.oidc import (
     AuthenticatedUserSchema,
     AuthorizationRequestSchema,
+    AuthorizationResponseSchema,
     AuthorizeOutcomeKind,
     AuthorizeOutcomeSchema,
     ConsentPreconfigurationSchema,
     ConsentSessionSchema,
     ConsentViewSchema,
+    PushedRequestSchema,
     TokenKind,
     TokenRecordSchema,
 )
@@ -27,6 +33,7 @@ from app.domain.oidc.services.errors import (
     AccessDeniedError,
     ConsentRequiredError,
     InvalidRequestError,
+    InvalidRequestURIError,
     InvalidScopeError,
     LoginRequiredError,
     OAuth2Error,
@@ -34,7 +41,7 @@ from app.domain.oidc.services.errors import (
     UnsupportedResponseTypeError,
 )
 from app.infrastructure.clock import utcnow
-from app.infrastructure.config import OIDCClientConfig, OIDCConfig
+from app.infrastructure.config import OIDCClientConfig, OIDCConfig, ResponseMode
 from app.infrastructure.crypto import random_token, token_digest
 from app.infrastructure.exceptions import ForbiddenError, NotFoundError
 
@@ -45,6 +52,12 @@ CODE_PREFIX = "authelia_ac_"
 CONSENT_LIFESPAN = timedelta(minutes=10)
 _PKCE_VERIFIER = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 _PROMPTS = {"none", "login", "consent", "select_account"}
+_RESPONSE_MODES: set[str] = {"query", "fragment", "form_post"}
+PAR_PREFIX = "urn:ietf:params:oauth:request_uri:"
+# Client authentication parameters are not part of a pushed authorization request.
+_CLIENT_AUTH_PARAMS = {"client_secret", "client_assertion", "client_assertion_type"}
+# Internal resume parameters honoured on top of a pushed request.
+_RESUME_PARAMS = ("auth_after", "consent_id")
 
 
 def epoch(value: datetime) -> int:
@@ -87,15 +100,38 @@ class AuthorizeService:
 
     # ---- request validation ----------------------------------------------------------
 
-    def parse(self, params: dict[str, str]) -> AuthorizationRequestSchema:
-        """Validate an authorization request.
+    async def parse(self, params: dict[str, str]) -> AuthorizationRequestSchema:
+        """Validate an authorization request (plain or by ``request_uri``).
 
         Errors raised before the client and redirect URI are known carry
-        ``redirectable=False`` and must be shown to the user instead of redirected.
+        ``redirectable=False`` and must be shown to the user; later errors carry the
+        ``response`` to send to the client.
         """
         client = self._registry.get(params.get("client_id"))
         if client is None:
             raise InvalidRequestError("Unknown client_id.", redirectable=False)
+        request_uri = params.get("request_uri")
+        if not request_uri:
+            resume = {k: v for k, v in params.items() if k != "consent_id"}
+            return self._validate(client, params, resume)
+        pushed_params, pushed = await self._load_pushed(client, request_uri)
+        overrides = {k: params[k] for k in _RESUME_PARAMS if params.get(k)}
+        resume = {"client_id": client.client_id, "request_uri": request_uri}
+        if "auth_after" in overrides:
+            resume["auth_after"] = overrides["auth_after"]
+        return self._validate(
+            client, {**pushed_params, **overrides}, resume, pushed_request=pushed
+        )
+
+    def _validate(
+        self,
+        client: OIDCClientConfig,
+        params: dict[str, str],
+        resume: dict[str, str],
+        *,
+        pushed_request: str | None = None,
+        pushing: bool = False,
+    ) -> AuthorizationRequestSchema:
         redirect_uri = params.get("redirect_uri") or ""
         if not redirect_uri and len(client.redirect_uris) == 1:
             redirect_uri = client.redirect_uris[0]
@@ -104,15 +140,61 @@ class AuthorizeService:
                 "The redirect_uri is not registered for this client.",
                 redirectable=False,
             )
+        mode = params.get("response_mode") or "query"
+        if mode not in _RESPONSE_MODES or mode not in client.response_modes:
+            mode = "query"  # errors about the mode itself go back by query
+        try:
+            return self._validate_parameters(
+                client,
+                params,
+                resume,
+                redirect_uri=redirect_uri,
+                pushed_request=pushed_request,
+                pushing=pushing,
+            )
+        except OAuth2Error as exc:
+            exc.response = self.error_response(
+                redirect_uri, exc, params.get("state"), mode
+            )
+            raise
+
+    def _validate_parameters(
+        self,
+        client: OIDCClientConfig,
+        params: dict[str, str],
+        resume: dict[str, str],
+        *,
+        redirect_uri: str,
+        pushed_request: str | None,
+        pushing: bool,
+    ) -> AuthorizationRequestSchema:
         if "authorization_code" not in client.grant_types:
             raise UnauthorizedClientError
         response_type = params.get("response_type", "")
         if response_type != "code" or response_type not in client.response_types:
             raise UnsupportedResponseTypeError
-        if params.get("response_mode") not in (None, "", "query"):
-            raise InvalidRequestError("Only response_mode=query is supported.")
-        if params.get("request") or params.get("request_uri"):
+        response_mode = params.get("response_mode") or "query"
+        if response_mode not in _RESPONSE_MODES:
+            raise InvalidRequestError("Unsupported response_mode.")
+        if response_mode not in client.response_modes:
+            raise InvalidRequestError(
+                f"response_mode={response_mode} is not allowed for this client."
+            )
+        if params.get("request"):
             raise InvalidRequestError("Request objects are not supported.")
+        if pushing and params.get("request_uri"):
+            raise InvalidRequestError("A pushed request cannot contain request_uri.")
+        if (
+            pushed_request is None
+            and not pushing
+            and (
+                self._config.pushed_authorizations.enforce
+                or client.require_pushed_authorization_requests
+            )
+        ):
+            raise InvalidRequestError(
+                "This client must use a pushed authorization request (PAR)."
+            )
 
         scopes = params.get("scope", "").split()
         unknown = [s for s in scopes if s not in client.scopes]
@@ -134,13 +216,11 @@ class AuthorizeService:
                 "prompt=none cannot be combined with other values."
             )
 
-        max_age = self._int_param(params, "max_age")
-        auth_after = self._int_param(params, "auth_after")
-        resume = {k: v for k, v in params.items() if k != "consent_id"}
         return AuthorizationRequestSchema(
             client_id=client.client_id,
             redirect_uri=redirect_uri,
             response_type=response_type,
+            response_mode=response_mode,
             scopes=scopes,
             audience=audience,
             state=params.get("state"),
@@ -148,10 +228,11 @@ class AuthorizeService:
             code_challenge=challenge,
             code_challenge_method=method,
             prompt=prompt,
-            max_age=max_age,
-            auth_after=auth_after,
+            max_age=self._int_param(params, "max_age"),
+            auth_after=self._verified_auth_after(client.client_id, params),
             consent_id=params.get("consent_id"),
             params=resume,
+            pushed_request=pushed_request,
         )
 
     @staticmethod
@@ -166,6 +247,28 @@ class AuthorizeService:
         if value < 0:
             raise InvalidRequestError(f"{name} must not be negative.")
         return value
+
+    # ``auth_after`` marks "the user was sent to log in again at this time". It is signed:
+    # an unsigned value could be set to 0 to skip prompt=login / max_age.
+
+    def _auth_after_signature(self, client_id: str, value: int) -> str:
+        return token_digest(f"auth_after:{client_id}:{value}", self._secret)[:32]
+
+    def _signed_auth_after(self, client_id: str, value: int) -> str:
+        return f"{value}.{self._auth_after_signature(client_id, value)}"
+
+    def _verified_auth_after(
+        self, client_id: str, params: dict[str, str]
+    ) -> int | None:
+        raw = params.get("auth_after") or ""
+        value, _, signature = raw.partition(".")
+        if not value.isdigit() or not hmac.compare_digest(
+            signature, self._auth_after_signature(client_id, int(value))
+        ):
+            if raw:
+                logger.info("oidc: ignoring an unsigned or altered auth_after")
+            return None
+        return int(value)
 
     def _validate_pkce(
         self, client: OIDCClientConfig, params: dict[str, str]
@@ -202,42 +305,75 @@ class AuthorizeService:
             raise InvalidRequestError("Malformed code_challenge.")
         return challenge, method
 
-    # ---- authorization ---------------------------------------------------------------
+    # ---- pushed authorization requests (RFC 9126) ------------------------------------
+
+    async def push(
+        self, client: OIDCClientConfig, params: dict[str, str]
+    ) -> PushedRequestSchema:
+        """Store a validated authorization request; the client then sends request_uri."""
+        params = {k: v for k, v in params.items() if k not in _CLIENT_AUTH_PARAMS}
+        if params.get("client_id") not in (None, "", client.client_id):
+            raise InvalidRequestError("client_id does not match the client.")
+        params["client_id"] = client.client_id
+        self._validate(client, params, params, pushing=True)
+        request_uri = PAR_PREFIX + random_token(32)
+        now = utcnow()
+        lifespan = self._config.pushed_authorizations.context_lifespan
+        await self._repo.create_token(
+            TokenRecordSchema(
+                signature=token_digest(request_uri, self._secret),
+                kind=TokenKind.PUSHED_REQUEST,
+                grant_id=str(uuid.uuid4()),
+                client_id=client.client_id,
+                extra={"params": params},
+                issued_at=now,
+                expires_at=now + lifespan,
+            )
+        )
+        return PushedRequestSchema(
+            request_uri=request_uri, expires_in=int(lifespan.total_seconds())
+        )
+
+    async def _load_pushed(
+        self, client: OIDCClientConfig, request_uri: str
+    ) -> tuple[dict[str, str], str]:
+        if not request_uri.startswith(PAR_PREFIX):
+            raise InvalidRequestURIError(redirectable=False)
+        signature = token_digest(request_uri, self._secret)
+        record = await self._repo.get_token(signature)
+        if (
+            record is None
+            or record.kind is not TokenKind.PUSHED_REQUEST
+            or record.client_id != client.client_id
+            or not record.active(utcnow())
+        ):
+            raise InvalidRequestURIError(redirectable=False)
+        return dict(record.extra.get("params") or {}), signature
+
+    # ---- responses -------------------------------------------------------------------
 
     def authorization_url(self, params: dict[str, str]) -> str:
         return f"{self._issuer}{AUTHORIZATION_PATH}?{urlencode(params)}"
 
-    def error_redirect(
+    def error_response(
         self,
         request_or_uri: AuthorizationRequestSchema | str,
         error: OAuth2Error,
         state: str | None = None,
-    ) -> str:
+        mode: ResponseMode | str = "query",
+    ) -> AuthorizationResponseSchema:
         if isinstance(request_or_uri, AuthorizationRequestSchema):
-            redirect_uri, state = request_or_uri.redirect_uri, request_or_uri.state
+            redirect_uri = request_or_uri.redirect_uri
+            state, mode = request_or_uri.state, request_or_uri.response_mode
         else:
             redirect_uri = request_or_uri
         params = {"error": error.error, "error_description": error.description}
         if state:
             params["state"] = state
         params["iss"] = self._issuer
-        return append_query(redirect_uri, params)
-
-    def redirect_for_unvalidated(
-        self, params: dict[str, str], error: OAuth2Error
-    ) -> str | None:
-        """Redirect target for an error raised by ``parse`` (None → show an error page)."""
-        if not error.redirectable:
-            return None
-        client = self._registry.get(params.get("client_id"))
-        if client is None:
-            return None
-        redirect_uri = params.get("redirect_uri") or (
-            client.redirect_uris[0] if len(client.redirect_uris) == 1 else ""
+        return AuthorizationResponseSchema(
+            redirect_uri=redirect_uri, params=params, mode=mode
         )
-        if redirect_uri not in client.redirect_uris:
-            return None
-        return self.error_redirect(redirect_uri, error, params.get("state"))
 
     async def authorize(
         self, request: AuthorizationRequestSchema, user: AuthenticatedUserSchema | None
@@ -263,7 +399,7 @@ class AuthorizeService:
                 params["prompt"] = " ".join(prompt)
             else:
                 params.pop("prompt", None)
-            params["auth_after"] = str(epoch(now))
+            params["auth_after"] = self._signed_auth_after(client.client_id, epoch(now))
             return AuthorizeOutcomeSchema(
                 kind=AuthorizeOutcomeKind.LOGIN,
                 url=self.authorization_url(params),
@@ -276,7 +412,7 @@ class AuthorizeService:
         scopes, audience = granted
         return AuthorizeOutcomeSchema(
             kind=AuthorizeOutcomeKind.REDIRECT,
-            url=await self._issue_code(request, user, scopes, audience, now),
+            response=await self._issue_code(request, user, scopes, audience, now),
         )
 
     @staticmethod
@@ -357,7 +493,11 @@ class AuthorizeService:
         scopes: list[str],
         audience: list[str],
         now: datetime,
-    ) -> str:
+    ) -> AuthorizationResponseSchema:
+        if request.pushed_request is not None and not await self._repo.mark_used(
+            request.pushed_request, now
+        ):
+            raise InvalidRequestURIError("The request_uri has already been used.")
         code = CODE_PREFIX + random_token(32)
         subject = await self._repo.get_or_create_subject(user.username)
         auth_time = user.auth_time or user.first_factor_at or now
@@ -387,7 +527,9 @@ class AuthorizeService:
         if request.state:
             params["state"] = request.state
         params["iss"] = self._issuer
-        return append_query(request.redirect_uri, params)
+        return AuthorizationResponseSchema(
+            redirect_uri=request.redirect_uri, params=params, mode=request.response_mode
+        )
 
     # ---- consent page ----------------------------------------------------------------
 
@@ -419,7 +561,7 @@ class AuthorizeService:
 
     async def respond_consent(
         self, challenge_id: str, username: str, *, accept: bool, remember: bool
-    ) -> str:
+    ) -> AuthorizationResponseSchema:
         """Record the user's decision; returns where the browser goes next."""
         consent = await self._pending_consent(challenge_id, username)
         client = self._registry.get(consent.client_id)
@@ -435,14 +577,7 @@ class AuthorizeService:
         ):
             raise ConsentNotFoundError
         if not accept:
-            redirect_uri = (
-                consent.form_data.get("redirect_uri") or client.redirect_uris[0]
-            )
-            if redirect_uri not in client.redirect_uris:
-                redirect_uri = client.redirect_uris[0]
-            return self.error_redirect(
-                redirect_uri, AccessDeniedError(), consent.form_data.get("state")
-            )
+            return await self._denied_response(client, consent.form_data)
         duration = client.pre_configured_consent_duration
         if remember and client.consent_mode == "pre-configured" and duration:
             await self._repo.create_preconfiguration(
@@ -455,4 +590,23 @@ class AuthorizeService:
                     expires_at=now + duration,
                 )
             )
-        return self.authorization_url({**consent.form_data, "consent_id": challenge_id})
+        return AuthorizationResponseSchema(
+            redirect_uri=self.authorization_url(
+                {**consent.form_data, "consent_id": challenge_id}
+            )
+        )
+
+    async def _denied_response(
+        self, client: OIDCClientConfig, form_data: dict[str, Any]
+    ) -> AuthorizationResponseSchema:
+        """access_denied for the original request (re-parsed: it may be a pushed one)."""
+        try:
+            request = await self.parse({k: str(v) for k, v in form_data.items()})
+        except OAuth2Error:
+            redirect_uri = str(form_data.get("redirect_uri") or "")
+            if redirect_uri not in client.redirect_uris:
+                redirect_uri = client.redirect_uris[0]
+            return self.error_response(
+                redirect_uri, AccessDeniedError(), form_data.get("state")
+            )
+        return self.error_response(request, AccessDeniedError())

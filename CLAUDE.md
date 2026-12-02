@@ -13,7 +13,8 @@ SSO 인증 포털이다. 코드 복사가 아니라 **기능 이식**이며, 메
   엔드포인트별 요청 수 제한(Redis 고정 창, 429)
 - 이메일 링크 비밀번호 재설정, 이메일 OTC 세션 상승(elevation), 비밀번호 변경
 - OpenID Connect 1.0 / OAuth 2.0 프로바이더(인가 코드+PKCE, refresh, client_credentials,
-  introspection, revocation, userinfo, discovery/JWKS, consent)
+  introspection, revocation, userinfo, discovery/JWKS, consent, PAR, response_mode query/fragment/form_post,
+  `private_key_jwt`, 커스텀 스코프·클레임 정책)
 - Jinja2 서버 렌더링 포털(`app/templates/web`) + 이메일 템플릿(`app/templates/email`)
 
 ## Commands
@@ -85,6 +86,11 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   면제 응답(예: OIDC 토큰 200)은 카운트를 돌려준다. Redis 장애 시 허용(fail-open). 테스트는 conftest가 매번 초기화.
 - **elevation** (`identity/services/elevation_service.py`): 2FA 장치 등록/삭제·비밀번호 변경 전
   이메일 OTC로 세션 상승. 엔드포인트는 `ElevatedSession` 의존성으로 강제.
+- **OIDC 인가** (`oidc/services/authorize_service.py`): PAR 요청은 `oauth2_tokens`(kind `par`)에 저장하고
+  로그인·동의 재개 시 `client_id`+`request_uri`만 이어 받아 코드 발급 때 소모한다. 재인증 시각 `auth_after`는
+  HMAC 서명값이라 위조해도 `prompt=login`/`max_age`를 건너뛸 수 없다. 응답 전달(query/fragment/form_post)은
+  `entrypoints/api/oidc/responses.py`. 클라이언트 인증은 `client_auth.py`(basic/post/none/`private_key_jwt`,
+  assertion `jti`는 kind `assertion` 토큰으로 1회만 허용), 클레임은 `claims.py`(커스텀 스코프·`claims_policy`).
 
 ### 규약 / 주의점
 

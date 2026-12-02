@@ -21,6 +21,13 @@ from app.domain.oidc.schemas.oidc import (
     TokenRecordSchema,
 )
 from app.domain.oidc.services.authorize_service import epoch
+from app.domain.oidc.services.claims import ClaimsResolver
+from app.domain.oidc.services.client_auth import (
+    INTROSPECTION_PATH,
+    REVOCATION_PATH,
+    TOKEN_PATH,
+    ClientAuthenticator,
+)
 from app.domain.oidc.services.clients import ClientRegistry
 from app.domain.oidc.services.errors import (
     InvalidGrantError,
@@ -46,23 +53,6 @@ logger = logging.getLogger(__name__)
 
 ACCESS_PREFIX = "authelia_at_"
 REFRESH_PREFIX = "authelia_rt_"
-_USER_ONLY_SCOPES = {"openid", "offline_access", "profile", "email", "groups"}
-
-
-def build_claims(scopes: list[str], user: UserDetailsSchema) -> dict[str, Any]:
-    """Standard claims released for the granted scopes."""
-    claims: dict[str, Any] = {}
-    if "profile" in scopes:
-        claims["name"] = user.display_name
-        claims["preferred_username"] = user.username
-    if "email" in scopes and user.emails:
-        claims["email"] = user.emails[0]
-        claims["email_verified"] = True
-        if len(user.emails) > 1:
-            claims["alt_emails"] = user.emails[1:]
-    if "groups" in scopes:
-        claims["groups"] = list(user.groups)
-    return claims
 
 
 def _verify_pkce(verifier: str | None, challenge: str, method: str) -> bool:
@@ -79,6 +69,7 @@ class TokenService:
         self,
         repo: OIDCRepository,
         registry: ClientRegistry,
+        clients: ClientAuthenticator,
         keys: KeyManager,
         users: UserService,
         config: OIDCConfig,
@@ -88,6 +79,8 @@ class TokenService:
     ) -> None:
         self._repo = repo
         self._registry = registry
+        self._clients = clients
+        self._claims = ClaimsResolver(config)
         self._keys = keys
         self._users = users
         self._config = config
@@ -102,9 +95,7 @@ class TokenService:
     async def exchange(
         self, form: dict[str, str], authorization: str | None
     ) -> IssuedTokensSchema:
-        client = self._registry.authenticate(
-            authorization, form.get("client_id"), form.get("client_secret")
-        )
+        client = await self._clients.authenticate(form, authorization, TOKEN_PATH)
         grant_type = form.get("grant_type", "")
         if grant_type not in (
             "authorization_code",
@@ -205,7 +196,8 @@ class TokenService:
         if client.public:
             raise UnauthorizedClientError
         scopes = form.get("scope", "").split()
-        if any(s in _USER_ONLY_SCOPES or s not in client.scopes for s in scopes):
+        user_scopes = self._claims.user_scopes()
+        if any(s in user_scopes or s not in client.scopes for s in scopes):
             raise InvalidScopeError
         audience = form.get("audience", "").split()
         if any(a not in client.audience for a in audience):
@@ -318,7 +310,7 @@ class TokenService:
             claims["amr"] = source.extra["amr"]
         if source.extra.get("nonce"):
             claims["nonce"] = source.extra["nonce"]
-        claims.update(build_claims(scopes, user))
+        claims.update(self._claims.id_token_claims(client, scopes, user))
         header = {"alg": alg, "kid": key.kid, "typ": "JWT"}
         return jwt.encode(header, claims, key, algorithms=[alg])
 
@@ -340,15 +332,19 @@ class TokenService:
         user = await self._users.get_details(record.username)
         if user is None:
             raise InvalidTokenError("The user no longer exists.")
-        return {"sub": record.subject, **build_claims(record.scopes, user)}
+        client = self._registry.get(record.client_id)
+        return {
+            "sub": record.subject,
+            **self._claims.userinfo_claims(client, record.scopes, user),
+        }
 
     # ---- introspection / revocation --------------------------------------------------
 
     async def introspect(
         self, form: dict[str, str], authorization: str | None
     ) -> IntrospectionSchema:
-        caller = self._registry.authenticate(
-            authorization, form.get("client_id"), form.get("client_secret")
+        caller = await self._clients.authenticate(
+            form, authorization, INTROSPECTION_PATH
         )
         token = form.get("token")
         if not token:
@@ -357,7 +353,7 @@ class TokenService:
         now = utcnow()
         if (
             record is None
-            or record.kind is TokenKind.CODE
+            or record.kind not in (TokenKind.ACCESS, TokenKind.REFRESH)
             or not record.active(now)
             or (
                 caller.client_id != record.client_id
@@ -378,14 +374,12 @@ class TokenService:
         )
 
     async def revoke(self, form: dict[str, str], authorization: str | None) -> None:
-        caller = self._registry.authenticate(
-            authorization, form.get("client_id"), form.get("client_secret")
-        )
+        caller = await self._clients.authenticate(form, authorization, REVOCATION_PATH)
         token = form.get("token")
         if not token:
             raise InvalidRequestError("Missing token.")
         record = await self._repo.get_token(self._digest(token))
-        if record is None or record.kind is TokenKind.CODE:
+        if record is None or record.kind not in (TokenKind.ACCESS, TokenKind.REFRESH):
             return  # RFC 7009 §2.2: unknown tokens are not an error
         if record.client_id != caller.client_id:
             logger.info(

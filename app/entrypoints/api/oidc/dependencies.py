@@ -8,6 +8,8 @@ from fastapi import Depends, Request
 
 from app.domain.oidc.repositories.oidc_repository import OIDCRepository
 from app.domain.oidc.services.authorize_service import AuthorizeService
+from app.domain.oidc.services.claims import ClaimsResolver
+from app.domain.oidc.services.client_auth import ClientAuthenticator
 from app.domain.oidc.services.clients import ClientRegistry
 from app.domain.oidc.services.keys import KeyManager
 from app.domain.oidc.services.token_service import TokenService
@@ -46,7 +48,7 @@ def get_key_manager(config: OIDCConfigDep) -> KeyManager:
 
 
 def get_client_registry(config: OIDCConfigDep) -> ClientRegistry:
-    return ClientRegistry(config)
+    return ClientRegistry.for_config(config)
 
 
 def get_issuer(request: Request, resolver: CookieResolverDep) -> str:
@@ -78,10 +80,34 @@ def get_authorize_service(
     )
 
 
+def get_client_authenticator(
+    session: DBSession, registry: ClientRegistryDep, issuer: Issuer
+) -> ClientAuthenticator:
+    return ClientAuthenticator(
+        registry,
+        OIDCRepository(session),
+        issuer=issuer,
+        hmac_secret=settings.oidc_hmac_secret.get_secret_value(),
+    )
+
+
+ClientAuthenticatorDep = Annotated[
+    ClientAuthenticator, Depends(get_client_authenticator)
+]
+
+
+def get_claims_resolver(config: OIDCConfigDep) -> ClaimsResolver:
+    return ClaimsResolver(config)
+
+
+ClaimsResolverDep = Annotated[ClaimsResolver, Depends(get_claims_resolver)]
+
+
 def get_token_service(
     session: DBSession,
     config: OIDCConfigDep,
     registry: ClientRegistryDep,
+    clients: ClientAuthenticatorDep,
     keys: KeyManagerDep,
     users: UserServiceDep,
     issuer: Issuer,
@@ -89,6 +115,7 @@ def get_token_service(
     return TokenService(
         OIDCRepository(session),
         registry,
+        clients,
         keys,
         users,
         config,

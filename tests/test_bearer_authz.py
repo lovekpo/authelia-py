@@ -238,18 +238,32 @@ def test_bearer_client_requirements() -> None:
 async def test_code_flow_token_opens_protected_site(client: AsyncClient) -> None:
     """End to end: login → consent → code (PKCE) → token → forward-auth with Bearer."""
     from tests.conftest import login
-    from tests.test_oidc import _consent, authorize, pkce_pair, query
+    from tests.test_oidc import _consent, pkce_pair, query
 
     await login(client)
     verifier, challenge = pkce_pair()
-    resp = await authorize(
-        client,
-        client_id="bearer-app",
-        redirect_uri="https://bearer.example.com/callback",
-        scope="openid authelia.bearer.authz",
-        audience="https://singlefactor.example.com",
-        code_challenge=challenge,
-        code_challenge_method="S256",
+    request = {
+        "response_type": "code",
+        "client_id": "bearer-app",
+        "redirect_uri": "https://bearer.example.com/callback",
+        "scope": "openid authelia.bearer.authz",
+        "audience": "https://singlefactor.example.com",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": "state-123",
+    }
+    # Bearer clients must push the request first (PAR).
+    direct = await client.get("/api/oidc/authorization", params=request)
+    assert query(direct)["error"] == "invalid_request"
+    pushed = await client.post(
+        "/api/oidc/pushed-authorization-request",
+        data=request,
+        headers=_basic("bearer-app", "bearer-app-secret"),
+    )
+    assert pushed.status_code == 201, pushed.text
+    resp = await client.get(
+        "/api/oidc/authorization",
+        params={"client_id": "bearer-app", "request_uri": pushed.json()["request_uri"]},
     )
     submitted = await _consent(client, resp, "accept")
     back = await client.get(submitted.headers["location"])
