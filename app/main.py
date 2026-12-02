@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from app.entrypoints.api.dependencies import build_notifier
 from app.entrypoints.api.health import router as health_router
 from app.entrypoints.api.oidc.router import oidc_router
+from app.entrypoints.api.rate_limit import RateLimitMiddleware
 from app.entrypoints.api.v1.router import v1_router
 from app.entrypoints.web.router import web_router
 from app.infrastructure.config import log_config_sources, settings
@@ -71,6 +72,7 @@ def create_app() -> FastAPI:
         redoc_url=None,
     )
     register_exception_handlers(app)
+    app.add_middleware(RateLimitMiddleware)
     app.include_router(health_router)
     app.include_router(v1_router, prefix="/api/v1")
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

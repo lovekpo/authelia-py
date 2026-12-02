@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import pytest
 from httpx import AsyncClient
 
+from app.infrastructure.config import RegulationConfig, settings
 from tests.conftest import login
 
 
@@ -80,6 +82,61 @@ async def test_regulation_bans_after_max_retries(client: AsyncClient) -> None:
         "/api/v1/firstfactor", json={"username": "harry", "password": "password"}
     )
     assert resp.status_code == 401
+
+
+async def _attempt(client: AsyncClient, username: str, password: str, ip: str) -> int:
+    resp = await client.post(
+        "/api/v1/firstfactor",
+        json={"username": username, "password": password},
+        headers={"X-Forwarded-For": ip},
+    )
+    return resp.status_code
+
+
+async def test_regulation_ip_mode_bans_the_address(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings.regulation, "modes", ["ip"])
+    attacker, other = "203.0.113.10", "203.0.113.20"
+    # One address walking through usernames: each user only fails once.
+    for user in ("harry", "bob", "john"):
+        assert await _attempt(client, user, "bad", attacker) == 401
+    # The address is banned, even with valid credentials for a fresh username…
+    assert await _attempt(client, "harry", "password", attacker) == 401
+    # …while the users themselves are not banned elsewhere.
+    assert await _attempt(client, "harry", "password", other) == 200
+
+
+async def test_regulation_user_mode_ignores_spread_attempts(
+    client: AsyncClient,
+) -> None:
+    assert settings.regulation.modes == ["user"]
+    for user in ("harry", "bob", "john"):
+        assert await _attempt(client, user, "bad", "203.0.113.10") == 401
+    assert await _attempt(client, "harry", "password", "203.0.113.10") == 200
+
+
+async def test_regulation_both_modes(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings.regulation, "modes", ["user", "ip"])
+    # The user is banned via several addresses (user mode)…
+    for ip in ("203.0.113.1", "203.0.113.2", "203.0.113.3"):
+        assert await _attempt(client, "harry", "bad", ip) == 401
+    assert await _attempt(client, "harry", "password", "203.0.113.4") == 401
+    # …and an address via several users (ip mode).
+    for user in ("bob", "john", "disabled"):
+        assert await _attempt(client, user, "bad", "198.51.100.1") == 401
+    assert await _attempt(client, "bob", "password", "198.51.100.1") == 401
+    assert await _attempt(client, "bob", "password", "198.51.100.2") == 200
+
+
+def test_regulation_modes_validation() -> None:
+    assert RegulationConfig(modes=["ip", "ip", "user"]).modes == ["ip", "user"]
+    with pytest.raises(ValueError):
+        RegulationConfig(modes=[])
+    with pytest.raises(ValueError):
+        RegulationConfig(modes=["device"])
 
 
 async def test_validation_error_does_not_echo_password(client: AsyncClient) -> None:

@@ -224,6 +224,7 @@ class TokenService:
                 subject=client.client_id,
                 scopes=scopes,
                 audience=audience,
+                extra={"client_credentials": True},
                 issued_at=now,
                 expires_at=now + lifespan,
             )
@@ -257,7 +258,10 @@ class TokenService:
                 signature=self._digest(access),
                 kind=TokenKind.ACCESS,
                 scopes=scopes,
-                extra={"auth_time": source.extra.get("auth_time")},
+                extra={
+                    "auth_time": source.extra.get("auth_time"),
+                    "amr": source.extra.get("amr"),
+                },
                 expires_at=now + lifespans.access_token,
                 **common,
             )

@@ -35,6 +35,9 @@ from app.domain.notification.services.notification_service import (
     NotificationService,
     Notifier,
 )
+from app.domain.oidc.repositories.oidc_repository import OIDCRepository
+from app.domain.oidc.services.bearer_authz_service import BearerAuthzService
+from app.domain.oidc.services.clients import ClientRegistry
 from app.domain.preference.repositories.preference_repository import (
     PreferenceRepository,
 )
@@ -307,6 +310,22 @@ PasswordResetServiceDep = Annotated[
 ]
 ElevationServiceDep = Annotated[ElevationService, Depends(get_elevation_service)]
 AuthzServiceDep = Annotated[AuthzService, Depends(get_authz_service)]
+
+
+def get_bearer_authz_service(session: DBSession) -> BearerAuthzService | None:
+    """Bearer (OIDC access token) authorization; None when no provider is configured."""
+    if settings.oidc is None:
+        return None
+    return BearerAuthzService(
+        OIDCRepository(session),
+        ClientRegistry(settings.oidc),
+        hmac_secret=settings.oidc_hmac_secret.get_secret_value(),
+    )
+
+
+BearerAuthzServiceDep = Annotated[
+    BearerAuthzService | None, Depends(get_bearer_authz_service)
+]
 
 
 # --- current session ------------------------------------------------------------------

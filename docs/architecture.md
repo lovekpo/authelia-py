@@ -23,6 +23,7 @@ flowchart LR
     WA[webauthn]
     DUO[duo]
     OP[oidc]
+    RL[ratelimit]
   end
   subgraph infrastructure
     CFG[config]
@@ -30,7 +31,8 @@ flowchart LR
     R[(Redis)]
     TPL[Jinja2 templates]
   end
-  API --> AUTHN & AUTHZ & SESS & ID & TOTP & WA & DUO & PREF
+  API --> AUTHN & AUTHZ & SESS & ID & TOTP & WA & DUO & PREF & RL
+  API -->|Bearer| OP
   WEB --> AUTHN & SESS & ID
   OIDC --> OP & SESS & USER
   CLI --> REG & ID & OP & TOTP
@@ -38,6 +40,7 @@ flowchart LR
   ID --> NOTIF & USER & SESS
   USER -->|file / LDAP| CFG
   REG & ID & PREF & TOTP & WA & DUO & OP --> DB
+  RL --> R
   SESS --> R
   NOTIF --> TPL
 ```
@@ -52,7 +55,7 @@ sequenceDiagram
   participant U as Upstream app
   B->>P: GET https://secure.example.com/x
   P->>A: GET /api/v1/authz/forward-auth (X-Forwarded-Host/Uri/Proto/Method, Cookie)
-  A->>A: cookie domain for target → load session (Redis)
+  A->>A: authn strategies in order: Authorization (Basic / Bearer) → session cookie (Redis)
   A->>A: Authorizer.policy_for(target, subject) × session level
   alt allowed
     A-->>P: 200 + Remote-User/Groups/Name/Email
@@ -60,16 +63,24 @@ sequenceDiagram
   else not authenticated enough
     A-->>P: 302 Location: https://auth.example.com/?rd=...&rm=GET
     P-->>B: 302 → portal (login, 2FA) → back to rd
+  else header credentials valid but not enough
+    A-->>P: 401 WWW-Authenticate (407 for Proxy-Authorization)
   else denied
     A-->>P: 403
   end
 ```
 
+Rate limiting runs before routing (`entrypoints/api/rate_limit.py`, pure ASGI): sensitive
+endpoints are mapped to `server.endpoints.rate_limits.<name>`, counted per client IP in
+Redis fixed windows (`{prefix}:ratelimit:…`), and answered with 429 + `Retry-After`.
+Refused requests and exempt responses (e.g. a successful OIDC token request) give their
+quota back. An unreachable Redis fails open — regulation still guards logins.
+
 ## 3. Data model
 
 | Table | Feature | Purpose |
 |---|---|---|
-| `authentication_logs` | regulation | every 1FA/2FA attempt (ban decisions, audit) |
+| `authentication_logs` | regulation | every 1FA/2FA attempt (ban decisions per user / IP, audit) |
 | `user_preferences` | preference | preferred 2FA method |
 | `identity_verifications` | identity | password-reset links (token digest only) |
 | `one_time_codes` | identity | elevation codes (digest only, attempt counter) |

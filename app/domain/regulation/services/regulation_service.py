@@ -1,7 +1,8 @@
-"""Brute-force regulation: ban a user after too many failures within ``find_time``.
+"""Brute-force regulation: ban after too many failures within ``find_time``.
 
-A user is banned when their latest ``max_retries`` attempts are all failures (no
-success in between) and the oldest of them is within ``find_time`` of the newest.
+Per mode (``regulation.modes``) the subject is the username (``user``) or the client IP
+(``ip``). A subject is banned when its latest ``max_retries`` attempts are all failures
+(no success in between) and the oldest of them is within ``find_time`` of the newest.
 The ban lasts ``ban_time`` from the newest failure. Attempts made while banned are
 logged with ``banned=True`` and do not extend the ban.
 """
@@ -42,12 +43,28 @@ class RegulationService:
     def enabled(self) -> bool:
         return self._config.max_retries > 0
 
-    async def banned_until(self, username: str) -> datetime | None:
+    async def banned_until(
+        self, username: str, remote_ip: str | None = None
+    ) -> datetime | None:
+        """End of the longest active ban among the enabled modes (None = not banned)."""
         if not self.enabled:
             return None
+        bans = []
+        if "user" in self._config.modes:
+            bans.append(await self._ban_end(username=username))
+        if "ip" in self._config.modes and remote_ip:
+            bans.append(await self._ban_end(remote_ip=remote_ip))
+        active = [b for b in bans if b is not None]
+        return max(active) if active else None
+
+    async def _ban_end(
+        self, *, username: str | None = None, remote_ip: str | None = None
+    ) -> datetime | None:
         now = utcnow()
         since = now - self._config.find_time - self._config.ban_time
-        attempts = await self._repo.recent(username, since, self._config.max_retries)
+        attempts = await self._repo.recent(
+            since, self._config.max_retries, username=username, remote_ip=remote_ip
+        )
         if len(attempts) < self._config.max_retries:
             return None
         if any(a.successful for a in attempts):
@@ -65,10 +82,15 @@ class RegulationService:
 
         Fail closed: if the log cannot be read the ``StorageError`` propagates (503).
         """
-        until = await self.banned_until(username)
+        until = await self.banned_until(username, context.remote_ip)
         if until is None:
             return
-        logger.warning("user %s is banned until %s", username, until.isoformat())
+        logger.warning(
+            "user %s (ip %s) is banned until %s",
+            username,
+            context.remote_ip,
+            until.isoformat(),
+        )
         await self._append(username, False, "ban", context, banned=True)
         raise UserBannedError(until)
 

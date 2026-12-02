@@ -12,6 +12,34 @@ server:
   port: 9091
   # Only these peers may set X-Forwarded-For / -Host / -Proto.
   trusted_proxies: ["127.0.0.1/32", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+  # endpoints:
+    # How forward-auth requests are authenticated, per implementation
+    # (forward-auth | auth-request | ext-authz). Strategies are tried in order.
+    # Default for every implementation: HeaderAuthorization [basic], then CookieSession.
+    #   HeaderAuthorization                 Authorization       → 401 WWW-Authenticate
+    #   HeaderProxyAuthorization            Proxy-Authorization → 407 Proxy-Authenticate
+    #   HeaderAuthRequestProxyAuthorization Proxy-Authorization → 401 (auth-request only)
+    #   CookieSession                       the portal session cookie
+    # schemes: basic (username/password, one factor) and/or bearer (OIDC access tokens
+    # granted the `authelia.bearer.authz` scope — see identity_providers.oidc.clients).
+    # authz:
+    #   forward-auth:
+    #     authn_strategies:
+    #       - name: HeaderAuthorization
+    #         schemes: [basic, bearer]
+    #       - name: CookieSession
+    # Per-client-IP limits (429 + Retry-After). Every endpoint has defaults; override
+    # with `buckets`, or `enable: false`. Endpoints: health, reset_password_start,
+    # reset_password_finish, second_factor_totp, second_factor_duo,
+    # session_elevation_start, session_elevation_finish, openid_connect_token,
+    # openid_connect_userinfo, openid_connect_introspection, openid_connect_revocation.
+    # rate_limits:
+    #   second_factor_totp:
+    #     enable: true
+    #     ipv6_mask: 64             # IPv6 clients are grouped per prefix
+    #     buckets:
+    #       - { period: 1m, requests: 30 }
+    #       - { period: 10m, requests: 50 }
 
 log:
   level: info                   # debug | info | warning | error
@@ -51,7 +79,9 @@ authentication_backend:
     search_email: false
     search_case_insensitive: false
     password:
-      algorithm: argon2         # argon2 | bcrypt | pbkdf2 | scrypt
+      algorithm: argon2         # argon2 | bcrypt | pbkdf2 | scrypt | sha2crypt
+      # sha2crypt_variant: sha512 # sha256 | sha512 ($5$ / $6$, verify works regardless)
+      # sha2crypt_iterations: 50000
   # ldap:                       # use either `file` or `ldap`
   #   address: ldaps://ldap.example.com
   #   implementation: custom    # custom | activedirectory | freeipa | lldap | glauth
@@ -121,6 +151,7 @@ regulation:
   max_retries: 3                # 0 disables
   find_time: 2m
   ban_time: 5m
+  modes: [user]                 # user (ban the username) and/or ip (ban the client IP)
 
 notifier:
   disable_startup_check: false
@@ -169,6 +200,15 @@ identity_validation:
 #         redirect_uris: ["https://app.example.com/oauth2/callback"]
 #         scopes: [openid, profile, email, groups, offline_access]
 #         grant_types: [authorization_code, refresh_token]
+#       - client_id: my-cli         # tokens usable as "Authorization: Bearer" at forward-auth
+#         client_secret: "$pbkdf2-sha512$..."
+#         consent_mode: explicit            # required with authelia.bearer.authz
+#         require_pkce: true                # required (S256)
+#         pkce_challenge_method: S256
+#         redirect_uris: ["http://localhost:8080/callback"]
+#         scopes: [openid, offline_access, authelia.bearer.authz]
+#         grant_types: [authorization_code, refresh_token]
+#         audience: ["https://app.example.com"]   # required: URLs the token may open
 #       - client_id: my-spa
 #         public: true
 #         redirect_uris: ["https://spa.example.com/callback"]

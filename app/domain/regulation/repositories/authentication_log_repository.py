@@ -28,13 +28,25 @@ class AuthenticationLogRepository:
             raise StorageError(str(exc)) from exc
 
     async def recent(
-        self, username: str, since: datetime, limit: int
+        self,
+        since: datetime,
+        limit: int,
+        *,
+        username: str | None = None,
+        remote_ip: str | None = None,
     ) -> list[AuthenticationAttemptSchema]:
-        """Newest-first attempts (excluding ban-time records) for ``username``."""
+        """Newest-first attempts (excluding ban-time records) for a username or an IP."""
+        if (username is None) == (remote_ip is None):
+            raise ValueError("pass exactly one of username / remote_ip")
+        key = (
+            AuthenticationLog.username == username
+            if username is not None
+            else AuthenticationLog.remote_ip == remote_ip
+        )
         stmt = (
             select(AuthenticationLog)
             .where(
-                AuthenticationLog.username == username,
+                key,
                 AuthenticationLog.time >= since,
                 AuthenticationLog.banned.is_(False),
             )

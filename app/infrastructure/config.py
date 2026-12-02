@@ -99,6 +99,142 @@ class _Section(BaseModel):
 # --------------------------------------------------------------------------------------
 
 
+class AuthzImplementation(StrEnum):
+    FORWARD_AUTH = "forward-auth"
+    AUTH_REQUEST = "auth-request"
+    EXT_AUTHZ = "ext-authz"
+
+
+class AuthnStrategyName(StrEnum):
+    # Authorization → WWW-Authenticate, 401
+    HEADER_AUTHORIZATION = "HeaderAuthorization"
+    # Proxy-Authorization → Proxy-Authenticate, 407
+    HEADER_PROXY_AUTHORIZATION = "HeaderProxyAuthorization"
+    # Proxy-Authorization → WWW-Authenticate, 401 (NGINX auth_request only passes 401/403)
+    HEADER_AUTH_REQUEST_PROXY_AUTHORIZATION = "HeaderAuthRequestProxyAuthorization"
+    COOKIE_SESSION = "CookieSession"
+
+
+class AuthnStrategyConfig(_Section):
+    name: AuthnStrategyName
+    # Header strategies only. "bearer" accepts OIDC access tokens granted the
+    # `authelia.bearer.authz` scope.
+    schemes: list[Literal["basic", "bearer"]] = ["basic"]
+
+    @property
+    def is_header(self) -> bool:
+        return self.name is not AuthnStrategyName.COOKIE_SESSION
+
+
+_DEFAULT_AUTHN_STRATEGIES = [
+    AuthnStrategyConfig(name=AuthnStrategyName.HEADER_AUTHORIZATION),
+    AuthnStrategyConfig(name=AuthnStrategyName.COOKIE_SESSION),
+]
+
+
+class AuthzEndpointConfig(_Section):
+    # Tried in order; the first one that authenticates the request wins.
+    authn_strategies: list[AuthnStrategyConfig] = Field(
+        default_factory=lambda: list(_DEFAULT_AUTHN_STRATEGIES), min_length=1
+    )
+
+
+class RateLimitBucketConfig(_Section):
+    period: Duration
+    requests: int = Field(gt=0)
+
+
+class EndpointRateLimitConfig(_Section):
+    enable: bool = True
+    # IPv6 clients are grouped by this prefix length (one /64 is usually one client).
+    ipv6_mask: int = Field(default=64, ge=48, le=128)
+    # Empty → the endpoint's defaults (see _DEFAULT_RATE_LIMIT_BUCKETS).
+    buckets: list[RateLimitBucketConfig] = []
+
+
+# (period, requests). Periods of session_elevation_* are multiples of the matching
+# identity_validation.elevated_session lifespan (code_lifespan / elevation_lifespan).
+_DEFAULT_RATE_LIMIT_BUCKETS: dict[str, list[tuple[float, int]]] = {
+    "health": [(60, 60)],
+    "reset_password_start": [(600, 5), (900, 10), (1800, 15)],
+    "reset_password_finish": [(60, 10), (120, 15)],
+    "second_factor_totp": [(60, 30), (120, 40), (600, 50)],
+    "second_factor_duo": [(60, 10), (120, 15)],
+    "session_elevation_start": [(1, 3), (2, 5), (12, 15)],
+    "session_elevation_finish": [(1, 3), (2, 5), (6, 15)],
+    "openid_connect_token": [(60, 30), (120, 40), (600, 50), (3600, 100)],
+    "openid_connect_userinfo": [(60, 30), (120, 40), (600, 50), (3600, 100)],
+    "openid_connect_introspection": [(60, 30), (120, 40), (600, 50), (3600, 100)],
+    "openid_connect_revocation": [(60, 30), (120, 40), (600, 50), (3600, 100)],
+}
+
+
+class RateLimitsConfig(_Section):
+    """Per-client-IP request limits for sensitive endpoints (429 + Retry-After)."""
+
+    health: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    reset_password_start: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    reset_password_finish: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    second_factor_totp: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    second_factor_duo: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    session_elevation_start: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    session_elevation_finish: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    openid_connect_token: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    openid_connect_userinfo: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    openid_connect_introspection: EndpointRateLimitConfig = EndpointRateLimitConfig()
+    openid_connect_revocation: EndpointRateLimitConfig = EndpointRateLimitConfig()
+
+    def get(self, name: str) -> EndpointRateLimitConfig:
+        return getattr(self, name)
+
+    def fill_defaults(self, weights: dict[str, timedelta]) -> None:
+        for name, defaults in _DEFAULT_RATE_LIMIT_BUCKETS.items():
+            limit = self.get(name)
+            if limit.buckets:
+                continue
+            unit = weights.get(name, timedelta(seconds=1))
+            limit.buckets = [
+                RateLimitBucketConfig(period=unit * period, requests=requests)
+                for period, requests in defaults
+            ]
+
+
+class ServerEndpointsConfig(_Section):
+    # Keyed by implementation: forward-auth | auth-request | ext-authz.
+    authz: dict[AuthzImplementation, AuthzEndpointConfig] = {}
+    rate_limits: RateLimitsConfig = RateLimitsConfig()
+
+    @field_validator("authz")
+    @classmethod
+    def _validate_authz(
+        cls, value: dict[AuthzImplementation, AuthzEndpointConfig]
+    ) -> dict[AuthzImplementation, AuthzEndpointConfig]:
+        for implementation, endpoint in value.items():
+            names = [s.name for s in endpoint.authn_strategies]
+            if len(names) != len(set(names)):
+                raise ValueError(f"authz {implementation}: duplicate authn strategy")
+            if (
+                AuthnStrategyName.HEADER_AUTH_REQUEST_PROXY_AUTHORIZATION in names
+                and implementation is not AuthzImplementation.AUTH_REQUEST
+            ):
+                raise ValueError(
+                    f"authz {implementation}: HeaderAuthRequestProxyAuthorization is "
+                    "only valid for auth-request"
+                )
+            for strategy in endpoint.authn_strategies:
+                if strategy.is_header and not strategy.schemes:
+                    raise ValueError(
+                        f"authz {implementation}: {strategy.name} needs a scheme"
+                    )
+        return value
+
+    def authn_strategies(
+        self, implementation: AuthzImplementation
+    ) -> list[AuthnStrategyConfig]:
+        endpoint = self.authz.get(implementation)
+        return endpoint.authn_strategies if endpoint else _DEFAULT_AUTHN_STRATEGIES
+
+
 class ServerConfig(_Section):
     host: str = "0.0.0.0"
     port: int = Field(default=9091, gt=0, lt=65536)
@@ -110,6 +246,7 @@ class ServerConfig(_Section):
         "172.16.0.0/12",
         "192.168.0.0/16",
     ]
+    endpoints: ServerEndpointsConfig = ServerEndpointsConfig()
 
 
 class LogConfig(_Section):
@@ -150,12 +287,14 @@ class DuoConfig(_Section):
 
 
 class PasswordHashingConfig(_Section):
-    algorithm: Literal["argon2", "bcrypt", "pbkdf2", "scrypt"] = "argon2"
+    algorithm: Literal["argon2", "bcrypt", "pbkdf2", "scrypt", "sha2crypt"] = "argon2"
     argon2_time_cost: int = 3
     argon2_memory_cost: int = 65536
     argon2_parallelism: int = 4
     bcrypt_cost: int = Field(default=12, ge=10, le=31)
     pbkdf2_iterations: int = 310000
+    sha2crypt_variant: Literal["sha256", "sha512"] = "sha512"
+    sha2crypt_iterations: int = Field(default=50000, ge=1000, le=999999999)
 
 
 class FileBackendConfig(_Section):
@@ -342,6 +481,14 @@ class RegulationConfig(_Section):
     max_retries: int = Field(default=3, ge=0)  # 0 disables regulation
     find_time: Duration = timedelta(minutes=2)
     ban_time: Duration = timedelta(minutes=5)
+    # "user": ban the username; "ip": ban the client IP (stops one IP from walking
+    # through many usernames). Both may be enabled.
+    modes: list[Literal["user", "ip"]] = Field(default=["user"], min_length=1)
+
+    @field_validator("modes")
+    @classmethod
+    def _unique_modes(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(value))
 
 
 class FilesystemNotifierConfig(_Section):
@@ -412,6 +559,8 @@ class OIDCLifespansConfig(_Section):
 
 
 ConsentMode = Literal["auto", "explicit", "implicit", "pre-configured"]
+# Scope that lets an access token authenticate forward-auth requests (Bearer scheme).
+BEARER_AUTHZ_SCOPE = "authelia.bearer.authz"
 GrantType = Literal["authorization_code", "refresh_token", "client_credentials"]
 TokenEndpointAuthMethod = Literal["client_secret_basic", "client_secret_post", "none"]
 
@@ -470,7 +619,23 @@ class OIDCClientConfig(_Section):
             and self.pre_configured_consent_duration is None
         ):
             self.pre_configured_consent_duration = timedelta(days=7)
+        if BEARER_AUTHZ_SCOPE in self.scopes:
+            self._validate_bearer_authz()
         return self
+
+    def _validate_bearer_authz(self) -> None:
+        """Tokens that open protected sites get the strictest client requirements."""
+        name = f"oidc client {self.client_id!r} ({BEARER_AUTHZ_SCOPE})"
+        if not self.audience:
+            raise ValueError(f"{name}: audience is required")
+        if "authorization_code" in self.grant_types:
+            if not self.require_pkce or self.pkce_challenge_method != "S256":
+                raise ValueError(
+                    f"{name}: require_pkce: true and pkce_challenge_method: S256 "
+                    "are required"
+                )
+            if self.consent_mode != "explicit":
+                raise ValueError(f"{name}: consent_mode must be explicit")
 
 
 class OIDCConfig(_Section):
@@ -546,6 +711,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_cross_fields(self) -> Settings:
+        elevated = self.identity_validation.elevated_session
+        self.server.endpoints.rate_limits.fill_defaults(
+            {
+                "session_elevation_start": elevated.code_lifespan,
+                "session_elevation_finish": elevated.elevation_lifespan,
+            }
+        )
         named = {n.name for n in self.access_control.networks}
         for rule in self.access_control.rules:
             for net in rule.networks:

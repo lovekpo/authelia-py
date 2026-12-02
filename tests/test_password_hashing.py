@@ -81,3 +81,34 @@ def test_zxcvbn_policy() -> None:
     policy.validate("correct-horse-battery-staple-91")
     with pytest.raises(PasswordPolicyError):
         policy.validate("password")
+
+
+# Test vectors from the SHA-crypt specification (Ulrich Drepper).
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        "$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5",
+        "$5$rounds=10000$saltstringsaltst$3xv.VbSHBb41AL9AvLeujZkZRBAwqFMz2.opqey6IcA",
+        "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBF"
+        "dcbYEdFCoEOfaS35inz1",
+    ],
+)
+def test_sha2crypt_spec_vectors(encoded: str) -> None:
+    assert verify_password("Hello world!", encoded)
+    assert not verify_password("Hello world?", encoded)
+
+
+@pytest.mark.parametrize("variant", ["sha256", "sha512"])
+def test_sha2crypt_hash_round_trip(variant: str) -> None:
+    config = PasswordHashingConfig(
+        algorithm="sha2crypt", sha2crypt_variant=variant, sha2crypt_iterations=5000
+    )
+    encoded = hash_password("correct horse", config)
+    assert encoded.startswith("$5$" if variant == "sha256" else "$6$")
+    assert verify_password("correct horse", encoded)
+    assert not verify_password("wrong horse", encoded)
+
+
+def test_sha2crypt_malformed() -> None:
+    with pytest.raises(UnsupportedHashError):
+        verify_password("x", "$6$rounds=notanumber$salt$hash")

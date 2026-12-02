@@ -26,6 +26,8 @@ class AuthzOutcome(StrEnum):
 
 class AuthzIdentitySchema(BaseModel):
     username: str = ""
+    # Set instead of username for OAuth2 client_credentials bearer tokens.
+    client_id: str = ""
     display_name: str = ""
     emails: list[str] = []
     groups: list[str] = []
@@ -54,6 +56,7 @@ class AuthzService:
         subject = SubjectSchema(
             username=identity.username if identity.level else "",
             groups=identity.groups if identity.level else [],
+            client_id=identity.client_id if identity.level else "",
         )
         policy = self._authorizer.policy_for(target, subject)
         authenticated = identity.level > AuthenticationLevel.NOT_AUTHENTICATED

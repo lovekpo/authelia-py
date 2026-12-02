@@ -18,6 +18,7 @@ import fakeredis.aioredis  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
+from redis.asyncio import Redis  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncSession,
     async_sessionmaker,
@@ -29,7 +30,7 @@ import app.infrastructure.orm_registry  # noqa: E402, F401  (registers all ORM m
 import tests.sqlite_compat  # noqa: E402, F401
 from app.infrastructure.config import settings  # noqa: E402
 from app.infrastructure.database import Base, get_db_session  # noqa: E402
-from app.infrastructure.redis import get_redis  # noqa: E402
+from app.infrastructure.redis import get_redis, redis_pool  # noqa: E402
 from app.main import app  # noqa: E402
 
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
@@ -59,6 +60,14 @@ def _clean_notifications() -> Iterator[None]:
     NOTIFICATION_FILE.unlink(missing_ok=True)
     yield
     NOTIFICATION_FILE.unlink(missing_ok=True)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _reset_rate_limits() -> AsyncGenerator[None]:
+    """Rate-limit counters live in the shared (memory://) pool, not the per-test fake."""
+    async with Redis(connection_pool=redis_pool) as redis:
+        await redis.flushdb()
+    yield
 
 
 def read_notifications() -> str:

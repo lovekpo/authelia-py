@@ -74,8 +74,11 @@ def crypto_hash(
         str | None, typer.Option(help="Password (prompted when omitted)")
     ] = None,
     algorithm: Annotated[
-        str, typer.Option(help="argon2 | bcrypt | pbkdf2 | scrypt")
+        str, typer.Option(help="argon2 | bcrypt | pbkdf2 | scrypt | sha2crypt")
     ] = "argon2",
+    variant: Annotated[
+        str, typer.Option(help="sha2crypt variant: sha256 | sha512")
+    ] = "sha512",
 ) -> None:
     """Hash a password for the users database or an OIDC client secret."""
     from app.domain.user.services.password_hashing import hash_password
@@ -83,7 +86,10 @@ def crypto_hash(
 
     if password is None:
         password = typer.prompt("Password", hide_input=True, confirmation_prompt=True)
-    config = PasswordHashingConfig(algorithm=algorithm)  # type: ignore[arg-type]
+    config = PasswordHashingConfig(
+        algorithm=algorithm,  # type: ignore[arg-type]
+        sha2crypt_variant=variant,  # type: ignore[arg-type]
+    )
     typer.echo(hash_password(password, config))
 
 

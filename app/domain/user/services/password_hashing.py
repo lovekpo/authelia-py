@@ -2,7 +2,8 @@
 
 Supported (verify): ``$argon2id$``/``$argon2i$`` (argon2-cffi), ``$2a$``/``$2b$``/``$2y$``
 (bcrypt), ``$pbkdf2[-sha256|-sha512]$`` and ``$scrypt$`` (hashlib, passlib-compatible
-layout) and ``$plaintext$`` (only meant for OIDC client secrets in development).
+layout), ``$5$``/``$6$`` SHA-crypt (libpass) and ``$plaintext$`` (only meant for OIDC
+client secrets in development).
 New hashes use the configured algorithm.
 """
 
@@ -16,6 +17,7 @@ import os
 import bcrypt
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
+from passlib.hash import sha256_crypt, sha512_crypt
 
 from app.infrastructure.config import PasswordHashingConfig
 
@@ -24,6 +26,9 @@ _PBKDF2_DIGESTS = {
     "pbkdf2-sha256": "sha256",
     "pbkdf2-sha512": "sha512",
 }
+
+
+_SHA2CRYPT = {"5": sha256_crypt, "6": sha512_crypt}
 
 
 class UnsupportedHashError(ValueError):
@@ -67,6 +72,11 @@ def hash_password(password: str, config: PasswordHashingConfig) -> str:
                 password.encode(), salt=salt, n=2**ln, r=r, p=p, maxmem=2**28, dklen=32
             )
             return f"$scrypt$ln={ln},r={r},p={p}${_ab64_encode(salt)}${_ab64_encode(digest)}"
+        case "sha2crypt":
+            handler = (
+                sha512_crypt if config.sha2crypt_variant == "sha512" else sha256_crypt
+            )
+            return handler.using(rounds=config.sha2crypt_iterations).hash(password)
     raise UnsupportedHashError(config.algorithm)  # pragma: no cover
 
 
@@ -122,6 +132,11 @@ def verify_password(password: str, encoded: str) -> bool:
         except (ValueError, KeyError) as exc:
             raise UnsupportedHashError("malformed scrypt hash") from exc
         return hmac.compare_digest(actual, expected)
+    if scheme in _SHA2CRYPT:
+        try:
+            return _SHA2CRYPT[scheme].verify(password, encoded)
+        except ValueError as exc:
+            raise UnsupportedHashError("malformed sha2crypt hash") from exc
     if scheme == "plaintext":
         return hmac.compare_digest(encoded.split("$", 2)[2].encode(), password.encode())
     raise UnsupportedHashError(f"unsupported hash scheme {scheme!r}")

@@ -7,12 +7,12 @@
 
 | 영역 | 내용 |
 |---|---|
-| Forward-auth | Traefik/Caddy(`forward-auth`), NGINX(`auth-request`), Envoy(`ext-authz`) · `Proxy-Authorization: Basic` |
-| 1차 인증 | 파일(YAML, argon2/bcrypt/pbkdf2/scrypt) · LDAP(ldap3) · 패스키 로그인 |
+| Forward-auth | Traefik/Caddy(`forward-auth`), NGINX(`auth-request`), Envoy(`ext-authz`) · 엔드포인트별 인증 전략(헤더 Basic / Bearer(OIDC 액세스 토큰) / 세션 쿠키) |
+| 1차 인증 | 파일(YAML, argon2/bcrypt/pbkdf2/scrypt/sha2crypt) · LDAP(ldap3) · 패스키 로그인 |
 | 2차 인증 | TOTP(pyotp) · WebAuthn(webauthn) · Duo Push(duo_client) |
 | 접근 제어 | domain / domain_regex / `{user}`·`{group}` 플레이스홀더 / resources / methods / networks / subject, 첫 매칭 규칙 승 |
 | 세션 | Redis, 권한 변경 시 ID 재발급, 비활성 타임아웃, remember-me, 다중 쿠키 도메인 |
-| 보안 | 브루트포스 규제(ban), 실패 응답 균일화 + 지연 패딩, CSRF(double-submit), 신뢰 프록시 기반 X-Forwarded-* |
+| 보안 | 브루트포스 규제(사용자/IP 단위 ban), 엔드포인트별 요청 수 제한(429), 실패 응답 균일화 + 지연 패딩, CSRF(double-submit), 신뢰 프록시 기반 X-Forwarded-* |
 | 계정 | 이메일 링크 비밀번호 재설정/취소, 비밀번호 변경, 이메일 OTC 세션 상승(elevation), 비밀번호 정책(standard/zxcvbn) |
 | 알림 | SMTP(aiosmtplib) / 파일, Jinja2 HTML+텍스트 메일 |
 | OIDC | 인가 코드 + PKCE, refresh_token, client_credentials, introspection, revocation, userinfo, discovery, JWKS, consent(explicit/implicit/pre-configured) |
@@ -58,6 +58,43 @@ uv run authelia-py validate-config
 
 허용 시 `Remote-User`, `Remote-Groups`, `Remote-Name`, `Remote-Email` 헤더를 반환한다.
 X-Forwarded-*는 `server.trusted_proxies` 대역 피어에서 온 경우에만 신뢰한다.
+
+### 인증 전략 (`server.endpoints.authz`)
+
+구현(`forward-auth` / `auth-request` / `ext-authz`)마다 요청을 인증할 방법을 순서대로 지정한다.
+기본값은 `HeaderAuthorization`(Basic) → `CookieSession`.
+
+| 전략 | 요청 헤더 | 실패 응답 |
+|---|---|---|
+| `HeaderAuthorization` | `Authorization` | 401 + `WWW-Authenticate` |
+| `HeaderProxyAuthorization` | `Proxy-Authorization` | 407 + `Proxy-Authenticate` |
+| `HeaderAuthRequestProxyAuthorization` | `Proxy-Authorization` | 401 + `WWW-Authenticate` (auth-request 전용) |
+| `CookieSession` | 포털 세션 쿠키 | 포털로 리다이렉트 |
+
+- `schemes: [basic]` — 사용자명/비밀번호(1차 인증, 규제 적용)
+- `schemes: [bearer]` — OIDC 액세스 토큰. 토큰에 `authelia.bearer.authz` 스코프가 있고, 대상 URL이
+  토큰의 audience와 클라이언트에 등록된 audience 아래(같은 scheme·host, 경로 접두사)여야 한다.
+  사용자 토큰은 그 사용자로(로그인에 2FA가 포함됐으면 two_factor), `client_credentials` 토큰은
+  `oauth2:client:<id>` subject로 접근 규칙을 평가한다. 다른 서비스용 Bearer 토큰은 건드리지 않고 다음 전략으로 넘긴다.
+- 헤더로 인증됐지만 정책을 충족하지 못하면 포털 리다이렉트 대신 그 전략의 챌린지(401/407)로 응답한다.
+
+```yaml
+server:
+  endpoints:
+    authz:
+      forward-auth:
+        authn_strategies:
+          - name: HeaderAuthorization
+            schemes: [basic, bearer]
+          - name: CookieSession
+```
+
+### 요청 수 제한 (`server.endpoints.rate_limits`)
+
+비밀번호 재설정, TOTP·Duo, 세션 상승, OIDC 토큰·userinfo·introspection·revocation, 헬스체크에
+클라이언트 IP별 제한을 건다(초과 시 429 + `Retry-After`). 모든 엔드포인트에 기본값이 있으며
+`buckets`로 바꾸거나 `enable: false`로 끈다. IPv6는 `ipv6_mask`(기본 /64) 단위로 묶는다.
+카운터는 Redis에 있어 워커 여러 개가 같은 한도를 공유한다.
 
 Traefik 예:
 
@@ -152,6 +189,9 @@ docker run -p 9091:9091 -e CONFIG_FILE=/config/config.yml -v $PWD/config:/config
 ## 원본과의 차이 / 제약
 
 - 설정 파일·DB 스키마·API 메시지는 Authelia와 호환되지 않는다 (기능 동등성 목표)
-- 미구현: 다국어(i18n), Prometheus 메트릭, sha512crypt 해시, OIDC 동적 클라이언트 등록·PAR·device flow
+- 미구현: 다국어(i18n), Prometheus 메트릭, OIDC PAR·JAR·device flow·implicit grant, `private_key_jwt` 클라이언트 인증
+- `authelia.bearer.authz` 클라이언트: 원본은 PAR(`require_pushed_authorization_requests`)도 요구하지만 PAR이 없어 PKCE(S256) + explicit consent만 강제한다
+- 요청 수 제한은 고정 창 방식이라 창 경계에서 순간적으로 최대 2배까지 허용될 수 있다 (원본은 토큰 버킷)
+- 인증 전략 `HeaderLegacy`와 `scheme_basic_cache_lifespan`은 지원하지 않는다
 - 개발 환경에서 OIDC `jwks` 미설정 시 기동마다 임시 키를 생성한다 (재시작하면 토큰 무효)
 - Duo API 타임아웃은 30초 고정

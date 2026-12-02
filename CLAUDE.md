@@ -9,7 +9,8 @@ SSO 인증 포털이다. 코드 복사가 아니라 **기능 이식**이며, 메
 
 - 리버스 프록시(Traefik/Caddy/NGINX/Envoy)용 **forward-auth** 인가 서버
 - 1차 인증(파일 YAML / LDAP), 2차 인증(TOTP · WebAuthn/패스키 · Duo Push)
-- 접근 제어 규칙(domain/regex/resources/methods/networks/subject), 세션(Redis), 브루트포스 규제
+- 접근 제어 규칙(domain/regex/resources/methods/networks/subject), 세션(Redis), 브루트포스 규제(user/ip 모드),
+  엔드포인트별 요청 수 제한(Redis 고정 창, 429)
 - 이메일 링크 비밀번호 재설정, 이메일 OTC 세션 상승(elevation), 비밀번호 변경
 - OpenID Connect 1.0 / OAuth 2.0 프로바이더(인가 코드+PKCE, refresh, client_credentials,
   introspection, revocation, userinfo, discovery/JWKS, consent)
@@ -50,8 +51,9 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
 - `app/domain/<feature>/{schemas,repositories(/models),services}` — 피처:
   `user`(백엔드·해싱·정책), `regulation`, `session`, `authorization`(규칙 엔진 + forward-auth 판정),
   `authentication`(1FA 오케스트레이션), `preference`, `identity`(재설정 링크·elevation 코드),
-  `notification`(SMTP/파일 + Jinja 메일), `totp`, `webauthn`, `duo`, `oidc`
+  `notification`(SMTP/파일 + Jinja 메일), `totp`, `webauthn`, `duo`, `oidc`, `ratelimit`
 - `app/entrypoints/api/` — `dependencies.py`(조립 루트), `session_cookie.py`(쿠키·리다이렉트),
+  `rate_limit.py`(경로 → `server.endpoints.rate_limits` 매핑 ASGI 미들웨어),
   `health.py`, `v1/{router,endpoints,schemas}`(JSON API, `/api/v1`), `oidc/`(OIDC 엔드포인트)
 - `app/entrypoints/web/` — Jinja2 포털 페이지(`router.py`), CSRF(`rendering.py`)
 - `app/entrypoints/cli/` — typer CLI(`main.py`), 정리 워커(`cleanup.py`)
@@ -59,14 +61,17 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
 ### 핵심 흐름
 
 - **forward-auth** (`v1/endpoints/authz.py`): 대상 URL(X-Forwarded-* / X-Original-URL / Envoy 경로) →
-  대상 도메인의 쿠키 설정으로 세션 로드(`load_active_session`) 또는 `Proxy-Authorization: Basic` →
-  `AuthzService.decide`(규칙 정책 × 인증 레벨) → 200(+Remote-* 헤더) / 302·303·401(포털로) / 403.
+  `server.endpoints.authz.<구현>.authn_strategies` 순서대로 인증(헤더 Basic / Bearer(OIDC 액세스 토큰,
+  `authelia.bearer.authz` 스코프 + audience) / 세션 쿠키) → `AuthzService.decide`(규칙 정책 × 인증 레벨) →
+  200(+Remote-* 헤더) / 302·303·401(포털로) / 헤더 전략이면 401·407 챌린지 / 403.
 - **규칙 엔진** (`authorization/services/authorizer.py`): 첫 매칭 규칙 승. 익명 사용자에게 subject
   기반 규칙(또는 `{user}`/`{group}` 플레이스홀더)이 걸리면 `one_factor`를 반환해 로그인을 먼저 요구.
 - **세션** (`session/services/session_service.py`): Redis에 세션 ID의 SHA-256 digest 키로 저장.
   권한 변경(1FA/2FA)마다 ID 재발급(fixation 방지), 비활성 타임아웃, remember-me, 사용자 정보 주기 갱신.
-- **규제** (`regulation/services/regulation_service.py`): 최근 `max_retries`번이 모두 실패이고
-  `find_time` 내면 `ban_time` 동안 차단. 실패 응답은 사유와 무관하게 동일(401) + 최소 지연 패딩.
+- **규제** (`regulation/services/regulation_service.py`): `modes`(user/ip)별로 최근 `max_retries`번이 모두
+  실패이고 `find_time` 내면 `ban_time` 동안 차단. 실패 응답은 사유와 무관하게 동일(401) + 최소 지연 패딩.
+- **요청 수 제한** (`ratelimit/`, `entrypoints/api/rate_limit.py`): 클라이언트 IP별 Redis 고정 창. 거절된 요청과
+  면제 응답(예: OIDC 토큰 200)은 카운트를 돌려준다. Redis 장애 시 허용(fail-open). 테스트는 conftest가 매번 초기화.
 - **elevation** (`identity/services/elevation_service.py`): 2FA 장치 등록/삭제·비밀번호 변경 전
   이메일 OTC로 세션 상승. 엔드포인트는 `ElevatedSession` 의존성으로 강제.
 

@@ -12,6 +12,7 @@ class AuthenticationLog(Base):
     __tablename__ = "authentication_logs"
     __table_args__ = (
         Index("ix_authentication_logs_username_time", "username", "time"),
+        Index("ix_authentication_logs_remote_ip_time", "remote_ip", "time"),
     )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)

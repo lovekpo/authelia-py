@@ -11,7 +11,12 @@ from app.domain.authorization.schemas.authorization import (
     SubjectSchema,
 )
 from app.domain.authorization.services.authorizer import Authorizer
-from app.infrastructure.config import AccessControlConfig, Policy, settings
+from app.infrastructure.config import (
+    AccessControlConfig,
+    Policy,
+    ServerEndpointsConfig,
+    settings,
+)
 from tests.conftest import login
 
 FORWARD_AUTH = "/api/v1/authz/forward-auth"
@@ -203,7 +208,7 @@ async def test_basic_auth(client: AsyncClient) -> None:
         FORWARD_AUTH,
         headers={
             **_forward("singlefactor.example.com"),
-            "Proxy-Authorization": f"Basic {good}",
+            "Authorization": f"Basic {good}",
         },
     )
     assert ok.status_code == 200
@@ -212,20 +217,81 @@ async def test_basic_auth(client: AsyncClient) -> None:
         FORWARD_AUTH,
         headers={
             **_forward("singlefactor.example.com"),
-            "Proxy-Authorization": f"Basic {bad}",
+            "Authorization": f"Basic {bad}",
         },
     )
     assert denied.status_code == 401
-    assert denied.headers["proxy-authenticate"].startswith("Basic")
-    # Basic auth is one factor only; a two_factor target is refused (no redirect loop).
+    assert denied.headers["www-authenticate"].startswith("Basic")
+    # Basic auth is one factor only; a two_factor target gets the challenge back
+    # (not a portal redirect, which would loop for a non-browser client).
     insufficient = await client.get(
         FORWARD_AUTH,
+        headers={**_forward("secure.example.com"), "Authorization": f"Basic {good}"},
+    )
+    assert insufficient.status_code == 401
+    assert insufficient.headers["www-authenticate"].startswith("Basic")
+
+
+async def test_unknown_scheme_falls_through_to_session(client: AsyncClient) -> None:
+    # An upstream app's own token is not ours to judge → normal portal redirect.
+    resp = await client.get(
+        FORWARD_AUTH,
+        headers={**_forward("secure.example.com"), "Authorization": "Bearer xyz"},
+    )
+    assert resp.status_code == 302
+
+
+async def test_proxy_authorization_strategy(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    endpoints = ServerEndpointsConfig.model_validate(
+        {
+            "authz": {
+                "forward-auth": {
+                    "authn_strategies": [
+                        {"name": "HeaderProxyAuthorization", "schemes": ["basic"]},
+                        {"name": "CookieSession"},
+                    ]
+                }
+            }
+        }
+    )
+    monkeypatch.setattr(settings.server, "endpoints", endpoints)
+    bad = base64.b64encode(b"john:nope").decode()
+    resp = await client.get(
+        FORWARD_AUTH,
         headers={
-            **_forward("secure.example.com"),
-            "Proxy-Authorization": f"Basic {good}",
+            **_forward("singlefactor.example.com"),
+            "Proxy-Authorization": f"Basic {bad}",
         },
     )
-    assert insufficient.status_code == 403
+    assert resp.status_code == 407
+    assert resp.headers["proxy-authenticate"].startswith("Basic")
+    # The Authorization header is no longer consulted.
+    good = base64.b64encode(b"john:password").decode()
+    ignored = await client.get(
+        FORWARD_AUTH,
+        headers={
+            **_forward("singlefactor.example.com"),
+            "Authorization": f"Basic {good}",
+        },
+    )
+    assert ignored.status_code == 302
+
+
+def test_auth_request_only_strategy_is_rejected_elsewhere() -> None:
+    with pytest.raises(ValueError, match="only valid for auth-request"):
+        ServerEndpointsConfig.model_validate(
+            {
+                "authz": {
+                    "forward-auth": {
+                        "authn_strategies": [
+                            {"name": "HeaderAuthRequestProxyAuthorization"}
+                        ]
+                    }
+                }
+            }
+        )
 
 
 async def test_unprotected_domain_is_401(client: AsyncClient) -> None:

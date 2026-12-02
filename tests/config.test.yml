@@ -3,6 +3,13 @@ app_env: test
 default_2fa_method: ""
 server:
   trusted_proxies: ["127.0.0.1/32", "10.0.0.0/8"]
+  endpoints:
+    authz:
+      forward-auth:
+        authn_strategies:
+          - name: HeaderAuthorization
+            schemes: [basic, bearer]
+          - name: CookieSession
 authentication_backend:
   refresh_interval: 5m
   file:
@@ -39,6 +46,9 @@ access_control:
     - domain: dev.example.com
       resources: ["^/api/.*"]
       methods: [GET]
+      policy: one_factor
+    - domain: api.example.com
+      subject: ["oauth2:client:bearer-machine"]
       policy: one_factor
 session:
   inactivity: 5m
@@ -141,3 +151,17 @@ identity_providers:
         grant_types: [client_credentials]
         scopes: [read, write]
         audience: ["https://api.example.com"]
+      - client_id: bearer-machine
+        client_secret: bearer-machine-secret
+        grant_types: [client_credentials]
+        scopes: [authelia.bearer.authz]
+        audience: ["https://api.example.com/v1"]
+      - client_id: bearer-app
+        client_secret: bearer-app-secret
+        authorization_policy: one_factor
+        consent_mode: explicit
+        require_pkce: true
+        pkce_challenge_method: S256
+        redirect_uris: ["https://bearer.example.com/callback"]
+        scopes: [openid, authelia.bearer.authz]
+        audience: ["https://singlefactor.example.com", "https://secure.example.com"]
