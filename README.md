@@ -12,7 +12,7 @@
 | 2차 인증 | TOTP(pyotp) · WebAuthn(webauthn) · Duo Push(duo_client) |
 | 접근 제어 | domain / domain_regex / `{user}`·`{group}` 플레이스홀더 / resources / methods / networks / subject, 첫 매칭 규칙 승 |
 | 세션 | Redis, 권한 변경 시 ID 재발급, 비활성 타임아웃, remember-me, 다중 쿠키 도메인 |
-| 보안 | 브루트포스 규제(사용자/IP 단위 ban), 엔드포인트별 요청 수 제한(429), 실패 응답 균일화 + 지연 패딩, CSRF(double-submit), 신뢰 프록시 기반 X-Forwarded-* |
+| 보안 | 브루트포스 규제(사용자/IP 단위 ban), 엔드포인트별 요청 수 제한(429), 실패 응답 균일화 + 지연 패딩, CSRF(`__Host-` double-submit, JSON API는 `application/json` 강제), open redirect 방지, 신뢰 프록시 기반 X-Forwarded-* |
 | 계정 | 이메일 링크 비밀번호 재설정/취소, 비밀번호 변경, 이메일 OTC 세션 상승(elevation), 비밀번호 정책(standard/zxcvbn) |
 | 알림 | SMTP(aiosmtplib) / 파일, Jinja2 HTML+텍스트 메일 |
 | OIDC | 인가 코드 + PKCE, refresh_token, client_credentials, introspection, revocation, userinfo, discovery, JWKS, consent(explicit/implicit/pre-configured), PAR, `response_mode`(query/fragment/form_post), `private_key_jwt`, 커스텀 스코프·클레임 |
@@ -323,6 +323,10 @@ uv run authelia-py storage encryption change-key        # 새 키 입력(프롬�
 - 미구현: 다국어(i18n), Prometheus 메트릭, OIDC JAR(`request` 객체)·device flow·implicit grant·`client_secret_jwt`
 - `private_key_jwt` 공개키는 설정에 직접 등록한다 (클라이언트 `jwks_uri` 조회는 미지원)
 - `authelia.bearer.authz` 코드 흐름 클라이언트는 원본처럼 PKCE(S256) + explicit consent + PAR(`require_pushed_authorization_requests: true`)를 모두 요구한다
+- JSON API(`/api/v1`, forward-auth 제외)의 POST/PUT/PATCH/DELETE는 본문이 없어도 `Content-Type: application/json`이어야 한다(아니면 415)
+- OIDC 엔드포인트는 `session.cookies` 도메인에 속한 호스트에서만 응답한다(그 외 Host는 400)
+- OIDC `redirect_uris`에는 fragment와 `javascript:`·`data:` 등 브라우저 실행 스킴을 쓸 수 없다
+- 비밀번호 재설정 메일은 응답 후 백그라운드로 발송된다(발송 실패는 로그에만 남는다)
 - 요청 수 제한은 고정 창 방식이라 창 경계에서 순간적으로 최대 2배까지 허용될 수 있다 (원본은 토큰 버킷)
 - 인증 전략 `HeaderLegacy`와 `scheme_basic_cache_lifespan`은 지원하지 않는다
 - Redis: Sentinel 복제본 읽기 분산(`route_by_latency`/`route_randomly`)과 최소 유휴 연결 수는 지원하지 않는다(항상 마스터 사용)

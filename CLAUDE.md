@@ -105,7 +105,16 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   uvicorn/gunicorn의 proxy headers·`--forwarded-allow-ips`는 켜지 않는다(IP 위조 경로).
 - 새 암호화 컬럼은 `encryption_repository.ENCRYPTED_COLUMNS`에 등록(테스트가 LargeBinary 컬럼과 대조).
   기동 시 `STORAGE_ENCRYPTION_KEY`가 DB 검증값과 다르면 시작을 거부한다.
-- HTML 폼 POST는 double-submit CSRF(`web/rendering.py`). JSON API는 JSON 본문 + SameSite 쿠키에 의존.
+- HTML 폼 POST는 double-submit CSRF(`web/rendering.py`). HTTPS에서는 쿠키 이름이 `__Host-authelia_csrf`라
+  보호 대상 앱(형제 서브도메인)이 상위 도메인 쿠키로 토큰을 심을 수 없다. JSON API(`/api/v1`, authz 제외)의
+  POST/PUT/PATCH/DELETE는 본문이 없어도 `Content-Type: application/json`이어야 한다(`json_only.py`, 415).
+  CORS preflight가 CSRF 방어선이므로 `/api/v1`에 CORS를 열지 않는다.
+- 리다이렉트 대상은 `CookieResolver.is_safe_redirection`만 쓴다. 호스트는 LDH 문자만 허용하고 `\`·공백·제어문자는
+  거부한다(브라우저와 `urlsplit`의 해석 차이로 open redirect가 생김).
+- OIDC issuer는 쿠키 도메인 설정에서만 나온다. 설정에 없는 Host는 400(Host 헤더로 issuer/assertion `aud`를
+  고르지 못하게).
+- 계정 존재 여부가 응답 시간으로 드러나는 흐름(비밀번호 재설정 시작)은 메일을 백그라운드로 보내고 최소 시간을 맞춘다.
+  테스트는 conftest가 인라인 발송·패딩 0으로 바꾼다.
 - MySQL DATETIME은 초 단위로 반올림해 저장한다. "이 시각 이후" 비교는 같은 초를 배제하는 `>`로 쓰고,
   테스트에서 만료 시각을 `now` 근처로 잡지 않는다.
 - MySQL 전용 SQL이 필요하면 SQLite 번역은 `tests/sqlite_compat.py`에만 추가(앱 코드 dialect 분기 금지).

@@ -24,6 +24,7 @@ from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import (
@@ -664,6 +665,28 @@ class OIDCClientPublicKeyConfig(_Section):
     key: str  # PEM encoded public key
 
 
+# Schemes that run code in the browser instead of navigating (the form_post page
+# would execute them on the portal's origin).
+_FORBIDDEN_REDIRECT_SCHEMES = frozenset(
+    {"javascript", "data", "vbscript", "file", "blob"}
+)
+
+
+def _check_redirect_uri(name: str, uri: str) -> None:
+    """RFC 6749 §3.1.2: an absolute URI without a fragment. Custom schemes (native
+    apps, ``com.example.app:/cb``) are allowed; browser-executable ones are not."""
+    parts = urlsplit(uri)
+    scheme = parts.scheme.lower()
+    if not scheme or any(c.isspace() for c in uri) or "\\" in uri:
+        raise ValueError(f"{name}: redirect_uri {uri!r} must be an absolute URI")
+    if scheme in _FORBIDDEN_REDIRECT_SCHEMES:
+        raise ValueError(f"{name}: redirect_uri scheme {scheme!r} is not allowed")
+    if parts.fragment or "#" in uri:
+        raise ValueError(f"{name}: redirect_uri {uri!r} must not have a fragment")
+    if scheme in ("http", "https") and not parts.hostname:
+        raise ValueError(f"{name}: redirect_uri {uri!r} needs a host")
+
+
 class OIDCClientConfig(_Section):
     client_id: str = Field(min_length=1)
     client_name: str = ""
@@ -730,6 +753,8 @@ class OIDCClientConfig(_Section):
             raise ValueError(
                 f"oidc client {self.client_id!r}: redirect_uris is required"
             )
+        for uri in self.redirect_uris:
+            _check_redirect_uri(name, uri)
         if self.consent_mode == "auto":
             self.consent_mode = (
                 "pre-configured" if self.pre_configured_consent_duration else "explicit"

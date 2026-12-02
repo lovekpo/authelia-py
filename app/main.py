@@ -16,6 +16,7 @@ from app.domain.encryption.services.encryption_service import (
 )
 from app.entrypoints.api.dependencies import build_notifier
 from app.entrypoints.api.health import router as health_router
+from app.entrypoints.api.json_only import JSONOnlyMiddleware
 from app.entrypoints.api.oidc.router import oidc_router
 from app.entrypoints.api.rate_limit import RateLimitMiddleware
 from app.entrypoints.api.v1.router import v1_router
@@ -96,6 +97,7 @@ def create_app() -> FastAPI:
         redoc_url=None,
     )
     register_exception_handlers(app)
+    app.add_middleware(JSONOnlyMiddleware)
     app.add_middleware(RateLimitMiddleware)
     app.include_router(health_router)
     app.include_router(v1_router, prefix="/api/v1")

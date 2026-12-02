@@ -1,9 +1,20 @@
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 from app.domain.session.schemas.cookie import SessionCookieSchema
 from app.infrastructure.config import SessionConfig
+
+# A DNS name as browsers will resolve it: LDH labels only. Anything else in the host
+# (``\``, ``%``, ``;``, whitespace) is parsed differently by browsers than by urlsplit,
+# e.g. ``https://evil.com\.example.com`` is ``https://evil.com/.example.com`` to them.
+_HOSTNAME = re.compile(
+    r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
+)
+# Characters browsers strip from or reinterpret in URLs before parsing them.
+_AMBIGUOUS = re.compile(r"[\\\x00-\x20\x7f]")
 
 
 class CookieResolver:
@@ -50,12 +61,17 @@ class CookieResolver:
 
     def is_safe_redirection(self, url: str, *, allow_http: bool = False) -> bool:
         """True when ``url`` is an absolute URL on a protected domain (open-redirect guard)."""
+        if _AMBIGUOUS.search(url):
+            return False
         try:
             parts = urlsplit(url)
+            parts.port  # noqa: B018 - raises ValueError on an invalid port
         except ValueError:
             return False
         if parts.scheme != "https" and not (allow_http and parts.scheme == "http"):
             return False
-        if parts.username or parts.password or not parts.hostname:
+        if "@" in parts.netloc or not parts.hostname:
+            return False
+        if not _HOSTNAME.fullmatch(parts.hostname):
             return False
         return self.for_host(parts.hostname) is not None

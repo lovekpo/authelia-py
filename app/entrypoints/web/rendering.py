@@ -1,8 +1,11 @@
 """Jinja2 page rendering with a double-submit CSRF token.
 
-Every rendered page carries ``csrf_token``; the same value lives in the ``authelia_csrf``
-cookie (host-only, SameSite=Strict). State-changing form posts verify both match with
-``verify_csrf``. JSON API calls made from the pages send it as ``X-CSRF-Token``.
+Every rendered page carries ``csrf_token``; the same value lives in a host-only,
+SameSite=Strict cookie. State-changing form posts verify both match with ``verify_csrf``.
+
+Over HTTPS the cookie is ``__Host-authelia_csrf``: browsers refuse that name from any
+other host, so a sibling subdomain (one of the protected apps, all "same-site") cannot
+plant a known token with ``Domain=<parent>`` and forge a matching form post.
 """
 
 from __future__ import annotations
@@ -13,12 +16,14 @@ from fastapi import Depends, Form, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
+from app.entrypoints.api.dependencies import forwarded_proto
 from app.infrastructure.config import settings
 from app.infrastructure.crypto import constant_time_equals, random_token
 from app.infrastructure.exceptions import ForbiddenError
 from app.infrastructure.templating import template_env
 
-CSRF_COOKIE = "authelia_csrf"
+CSRF_COOKIE = "authelia_csrf"  # plain HTTP (development) only
+CSRF_COOKIE_SECURE = "__Host-authelia_csrf"
 
 templates = Jinja2Templates(env=template_env)
 
@@ -27,9 +32,17 @@ class CSRFError(ForbiddenError):
     default_message = "Invalid or missing CSRF token. Reload the page and try again."
 
 
+def _is_https(request: Request) -> bool:
+    return forwarded_proto(request) == "https"
+
+
+def csrf_cookie_name(request: Request) -> str:
+    return CSRF_COOKIE_SECURE if _is_https(request) else CSRF_COOKIE
+
+
 def csrf_token_for(request: Request) -> tuple[str, bool]:
     """(token, is_new) — reuse the cookie value when present."""
-    existing = request.cookies.get(CSRF_COOKIE)
+    existing = request.cookies.get(csrf_cookie_name(request))
     if existing and 20 <= len(existing) <= 128:
         return existing, False
     return random_token(32), True
@@ -54,11 +67,11 @@ def render(
     )
     if is_new:
         response.set_cookie(
-            CSRF_COOKIE,
+            csrf_cookie_name(request),
             token,
             httponly=True,
             samesite="strict",
-            secure=request.url.scheme == "https",
+            secure=_is_https(request),
             path="/",
         )
     response.headers["Cache-Control"] = "no-store"
@@ -68,15 +81,8 @@ def render(
 
 
 def verify_csrf(request: Request, csrf_token: Annotated[str, Form()] = "") -> None:
-    cookie = request.cookies.get(CSRF_COOKIE, "")
+    cookie = request.cookies.get(csrf_cookie_name(request), "")
     if not cookie or not csrf_token or not constant_time_equals(cookie, csrf_token):
-        raise CSRFError
-
-
-def verify_csrf_header(request: Request) -> None:
-    cookie = request.cookies.get(CSRF_COOKIE, "")
-    header = request.headers.get("x-csrf-token", "")
-    if not cookie or not header or not constant_time_equals(cookie, header):
         raise CSRFError
 
 

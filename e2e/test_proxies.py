@@ -13,9 +13,9 @@ from joserfc import jwt
 from joserfc.jwk import KeySet
 
 from e2e.conftest import (
-    CA_FILE,
     NGINX,
     PORTAL,
+    browser,
     last_code,
     logged_ips,
     login,
@@ -119,7 +119,7 @@ def test_basic_auth_header(client: httpx.Client) -> None:
 def test_group_rule(client: httpx.Client) -> None:
     login(client, "harry")
     assert client.get(url("admin")).status_code == 403
-    with httpx.Client(verify=str(CA_FILE), timeout=15, trust_env=False) as other:
+    with browser() as other:
         login(other)
         assert other.get(url("admin")).status_code == 200
 
@@ -129,6 +129,36 @@ def test_login_redirects_only_to_protected_domains(client: httpx.Client) -> None
     assert login(client, target_url=target).json()["redirect"] == target
     evil = login(client, target_url="https://evil.example.com/").json()["redirect"]
     assert not (evil or "").startswith("https://evil.example.com")
+
+
+def test_portal_csrf_cookie_behind_proxy(client: httpx.Client) -> None:
+    """Behind the TLS-terminating proxy the CSRF cookie is still Secure + __Host-."""
+    resp = client.get(f"{PORTAL}/")
+    assert resp.status_code == 200
+    cookie = resp.headers["set-cookie"]
+    assert cookie.startswith("__Host-authelia_csrf=")
+    assert "secure" in cookie.lower()
+
+
+def test_non_json_api_call_refused_behind_proxy(client: httpx.Client) -> None:
+    login(client)
+    resp = client.post(
+        f"{PORTAL}/api/v1/user/session/elevation",
+        content=b"x",
+        headers={"Content-Type": "text/plain"},
+    )
+    assert resp.status_code == 415
+
+
+def test_unknown_host_has_no_oidc_issuer(client: httpx.Client) -> None:
+    # Traefik routes only auth.example.test to the portal; ask authelia directly with
+    # a foreign Host through the trusted proxy's forwarded host instead.
+    resp = client.get(
+        f"{PORTAL}/.well-known/openid-configuration",
+        headers={"X-Forwarded-Host": "evil.example"},
+    )
+    assert resp.status_code == 200  # Traefik strips the client's X-Forwarded-Host
+    assert resp.json()["issuer"] == PORTAL
 
 
 def test_logout_ends_access(client: httpx.Client) -> None:

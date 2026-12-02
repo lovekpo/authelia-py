@@ -19,7 +19,7 @@ os.environ.pop("SSM_PARAMETER_PATH", None)
 import fakeredis.aioredis  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
-from httpx import ASGITransport, AsyncClient  # noqa: E402
+from httpx import ASGITransport, AsyncClient, Request  # noqa: E402
 from redis.asyncio import Redis  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncSession,
@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import (  # noqa: E402
 )
 
 import app.domain.authentication.services.first_factor_service as first_factor_module  # noqa: E402
+import app.domain.identity.services.password_reset_service as password_reset_module  # noqa: E402
 import app.infrastructure.orm_registry  # noqa: E402, F401  (registers all ORM models)
 import tests.sqlite_compat  # noqa: E402, F401
 from app.infrastructure.config import settings  # noqa: E402
@@ -55,6 +56,10 @@ def _no_failure_padding(monkeypatch: pytest.MonkeyPatch) -> None:
     """Skip the anti-timing delay on failed logins to keep the suite fast."""
     monkeypatch.setattr(first_factor_module, "_MIN_FAILURE_SECONDS", 0.0)
     monkeypatch.setattr(first_factor_module, "_JITTER_SECONDS", 0.0)
+    monkeypatch.setattr(password_reset_module, "_MIN_START_SECONDS", 0.0)
+    monkeypatch.setattr(password_reset_module, "_JITTER_SECONDS", 0.0)
+    # Deliver reset emails inline so tests can read them right after the request.
+    monkeypatch.setattr(password_reset_module, "BACKGROUND_DELIVERY", False)
 
 
 @pytest.fixture(autouse=True)
@@ -104,6 +109,17 @@ async def fake_redis() -> AsyncGenerator[fakeredis.aioredis.FakeRedis]:
     await redis.aclose()
 
 
+async def _json_api_content_type(request: Request) -> None:
+    """Like the portal's fetch(): every state-changing /api/v1 call is JSON, even
+    without a body (the API refuses anything else, see ``json_only.py``)."""
+    if (
+        request.url.path.startswith("/api/v1/")
+        and request.method not in ("GET", "HEAD", "OPTIONS")
+        and "content-type" not in request.headers
+    ):
+        request.headers["Content-Type"] = "application/json"
+
+
 @pytest_asyncio.fixture
 async def client(
     db_session: AsyncSession, fake_redis: fakeredis.aioredis.FakeRedis
@@ -114,7 +130,11 @@ async def client(
     app.dependency_overrides[get_db_session] = _override_session
     app.dependency_overrides[get_redis] = lambda: fake_redis
     transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
-    async with AsyncClient(transport=transport, base_url=PORTAL) as ac:
+    async with AsyncClient(
+        transport=transport,
+        base_url=PORTAL,
+        event_hooks={"request": [_json_api_content_type]},
+    ) as ac:
         yield ac
     app.dependency_overrides.clear()
 

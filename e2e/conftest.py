@@ -54,10 +54,29 @@ def _resolve_example_test() -> Iterator[None]:
     socket.getaddrinfo = real
 
 
+def _json_api_content_type(request: httpx.Request) -> None:
+    """Like the portal's fetch(): state-changing /api/v1 calls are always JSON."""
+    if (
+        request.url.path.startswith("/api/v1/")
+        and request.method not in ("GET", "HEAD", "OPTIONS")
+        and "content-type" not in request.headers
+    ):
+        request.headers["Content-Type"] = "application/json"
+
+
+def browser() -> httpx.Client:
+    """A fresh browser: own cookie jar, no automatic redirects."""
+    return httpx.Client(
+        verify=str(CA_FILE),
+        timeout=15,
+        trust_env=False,
+        event_hooks={"request": [_json_api_content_type]},
+    )
+
+
 @pytest.fixture
 def client() -> Iterator[httpx.Client]:
-    """A fresh browser: own cookie jar, no automatic redirects."""
-    with httpx.Client(verify=str(CA_FILE), timeout=15, trust_env=False) as http:
+    with browser() as http:
         yield http
 
 
