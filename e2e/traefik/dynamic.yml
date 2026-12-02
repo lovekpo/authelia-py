@@ -1,0 +1,35 @@
+http:
+  middlewares:
+    authelia:
+      forwardAuth:
+        address: http://authelia:9091/api/v1/authz/forward-auth
+        # The entrypoint strips X-Forwarded-* from untrusted clients (no
+        # forwardedHeaders.trustedIPs), so what reaches the middleware is Traefik's own.
+        trustForwardHeader: true
+        authResponseHeaders: [Remote-User, Remote-Groups, Remote-Name, Remote-Email]
+  routers:
+    portal:
+      rule: Host(`auth.example.test`)
+      entryPoints: [websecure]
+      service: authelia
+      tls: {}
+    protected:
+      rule: >-
+        Host(`app.example.test`) || Host(`secure.example.test`) ||
+        Host(`admin.example.test`) || Host(`internal.example.test`) ||
+        Host(`public.example.test`)
+      entryPoints: [websecure]
+      middlewares: [authelia]
+      service: whoami
+      tls: {}
+  services:
+    authelia:
+      loadBalancer:
+        servers: [{url: "http://authelia:9091"}]
+    whoami:
+      loadBalancer:
+        servers: [{url: "http://whoami:80"}]
+tls:
+  certificates:
+    - certFile: /certs/example.test.crt
+      keyFile: /certs/example.test.key

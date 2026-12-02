@@ -65,14 +65,28 @@ class InvalidTargetError(Exception):
     pass
 
 
+def _split_host(host: str) -> tuple[str, int | None]:
+    """``host[:port]`` (IPv6 in brackets) → (lower-case hostname, port or None)."""
+    parts = urlsplit(f"//{host.strip()}")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise InvalidTargetError(f"invalid host {host!r}") from exc
+    if not parts.hostname:
+        raise InvalidTargetError(f"invalid host {host!r}")
+    return parts.hostname.lower(), port
+
+
 def _target_forward_auth(request: Request) -> AccessTargetSchema:
     headers = request.headers
     host = headers.get("x-forwarded-host")
     if not host:
         raise InvalidTargetError("missing X-Forwarded-Host")
+    domain, port = _split_host(host)
     return AccessTargetSchema(
         scheme=(headers.get("x-forwarded-proto") or "https").lower(),
-        domain=host.split(":")[0].lower(),
+        domain=domain,
+        port=port,
         path=headers.get("x-forwarded-uri") or "/",
         method=(headers.get("x-forwarded-method") or request.method).upper(),
         remote_ip=client_ip(request),
@@ -86,6 +100,10 @@ def _target_auth_request(request: Request) -> AccessTargetSchema:
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise InvalidTargetError("invalid X-Original-URL")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise InvalidTargetError("invalid X-Original-URL") from exc
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     method = request.headers.get("x-original-method") or request.headers.get(
         "x-forwarded-method"
@@ -93,6 +111,7 @@ def _target_auth_request(request: Request) -> AccessTargetSchema:
     return AccessTargetSchema(
         scheme=parts.scheme,
         domain=parts.hostname.lower(),
+        port=port,
         path=path,
         method=(method or "GET").upper(),
         remote_ip=client_ip(request),
@@ -104,9 +123,11 @@ def _target_ext_authz(request: Request, path: str) -> AccessTargetSchema:
     if not host:
         raise InvalidTargetError("missing Host")
     query = request.url.query
+    domain, port = _split_host(host)
     return AccessTargetSchema(
         scheme=(request.headers.get("x-forwarded-proto") or "https").lower(),
-        domain=host.split(":")[0].lower(),
+        domain=domain,
+        port=port,
         path="/" + path + (f"?{query}" if query else ""),
         method=(request.headers.get("x-forwarded-method") or request.method).upper(),
         remote_ip=client_ip(request),

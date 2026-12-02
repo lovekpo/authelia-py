@@ -147,6 +147,34 @@ async def test_anonymous_redirected_to_portal(client: AsyncClient) -> None:
     assert query["rm"] == ["GET"]
 
 
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("secure.example.com:8443", "https://secure.example.com:8443/a"),
+        ("Secure.Example.com:443", "https://secure.example.com/a"),
+    ],
+)
+async def test_redirect_keeps_non_default_port(
+    client: AsyncClient, host: str, expected: str
+) -> None:
+    resp = await client.get(FORWARD_AUTH, headers=_forward(host, "/a"))
+    assert resp.status_code == 302  # the rule still matches on the hostname
+    assert parse_qs(urlsplit(resp.headers["location"]).query)["rd"] == [expected]
+
+    resp = await client.get(
+        "/api/v1/authz/auth-request", headers={"X-Original-URL": f"https://{host}/a"}
+    )
+    assert resp.status_code == 401
+    assert parse_qs(urlsplit(resp.headers["location"]).query)["rd"] == [expected]
+
+
+async def test_invalid_forwarded_port_is_rejected(client: AsyncClient) -> None:
+    resp = await client.get(
+        FORWARD_AUTH, headers=_forward("secure.example.com:99999", "/a")
+    )
+    assert resp.status_code == 400
+
+
 async def test_non_get_uses_303(client: AsyncClient) -> None:
     headers = _forward("secure.example.com", method="POST")
     resp = await client.post(FORWARD_AUTH, headers=headers)

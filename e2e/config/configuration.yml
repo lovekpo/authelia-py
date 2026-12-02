@@ -1,0 +1,107 @@
+# authelia-py configuration for the reverse-proxy integration run (e2e/).
+# TEST ONLY: the OIDC signing key below is committed on purpose and protects nothing.
+log:
+  level: info
+server:
+  host: 0.0.0.0
+  port: 9091
+  # Only the proxies may set X-Forwarded-*; anything else is the client itself.
+  trusted_proxies: ["172.30.0.10/32", "172.30.0.11/32"]
+  endpoints:
+    authz:
+      forward-auth:
+        authn_strategies:
+          - name: HeaderAuthorization
+            schemes: [basic]
+          - name: CookieSession
+      auth-request:
+        authn_strategies:
+          - name: HeaderAuthorization
+            schemes: [basic]
+          - name: CookieSession
+    rate_limits:
+      # Defaults allow 3 elevations per lifespan per client IP: enough for one run,
+      # not for repeated runs against a stack kept up with KEEP=1.
+      session_elevation_start:
+        buckets: [{period: 5m, requests: 50}]
+      session_elevation_finish:
+        buckets: [{period: 10m, requests: 50}]
+authentication_backend:
+  file:
+    path: /config/users_database.yml
+identity_validation:
+  elevated_session:
+    code_lifespan: 5m
+    elevation_lifespan: 10m
+access_control:
+  default_policy: deny
+  networks:
+    - name: internal
+      networks: ["10.0.0.0/8"]
+  rules:
+    - domain: public.example.test
+      policy: bypass
+    - domain: internal.example.test
+      networks: [internal]
+      policy: bypass
+    - domain: app.example.test
+      policy: one_factor
+    - domain: secure.example.test
+      policy: two_factor
+    - domain: admin.example.test
+      subject: ["group:admins"]
+      policy: one_factor
+session:
+  cookies:
+    - domain: example.test
+      authelia_url: https://auth.example.test:8443
+      default_redirection_url: https://app.example.test:8443
+regulation:
+  max_retries: 3
+  find_time: 2m
+  ban_time: 5m
+notifier:
+  disable_startup_check: true
+  filesystem:
+    filename: /tmp/notification.txt
+identity_providers:
+  oidc:
+    jwks:
+      - key_id: e2e
+        algorithm: RS256
+        key: |
+          -----BEGIN PRIVATE KEY-----
+          MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDYUSt/nirNGa+9
+          JQcGIFwgraCuY0StEXlOgY8W46OqB/5IxBFlfN6UJDux0OnHdQrMSeTKxj4ogDqX
+          SU8OVNIixK2UOG/J4lURS8jvnlqP8/Sk/CpZj9k88qGL5vi0BQFGVdxIxNxdnbt+
+          N5EMEl8K4p1/Nvsz4xQQxIZh0riJhrsnZY8iA4+znZm+5XYiS/UHAX0oYrrdNQ5E
+          cIhBYgUbQte9NmFZ7kHNoE+MpgOphspDBxlKAhBkEf0hfI07UO+VW0a6jcsJS8LA
+          YoGux/CNEM5FPf1yfj9YUv71awusob0GHPRiJujfu1fMXrJxxjCXmcaYn5/MTHZy
+          mmaAPvPtAgMBAAECggEADyYEC1Baw/k4BuFocAPlH765AW1fOlV+bsKA8EPpyrb7
+          lkHwy/AmMC6nZYjxTjACnRLRrGeco75zG/Qczq6e9qNaWoZnQbaRaYAqpqkqw2j8
+          qW8lUhdSScPeD0uSAB1XnQLXRdtPaVjp7+lZRYSl1j/PcsC5b8VHuvLgTEpy9OJz
+          D7qHXqfJ9lnjb/oeZijtMGBItULcC6PJ1jRhjMep/D7ykDhfx6Uwhd1ikLWpFYgi
+          i0pIuOHz6eGQ/0qp7IcdJ1cR9WToHHsYF/KbD9IJ92rTnxhyJYpq1wypJrTee9Df
+          2hhhZDj5rSLXuWQege2SgK6aWcsan+385DiMxhOo6wKBgQDzEyR06Yx00abwjR7U
+          6ELOrzPyt+WgUu/DfkJfcXzla74tNXr4AG3FKlUva41NGbbZNap+/HSXpE5kaUsA
+          41Rwv7e79jrQtxSbr49nFBVek1xqAGjPX5lVHTs0vQ0dlKnpixpTLOoxMv2hunEK
+          dB37Q9aFHL3q9vo9+Cvwi0yTuwKBgQDj0cm6k4tYrbTaV/tSCDwAT/emTHqwJAk/
+          LCIRp5UX4arxBrCP+dBajbZBAYpnO4uNPSyhtlo/5CImS7ipelEE5zJnkm/X6Vap
+          8zHRJZU21YsOkWoKvP1+E4Rv66tB+cV5yezgX1uuRQvBKDiS4CxTbxa6XSZR2cb6
+          Ig1ZVbpYdwKBgAtKRFM51dBHPJ3HsDrrXs8CzELlz8CWmZRW9PZB6y8sxfSLm16R
+          hoe146cEM9f07c1A9N5ZE4FHnGyFh3pPFMj33qzYTvsKxeZFTT/YavWtmolB45xe
+          MF0HsoxMi6NoGExErcBXQblvSOCOLFnz8sCM8hXUs+2J8y2VrVTK44+pAoGBAIVT
+          dy2bv4csUZUevFQrwYGlSxel1n9S955i46VVX+nUBch808POvWLhYHH2xtrXfDoy
+          PPZ+055kkp+63N1CWjv2WgdHKfE/+5oGW3c8+XBX1MO30klqhSfNoEonr9gypqE5
+          zUkaRXtdqR1nvoQmcYp6juCONyjbvJkSaKGJjD7NAoGBANNHSgyJaIFUPPYvhLpm
+          dk7zYHdTrxJyMH3ay7Kh6H32G1Q44uEtsaUZh66IcaQtpanZjJ4e8ZC3M2gb2jvR
+          Sjtq1q957i74PrsTDX0n5kQENQNxqCjDmCQ+hhNLBOTGYr3GujkliLYpGqtbCL7I
+          pe/HpJb32KvjeeI0snvbFfHR
+          -----END PRIVATE KEY-----
+    clients:
+      - client_id: e2e-app
+        client_secret: e2e-secret
+        authorization_policy: one_factor
+        consent_mode: implicit
+        redirect_uris: ["https://public.example.test:8443/callback"]
+        scopes: [openid, profile, email, groups]

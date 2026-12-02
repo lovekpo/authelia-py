@@ -16,14 +16,19 @@ class AccessTargetSchema(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     scheme: str
-    domain: str
+    domain: str  # hostname only: rules match on it regardless of the port
     path: str  # path + "?query" when present
     method: str
     remote_ip: str | None = None
+    port: int | None = None  # None = the scheme's default port
 
     @property
     def url(self) -> str:
-        return f"{self.scheme}://{self.domain}{self.path}"
+        host = f"[{self.domain}]" if ":" in self.domain else self.domain
+        default = {"http": 80, "https": 443}.get(self.scheme)
+        if self.port is not None and self.port != default:
+            host = f"{host}:{self.port}"
+        return f"{self.scheme}://{host}{self.path}"
 
 
 class SubjectSchema(BaseModel):

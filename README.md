@@ -209,6 +209,7 @@ app/
 └── static/                  # portal.css, portal.js
 migrations/                  # Alembic (async)
 tests/                       # in-memory SQLite + fakeredis (MYSQL_TEST_URL이면 실제 MySQL)
+e2e/                         # 실제 리버스 프록시(Traefik·NGINX) 통합 검증 (e2e/run.sh)
 ```
 
 자세한 흐름과 테이블 목록은 [`docs/architecture.md`](docs/architecture.md), 개발 규약은 [`CLAUDE.md`](CLAUDE.md).
@@ -239,7 +240,29 @@ MYSQL_TEST_URL=mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test u
 docker compose -f docker-compose.test.yml down
 ```
 
-CI(`.github/workflows/ci.yml`)는 lint, SQLite 테스트, MySQL 테스트, Docker 빌드를 모두 실행한다.
+### 리버스 프록시 통합 검증 (`e2e/`)
+
+실제 Traefik(forward-auth)과 NGINX(auth_request) 뒤에 whoami를 두고, authelia-py를 운영 모드
+(`APP_ENV=production`, MySQL + Redis, gunicorn 워커 2개)로 띄워 브라우저처럼 HTTPS로 요청한다.
+`*.example.test`는 테스트 프로세스 안에서만 127.0.0.1로 풀고, 인증서는 `run.sh`가 자체 서명으로 만든다.
+
+- 미인증 리다이렉트와 `rd` 대상 URL(비표준 포트 포함), XHR 401, Basic 헤더 인증
+- 세션 쿠키 범위(`Domain=example.test`, Secure, HttpOnly). Traefik 포털에서 로그인한 세션이 NGINX에서도 통하는지
+- 위조 방지: 클라이언트가 보낸 `Remote-User`/`Remote-Groups`는 프록시가 덮어쓴다. `X-Forwarded-For`/`X-Real-IP`로 네트워크 규칙을 우회할 수 없다
+- 클라이언트 IP: 두 프록시 뒤에서 인증 로그에 프록시 IP나 위조 값이 아닌 실제 IP가 남는지
+- 그룹 규칙(403), 로그아웃, 워커 간 세션 공유, 이메일 OTC 세션 상승 → TOTP 등록 → 2FA 도메인 접근
+- OIDC: 프록시 뒤에서 issuer와 엔드포인트 URL, form_post 코드 흐름, 모든 워커의 ID 토큰을 JWKS로 검증, userinfo
+
+```bash
+e2e/run.sh            # 빌드 → 기동 → 테스트 → 정리 (Traefik :8443, NGINX :9443)
+KEEP=1 e2e/run.sh     # 끝나도 스택 유지 (E2E=1 uv run pytest e2e 로 재실행)
+docker compose -f e2e/docker-compose.yml down -v
+```
+
+`uv run pytest`는 `tests/`만 돌고, `e2e/`는 `E2E=1` 없이는 건너뛴다. 설정 예시로도 쓸 수 있도록
+`e2e/traefik/dynamic.yml`, `e2e/nginx/nginx.conf`에 권장 프록시 설정을 두었다.
+
+CI(`.github/workflows/ci.yml`)는 lint, SQLite 테스트, MySQL 테스트, 리버스 프록시 통합 검증, Docker 빌드를 모두 실행한다.
 
 ## 배포
 

@@ -23,3 +23,7 @@ users_database.yml
 notification.txt
 dist/
 build/
+
+# e2e stack (e2e/run.sh)
+e2e/.certs/
+e2e/.last-authelia.log
