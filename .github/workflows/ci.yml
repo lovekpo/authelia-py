@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: lint + tests (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, mysql]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --extra dev
+      - name: Lint
+        if: matrix.database == 'sqlite'
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: Start MySQL
+        if: matrix.database == 'mysql'
+        run: docker compose -f docker-compose.test.yml up -d --wait
+      - name: Tests
+        env:
+          MYSQL_TEST_URL: ${{ matrix.database == 'mysql' && 'mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test' || '' }}
+        run: uv run pytest -q
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t authelia-py:ci .

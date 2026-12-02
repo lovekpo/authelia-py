@@ -164,7 +164,7 @@ app/
 ├── templates/{web,email}/   # Jinja2
 └── static/                  # portal.css, portal.js
 migrations/                  # Alembic (async)
-tests/                       # in-memory SQLite + fakeredis
+tests/                       # in-memory SQLite + fakeredis (MYSQL_TEST_URL이면 실제 MySQL)
 ```
 
 자세한 흐름과 테이블 목록은 [`docs/architecture.md`](docs/architecture.md), 개발 규약은 [`CLAUDE.md`](CLAUDE.md).
@@ -177,6 +177,25 @@ uv run ruff check .
 uv run ruff format .
 MYSQL_URL=sqlite+aiosqlite:///./_x.db uv run alembic revision --autogenerate -m "..."
 ```
+
+### MySQL 통합 테스트
+
+기본 테스트는 in-memory SQLite로 돈다. `MYSQL_TEST_URL`을 주면 **같은 테스트 전체**가 실제 MySQL에서
+돌고, 스키마는 `create_all`이 아니라 Alembic 마이그레이션으로 만든다. MySQL에서만 의미 있는 검사
+(`tests/test_mysql.py`)도 함께 실행된다.
+
+- 마이그레이션 결과와 ORM 모델이 일치하는지 확인한다(`alembic check`와 같은 검사).
+- 리비전마다 업그레이드 → 다운그레이드 → 업그레이드를 반복해 본다.
+- DB 서버 시간대가 UTC가 아니어도 시각이 UTC로 저장되는지 확인한다. 테스트용 MySQL은 일부러 `+09:00`으로 띄운다.
+- 바이너리 값과 utf8mb4(이모지)가 저장 후 그대로 읽히는지 확인한다.
+
+```bash
+docker compose -f docker-compose.test.yml up -d --wait     # MySQL 8.4 → 127.0.0.1:3307
+MYSQL_TEST_URL=mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test uv run pytest
+docker compose -f docker-compose.test.yml down
+```
+
+CI(`.github/workflows/ci.yml`)는 lint, SQLite 테스트, MySQL 테스트, Docker 빌드를 모두 실행한다.
 
 ## 배포
 

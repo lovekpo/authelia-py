@@ -13,6 +13,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.infrastructure.clock import utcnow
 from app.infrastructure.database import Base, BigIntPK
 
 
@@ -36,7 +37,9 @@ class WebAuthnCredential(Base):
     backup_eligible: Mapped[bool] = mapped_column(Boolean, default=False)
     backup_state: Mapped[bool] = mapped_column(Boolean, default=False)
     discoverable: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, server_default=func.now()
+    )
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, default=None)
 
 

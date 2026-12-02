@@ -8,7 +8,9 @@ from pathlib import Path
 # Must be set before the app (and its module-level `settings`) is imported.
 _ROOT = Path(__file__).resolve().parent.parent
 os.environ["CONFIG_FILE"] = str(_ROOT / "tests" / "config.test.yml")
-os.environ["MYSQL_URL"] = "sqlite+aiosqlite:///:memory:"
+# MYSQL_TEST_URL runs the suite against a real MySQL (tests/mysql_support.py).
+TEST_DB_URL = os.environ.get("MYSQL_TEST_URL") or "sqlite+aiosqlite:///:memory:"
+os.environ["MYSQL_URL"] = TEST_DB_URL
 os.environ["REDIS_URL"] = "memory://"
 os.environ["STORAGE_ENCRYPTION_KEY"] = "test-storage-encryption-key-0123456789"
 os.environ["OIDC_HMAC_SECRET"] = "test-oidc-hmac-secret-0123456789abcdef"
@@ -32,8 +34,8 @@ from app.infrastructure.config import settings  # noqa: E402
 from app.infrastructure.database import Base, get_db_session  # noqa: E402
 from app.infrastructure.redis import get_redis, redis_pool  # noqa: E402
 from app.main import app  # noqa: E402
+from tests.mysql_support import MYSQL_TEST_URL, clear_tables, reset_schema  # noqa: E402
 
-TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
 PORTAL = "https://auth.example.com"
 NOTIFICATION_FILE = Path(settings.notifier.filesystem.filename)  # type: ignore[union-attr]
 
@@ -74,11 +76,21 @@ def read_notifications() -> str:
     return NOTIFICATION_FILE.read_text() if NOTIFICATION_FILE.exists() else ""
 
 
+@pytest.fixture(scope="session")
+def database_schema() -> None:
+    """MySQL: build the schema once from the migrations (SQLite: per test, below)."""
+    if MYSQL_TEST_URL:
+        reset_schema()
+
+
 @pytest_asyncio.fixture
-async def db_session() -> AsyncGenerator[AsyncSession]:
+async def db_session(database_schema: None) -> AsyncGenerator[AsyncSession]:
     engine = create_async_engine(TEST_DB_URL)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    if MYSQL_TEST_URL:
+        await clear_tables(engine)
+    else:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as session:
         yield session

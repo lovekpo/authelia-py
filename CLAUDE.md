@@ -23,6 +23,8 @@ uv sync --extra dev                  # 의존성 설치 (Python 3.14 — .python
 uv run authelia-py serve --reload    # 로컬 실행 (:9091, /api/docs Swagger)
 uv run pytest                        # 전체 테스트 (in-memory sqlite + fakeredis)
 uv run pytest tests/test_authz.py::test_basic_auth   # 단일 테스트
+docker compose -f docker-compose.test.yml up -d --wait   # MySQL 통합 테스트 (KST 시간대)
+MYSQL_TEST_URL=mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test uv run pytest
 uv run ruff check .                  # 린트 (반드시 통과)
 uv run ruff format .                 # 포맷 (폭 88; E501만 100까지 허용)
 
@@ -93,6 +95,10 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   기동 시 `STORAGE_ENCRYPTION_KEY`가 DB 검증값과 다르면 시작을 거부한다.
 - HTML 폼 POST는 double-submit CSRF(`web/rendering.py`). JSON API는 JSON 본문 + SameSite 쿠키에 의존.
 - MySQL 전용 SQL이 필요하면 SQLite 번역은 `tests/sqlite_compat.py`에만 추가(앱 코드 dialect 분기 금지).
+- DB 시각은 앱이 naive UTC(`clock.utcnow`)로 넣는다. `server_default=func.now()`만 쓰면 MySQL 서버
+  시간대(KST 등)를 따라가므로 `default=utcnow`(갱신은 `onupdate=utcnow`)를 함께 둔다(`tests/test_models.py`).
+- DB/드라이버 관련 변경은 MySQL 통합 테스트(`MYSQL_TEST_URL`)로도 확인한다. SQLite로는 드라이버
+  버그·시간대·collation·DDL 차이가 안 보인다.
 
 ## 작업 규칙
 

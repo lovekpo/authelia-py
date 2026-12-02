@@ -1,0 +1,27 @@
+# MySQL for the integration test run (`MYSQL_TEST_URL`, see README "테스트").
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   MYSQL_TEST_URL=mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test \
+#     uv run pytest
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: authelia_test
+      MYSQL_USER: authelia
+      MYSQL_PASSWORD: authelia
+    # A non-UTC server time zone on purpose (common on managed MySQL in Korea): the
+    # app stores naive UTC, so anything taken from MySQL's NOW() would be 9 hours off.
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+09:00
+    ports:
+      - "127.0.0.1:3307:3306"
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
