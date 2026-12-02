@@ -39,6 +39,14 @@ class WebAuthnRepository:
             await self._session.rollback()
             raise StorageError(str(exc)) from exc
 
+    async def list_all(self) -> list[WebAuthnCredentialSchema]:
+        rows = await self._all(
+            select(WebAuthnCredential).order_by(
+                WebAuthnCredential.username, WebAuthnCredential.id
+            )
+        )
+        return [WebAuthnCredentialSchema.model_validate(r) for r in rows]
+
     async def list_for_user(
         self, username: str, rp_id: str | None = None
     ) -> list[WebAuthnCredentialSchema]:

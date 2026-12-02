@@ -50,3 +50,17 @@ class SecondFactorInventorySchema(BaseModel):
             )
             if ok
         ]
+
+
+class TOTPExportSchema(BaseModel):
+    """A decrypted TOTP configuration (``storage user totp export``)."""
+
+    username: str
+    issuer: str
+    algorithm: str
+    digits: int
+    period: int
+    secret: str  # base32, plaintext
+    uri: str  # otpauth:// — re-enrolls an authenticator app
+    created_at: datetime | None = None
+    last_used_at: datetime | None = None

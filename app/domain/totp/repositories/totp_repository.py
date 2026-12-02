@@ -36,6 +36,18 @@ class TOTPRepository:
             raise StorageError(str(exc)) from exc
         return TOTPConfigurationSchema.model_validate(row) if row is not None else None
 
+    async def list_all(self) -> list[TOTPConfigurationSchema]:
+        try:
+            rows = (
+                await self._session.execute(
+                    select(TOTPConfiguration).order_by(TOTPConfiguration.username)
+                )
+            ).scalars()
+        except SQLAlchemyError as exc:
+            await self._session.rollback()
+            raise StorageError(str(exc)) from exc
+        return [TOTPConfigurationSchema.model_validate(r) for r in rows]
+
     async def save(self, config: TOTPConfigurationSchema) -> None:
         """Insert or replace the user's configuration."""
         try:

@@ -15,6 +15,7 @@ COMPOSITION_ROOTS = {
     APP / "entrypoints" / "api" / "dependencies.py",
     APP / "entrypoints" / "api" / "oidc" / "dependencies.py",
     APP / "entrypoints" / "api" / "health.py",
+    APP / "entrypoints" / "cli" / "main.py",
 }
 
 

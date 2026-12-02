@@ -145,7 +145,35 @@ uv run authelia-py storage migrate           # alembic upgrade head
 uv run authelia-py storage cleanup           # 만료 토큰·코드, 오래된 인증 로그 정리 (cron)
 uv run authelia-py storage encryption check  # 저장 데이터 암호화 키 검증
 uv run authelia-py storage encryption change-key  # 암호화 키 교체(재암호화)
+
+# 관리자 도구
+uv run authelia-py access-control check-policy --url https://app.example.com/ \
+    [--method GET --username john --groups admins,dev --client-id X --ip 10.0.0.1 --verbose]
+uv run authelia-py storage bans list [--kind user|ip]
+uv run authelia-py storage bans add user|ip <대상> [--duration 12h] [--reason "..."]
+uv run authelia-py storage bans revoke user|ip <대상>
+uv run authelia-py storage user totp list | delete <user> | export --output totp.yml
+uv run authelia-py storage user webauthn list [--username U] | export --output webauthn.yml
+uv run authelia-py storage user webauthn delete <user> --id N | --description NAME | --all
 ```
+
+### 관리자 도구
+
+- **`access-control check-policy`** — 요청(URL·메서드·IP)과 주체(사용자·그룹 또는 OAuth2 클라이언트)를
+  넣으면 규칙마다 기준별 일치 여부와 최종 정책을 보여 준다. forward-auth와 같은 판정이다.
+  사용자 조건이 걸린 규칙에 익명으로 걸리면 "로그인 후 재평가"(`one_factor`)로 표시한다.
+  그룹은 사용자 백엔드에서 읽지 않으니 `--groups`로 직접 준다.
+- **`storage bans`** — 차단 목록 조회·추가·해제. 서버 재시작 없이 바로 반영된다.
+  - `list`는 자동 차단(`regulation`)과 수동 차단(`manual`)을 함께 보여 준다.
+  - `add`는 사용자 또는 IP를 수동으로 막는다. `--duration`이 없으면 해제할 때까지 유지된다.
+    수동 차단은 `regulation.max_retries: 0`이나 `modes` 설정과 상관없이 항상 적용된다.
+  - `revoke`는 수동 차단을 끝내고, 그때까지의 실패 기록이 자동 차단에 더는 세지지 않게 한다.
+- **`storage user totp` / `webauthn`** — 2FA 장치 목록·삭제·내보내기(장치를 잃어버린 사용자 처리).
+  - 삭제는 확인을 묻는다(`-y`로 생략). 사용자에게 알림 메일은 보내지 않는다.
+  - `totp export`는 **시크릿을 평문으로** 담는다(otpauth URI 포함). 파일은 0600으로 새로 만들고
+    기존 파일은 덮어쓰지 않는다. 현재 키로 복호화되지 않는 항목이 있으면 내보내지 않는다.
+  - `webauthn export`는 공개키만 담는다(비밀 없음).
+- 관리 작업은 `log` 설정에 따라 WARNING 로그로 남는다(감사 기록).
 
 ## 구조
 

@@ -23,6 +23,9 @@ from dataclasses import dataclass, field
 
 from app.domain.authorization.schemas.authorization import (
     AccessTargetSchema,
+    PolicyExplanationSchema,
+    RuleEvaluationSchema,
+    RuleMatch,
     SubjectSchema,
 )
 from app.infrastructure.config import (
@@ -102,6 +105,60 @@ class Authorizer:
             return rule.policy
         return self._default
 
+    def explain(
+        self, target: AccessTargetSchema, subject: SubjectSchema
+    ) -> PolicyExplanationSchema:
+        """Evaluate every rule (not only up to the first match), for diagnostics.
+
+        Same decision as ``policy_for`` — the hot path stays the short-circuit loop.
+        """
+        evaluations = [self._evaluate(rule, target, subject) for rule in self._rules]
+        decisive = next((e for e in evaluations if e.result != "no_match"), None)
+        if decisive is None:
+            policy = self._default
+        elif decisive.result == "requires_login":
+            policy = Policy.ONE_FACTOR
+        else:
+            policy = decisive.policy
+        return PolicyExplanationSchema(
+            rules=evaluations,
+            decisive_rule=decisive.index if decisive is not None else None,
+            policy=policy,
+        )
+
+    def _evaluate(
+        self, rule: _CompiledRule, target: AccessTargetSchema, subject: SubjectSchema
+    ) -> RuleEvaluationSchema:
+        methods = self._matches_methods(rule, target) if rule.methods else None
+        resources = self._matches_resources(rule, target) if rule.resources else None
+        networks = self._matches_networks(rule, target) if rule.networks else None
+        domain = self._matches_domain(rule, target.domain, subject)
+        subject_match: RuleMatch | None = None
+        if rule.uses_subject_placeholder and subject.is_anonymous:
+            subject_match = "requires_login"
+        elif rule.subjects:
+            if subject.is_anonymous:
+                subject_match = "requires_login"
+            elif any(self._matches_subject(g, subject) for g in rule.subjects):
+                subject_match = "match"
+            else:
+                subject_match = "no_match"
+        result: RuleMatch
+        if not domain or False in (methods, resources, networks):
+            result = "no_match"
+        else:
+            result = subject_match if subject_match is not None else "match"
+        return RuleEvaluationSchema(
+            index=rule.index,
+            policy=rule.policy,
+            domain=domain,
+            resources=resources,
+            methods=methods,
+            networks=networks,
+            subject=subject_match,
+            result=result,
+        )
+
     def has_one_factor_rules(self) -> bool:
         return self._default is Policy.ONE_FACTOR or any(
             r.policy is Policy.ONE_FACTOR for r in self._rules
@@ -109,22 +166,31 @@ class Authorizer:
 
     # ---- matchers ------------------------------------------------------------------
 
+    @classmethod
+    def _matches_object(cls, rule: _CompiledRule, target: AccessTargetSchema) -> bool:
+        return (
+            (not rule.methods or cls._matches_methods(rule, target))
+            and (not rule.resources or cls._matches_resources(rule, target))
+            and (not rule.networks or cls._matches_networks(rule, target))
+        )
+
     @staticmethod
-    def _matches_object(rule: _CompiledRule, target: AccessTargetSchema) -> bool:
-        if rule.methods and target.method.upper() not in rule.methods:
+    def _matches_methods(rule: _CompiledRule, target: AccessTargetSchema) -> bool:
+        return target.method.upper() in rule.methods
+
+    @staticmethod
+    def _matches_resources(rule: _CompiledRule, target: AccessTargetSchema) -> bool:
+        return any(r.search(target.path) for r in rule.resources)
+
+    @staticmethod
+    def _matches_networks(rule: _CompiledRule, target: AccessTargetSchema) -> bool:
+        if not target.remote_ip:
             return False
-        if rule.resources and not any(r.search(target.path) for r in rule.resources):
+        try:
+            address = ipaddress.ip_address(target.remote_ip)
+        except ValueError:
             return False
-        if rule.networks:
-            if not target.remote_ip:
-                return False
-            try:
-                address = ipaddress.ip_address(target.remote_ip)
-            except ValueError:
-                return False
-            if not any(address in network for network in rule.networks):
-                return False
-        return True
+        return any(address in network for network in rule.networks)
 
     def _matches_domain(
         self, rule: _CompiledRule, domain: str, subject: SubjectSchema

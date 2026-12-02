@@ -58,7 +58,7 @@ def _user(session: UserSessionSchema) -> UserDetailsSchema:
     )
 
 
-def _otp(secret: str, algorithm: str, digits: int, period: int) -> pyotp.TOTP:
+def build_otp(secret: str, algorithm: str, digits: int, period: int) -> pyotp.TOTP:
     return pyotp.TOTP(
         secret, digits=digits, digest=_DIGESTS[algorithm], interval=period
     )
@@ -71,7 +71,7 @@ def matching_step(
     token = token.strip().replace(" ", "")
     if not token.isdigit() or len(token) != digits:
         return None
-    otp = _otp(secret, algorithm, digits, period)
+    otp = build_otp(secret, algorithm, digits, period)
     now = time.time()
     found: int | None = None
     for offset in range(-skew, skew + 1):
@@ -117,7 +117,7 @@ class TOTPService:
     ) -> TOTPRegistrationSchema:
         cfg = self._config
         secret = self._new_secret()
-        otp = _otp(secret, cfg.algorithm, cfg.digits, cfg.period)
+        otp = build_otp(secret, cfg.algorithm, cfg.digits, cfg.period)
         url = otp.provisioning_uri(name=session.username, issuer_name=cfg.issuer)
         session.pending = {
             **session.pending,

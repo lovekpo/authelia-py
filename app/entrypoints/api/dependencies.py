@@ -48,6 +48,7 @@ from app.domain.preference.services.second_factor_inventory_service import (
 from app.domain.regulation.repositories.authentication_log_repository import (
     AuthenticationLogRepository,
 )
+from app.domain.regulation.repositories.ban_repository import BanRepository
 from app.domain.regulation.schemas.regulation import RequestContextSchema
 from app.domain.regulation.services.regulation_service import RegulationService
 from app.domain.session.repositories.session_repository import SessionRepository
@@ -246,7 +247,11 @@ SessionServiceDep = Annotated[SessionService, Depends(get_session_service)]
 
 
 def get_regulation_service(session: DBSession) -> RegulationService:
-    return RegulationService(AuthenticationLogRepository(session), settings.regulation)
+    return RegulationService(
+        AuthenticationLogRepository(session),
+        settings.regulation,
+        BanRepository(session),
+    )
 
 
 RegulationServiceDep = Annotated[RegulationService, Depends(get_regulation_service)]

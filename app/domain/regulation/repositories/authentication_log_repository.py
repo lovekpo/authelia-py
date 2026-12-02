@@ -34,8 +34,13 @@ class AuthenticationLogRepository:
         *,
         username: str | None = None,
         remote_ip: str | None = None,
+        after: datetime | None = None,
     ) -> list[AuthenticationAttemptSchema]:
-        """Newest-first attempts (excluding ban-time records) for a username or an IP."""
+        """Newest-first attempts (excluding ban-time records) for a username or an IP.
+
+        ``after`` is exclusive: DATETIME keeps whole seconds (MySQL rounds), so an
+        attempt stored in the same second as ``after`` may predate it.
+        """
         if (username is None) == (remote_ip is None):
             raise ValueError("pass exactly one of username / remote_ip")
         key = (
@@ -49,6 +54,7 @@ class AuthenticationLogRepository:
                 key,
                 AuthenticationLog.time >= since,
                 AuthenticationLog.banned.is_(False),
+                *([AuthenticationLog.time > after] if after is not None else []),
             )
             .order_by(AuthenticationLog.time.desc(), AuthenticationLog.id.desc())
             .limit(limit)
@@ -59,6 +65,27 @@ class AuthenticationLogRepository:
             await self._session.rollback()
             raise StorageError(str(exc)) from exc
         return [AuthenticationAttemptSchema.model_validate(r) for r in result.scalars()]
+
+    async def failing_subjects(self, since: datetime, *, by_ip: bool) -> list[str]:
+        """Usernames (or client IPs) with a failed attempt since ``since``."""
+        column = AuthenticationLog.remote_ip if by_ip else AuthenticationLog.username
+        stmt = (
+            select(column)
+            .where(
+                AuthenticationLog.time >= since,
+                AuthenticationLog.successful.is_(False),
+                AuthenticationLog.banned.is_(False),
+                column.is_not(None),
+            )
+            .distinct()
+            .order_by(column)
+        )
+        try:
+            result = await self._session.execute(stmt)
+        except SQLAlchemyError as exc:
+            await self._session.rollback()
+            raise StorageError(str(exc)) from exc
+        return [value for value in result.scalars() if value]
 
     async def purge_before(self, cutoff: datetime) -> int:
         try:

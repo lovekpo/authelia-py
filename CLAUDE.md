@@ -32,6 +32,9 @@ uv run authelia-py validate-config   # CONFIG_FILE + env 검증
 uv run authelia-py storage migrate   # alembic upgrade head (MYSQL_URL)
 uv run authelia-py storage cleanup   # 만료 토큰/코드·오래된 인증 로그 정리 (cron 워커)
 uv run authelia-py storage encryption check|change-key   # 저장 암호화 키 검증 / 교체
+uv run authelia-py access-control check-policy --url https://x.example.com/ --username john --groups admins
+uv run authelia-py storage bans list|add|revoke      # 자동·수동 차단 조회/추가/해제
+uv run authelia-py storage user totp|webauthn list|delete|export   # 2FA 장치 관리
 uv run authelia-py crypto hash       # 사용자 비밀번호 / OIDC client secret 해시
 uv run authelia-py crypto rsa --output oidc.pem      # OIDC 서명키
 uv run alembic revision --autogenerate -m "..."      # MySQL 없으면 MYSQL_URL=sqlite+aiosqlite:///./_x.db
@@ -61,7 +64,7 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   `rate_limit.py`(경로 → `server.endpoints.rate_limits` 매핑 ASGI 미들웨어),
   `health.py`, `v1/{router,endpoints,schemas}`(JSON API, `/api/v1`), `oidc/`(OIDC 엔드포인트)
 - `app/entrypoints/web/` — Jinja2 포털 페이지(`router.py`), CSRF(`rendering.py`)
-- `app/entrypoints/cli/` — typer CLI(`main.py`), 정리 워커(`cleanup.py`)
+- `app/entrypoints/cli/` — typer CLI(`main.py`, 조립 루트), 정리 워커(`cleanup.py`)
 - `app/entrypoints/gunicorn_conf.py` — 컨테이너 실행 설정. uvicorn의 proxy_headers를 끈 워커 사용
 
 ### 핵심 흐름
@@ -76,6 +79,8 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   권한 변경(1FA/2FA)마다 ID 재발급(fixation 방지), 비활성 타임아웃, remember-me, 사용자 정보 주기 갱신.
 - **규제** (`regulation/services/regulation_service.py`): `modes`(user/ip)별로 최근 `max_retries`번이 모두
   실패이고 `find_time` 내면 `ban_time` 동안 차단. 실패 응답은 사유와 무관하게 동일(401) + 최소 지연 패딩.
+  관리자 수동 차단(`regulation_bans`)은 설정과 무관하게 항상 적용되고, 해제(`regulation_resets`)는
+  그 시각까지의 실패를 자동 차단 계산에서 뺀다.
 - **요청 수 제한** (`ratelimit/`, `entrypoints/api/rate_limit.py`): 클라이언트 IP별 Redis 고정 창. 거절된 요청과
   면제 응답(예: OIDC 토큰 200)은 카운트를 돌려준다. Redis 장애 시 허용(fail-open). 테스트는 conftest가 매번 초기화.
 - **elevation** (`identity/services/elevation_service.py`): 2FA 장치 등록/삭제·비밀번호 변경 전
@@ -94,6 +99,8 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
 - 새 암호화 컬럼은 `encryption_repository.ENCRYPTED_COLUMNS`에 등록(테스트가 LargeBinary 컬럼과 대조).
   기동 시 `STORAGE_ENCRYPTION_KEY`가 DB 검증값과 다르면 시작을 거부한다.
 - HTML 폼 POST는 double-submit CSRF(`web/rendering.py`). JSON API는 JSON 본문 + SameSite 쿠키에 의존.
+- MySQL DATETIME은 초 단위로 반올림해 저장한다. "이 시각 이후" 비교는 같은 초를 배제하는 `>`로 쓰고,
+  테스트에서 만료 시각을 `now` 근처로 잡지 않는다.
 - MySQL 전용 SQL이 필요하면 SQLite 번역은 `tests/sqlite_compat.py`에만 추가(앱 코드 dialect 분기 금지).
 - DB 시각은 앱이 naive UTC(`clock.utcnow`)로 넣는다. `server_default=func.now()`만 쓰면 MySQL 서버
   시간대(KST 등)를 따라가므로 `default=utcnow`(갱신은 `onupdate=utcnow`)를 함께 둔다(`tests/test_models.py`).
