@@ -6,11 +6,15 @@ import asyncio
 import secrets
 import string
 import sys
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
+
+if TYPE_CHECKING:
+    from app.domain.encryption.services.encryption_service import EncryptionService
 
 app = typer.Typer(
     no_args_is_help=True, help="authelia-py: SSO portal and OIDC provider."
@@ -19,6 +23,10 @@ crypto_app = typer.Typer(no_args_is_help=True, help="Cryptographic helpers.")
 storage_app = typer.Typer(no_args_is_help=True, help="Storage (database) management.")
 app.add_typer(crypto_app, name="crypto")
 app.add_typer(storage_app, name="storage")
+encryption_app = typer.Typer(
+    no_args_is_help=True, help="Storage encryption key (TOTP secrets at rest)."
+)
+storage_app.add_typer(encryption_app, name="encryption")
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -148,11 +156,11 @@ def storage_cleanup(
     auth_log_retention_days: Annotated[int, typer.Option(min=1)] = 30,
 ) -> None:
     """Purge expired tokens / codes and old authentication logs."""
-    import logging
-
     from app.entrypoints.cli.cleanup import run_cleanup
+    from app.infrastructure.config import settings
+    from app.infrastructure.log import configure_logging
 
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging(settings.log)
     try:
         results = asyncio.run(run_cleanup(timedelta(days=auth_log_retention_days)))
     except RuntimeError as exc:
@@ -160,6 +168,93 @@ def storage_cleanup(
         raise typer.Exit(1) from exc
     for name, count in results.items():
         typer.echo(f"{name}: {count} removed")
+
+
+async def _with_encryption_service[T](
+    action: Callable[[EncryptionService], Awaitable[T]],
+) -> T:
+    from app.domain.encryption.repositories.encryption_repository import (
+        EncryptionRepository,
+    )
+    from app.domain.encryption.services.encryption_service import EncryptionService
+    from app.infrastructure.database import AsyncSessionFactory, engine
+
+    try:
+        async with AsyncSessionFactory() as session:
+            return await action(EncryptionService(EncryptionRepository(session)))
+    finally:
+        await engine.dispose()
+
+
+@encryption_app.command("check")
+def encryption_check(
+    verbose: Annotated[bool, typer.Option(help="Show every encrypted column")] = False,
+) -> None:
+    """Verify that STORAGE_ENCRYPTION_KEY decrypts all stored data."""
+    from app.infrastructure.crypto import storage_secret
+
+    report = asyncio.run(
+        _with_encryption_service(lambda service: service.check(storage_secret()))
+    )
+    match report.key_matches_check:
+        case True:
+            typer.echo("check value: OK")
+        case False:
+            typer.secho("check value: key does NOT match", fg=typer.colors.RED)
+        case None:
+            typer.echo("check value: not recorded yet (written at the next start)")
+    for column in report.columns:
+        if verbose or column.invalid:
+            colour = typer.colors.RED if column.invalid else None
+            typer.secho(
+                f"{column.column}: {column.total - column.invalid}/{column.total} "
+                "decryptable",
+                fg=colour,
+            )
+    if not report.valid:
+        raise typer.Exit(1)
+    typer.secho("storage encryption: OK", fg=typer.colors.GREEN)
+
+
+@encryption_app.command("change-key")
+def encryption_change_key(
+    new_encryption_key: Annotated[
+        str | None,
+        typer.Option(help="New key (prompted when omitted; prefer the prompt)"),
+    ] = None,
+) -> None:
+    """Re-encrypt all stored secrets with a new key (one transaction).
+
+    Stop every authelia-py instance first, then set STORAGE_ENCRYPTION_KEY to the new
+    key before starting them again — instances still running with the old key would
+    fail to read (and could write) secrets.
+    """
+    from app.domain.encryption.services.encryption_service import (
+        EncryptionKeyMismatchError,
+        InvalidEncryptionKeyError,
+    )
+    from app.infrastructure.crypto import storage_secret
+
+    if new_encryption_key is None:
+        new_encryption_key = typer.prompt(
+            "New encryption key", hide_input=True, confirmation_prompt=True
+        )
+    old_key = storage_secret()
+    try:
+        counts = asyncio.run(
+            _with_encryption_service(
+                lambda service: service.change_key(old_key, new_encryption_key)
+            )
+        )
+    except (InvalidEncryptionKeyError, EncryptionKeyMismatchError) as exc:
+        typer.secho(f"refused: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from exc
+    for column, count in counts.items():
+        typer.echo(f"{column}: {count} re-encrypted")
+    typer.secho(
+        "Done. Set STORAGE_ENCRYPTION_KEY to the new key before starting authelia-py.",
+        fg=typer.colors.GREEN,
+    )
 
 
 def main() -> None:

@@ -29,6 +29,7 @@ uv run ruff format .                 # 포맷 (폭 88; E501만 100까지 허용)
 uv run authelia-py validate-config   # CONFIG_FILE + env 검증
 uv run authelia-py storage migrate   # alembic upgrade head (MYSQL_URL)
 uv run authelia-py storage cleanup   # 만료 토큰/코드·오래된 인증 로그 정리 (cron 워커)
+uv run authelia-py storage encryption check|change-key   # 저장 암호화 키 검증 / 교체
 uv run authelia-py crypto hash       # 사용자 비밀번호 / OIDC client secret 해시
 uv run authelia-py crypto rsa --output oidc.pem      # OIDC 서명키
 uv run alembic revision --autogenerate -m "..."      # MySQL 없으면 MYSQL_URL=sqlite+aiosqlite:///./_x.db
@@ -46,17 +47,20 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
 ```
 
 - `app/infrastructure/` — `config`(pydantic-settings: env > SSM > YAML > .env), `database`(async
-  SQLAlchemy, MySQL 기본), `redis`(`memory://` = fakeredis), `exceptions`(도메인 예외 + HTTP 매핑),
+  SQLAlchemy, MySQL 기본), `redis`(단일/TLS/Sentinel 풀, `memory://` = fakeredis), `log`(text/json·파일),
+  `exceptions`(도메인 예외 + HTTP 매핑),
   `orm_registry`(모델 자동 탐색), `crypto`(AES-GCM, 토큰 digest), `templating`(Jinja2), `clock`
 - `app/domain/<feature>/{schemas,repositories(/models),services}` — 피처:
   `user`(백엔드·해싱·정책), `regulation`, `session`, `authorization`(규칙 엔진 + forward-auth 판정),
   `authentication`(1FA 오케스트레이션), `preference`, `identity`(재설정 링크·elevation 코드),
-  `notification`(SMTP/파일 + Jinja 메일), `totp`, `webauthn`, `duo`, `oidc`, `ratelimit`
+  `notification`(SMTP/파일 + Jinja 메일), `totp`, `webauthn`, `duo`, `oidc`, `ratelimit`,
+  `encryption`(저장 암호화 키 검증값·키 교체 — 암호화 컬럼 레지스트리 `ENCRYPTED_COLUMNS`)
 - `app/entrypoints/api/` — `dependencies.py`(조립 루트), `session_cookie.py`(쿠키·리다이렉트),
   `rate_limit.py`(경로 → `server.endpoints.rate_limits` 매핑 ASGI 미들웨어),
   `health.py`, `v1/{router,endpoints,schemas}`(JSON API, `/api/v1`), `oidc/`(OIDC 엔드포인트)
 - `app/entrypoints/web/` — Jinja2 포털 페이지(`router.py`), CSRF(`rendering.py`)
 - `app/entrypoints/cli/` — typer CLI(`main.py`), 정리 워커(`cleanup.py`)
+- `app/entrypoints/gunicorn_conf.py` — 컨테이너 실행 설정. uvicorn의 proxy_headers를 끈 워커 사용
 
 ### 핵심 흐름
 
@@ -84,6 +88,9 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   예외로 raise. forward-auth/OIDC/HTML 페이지는 자체 응답 규격이라 로컬에서 변환한다.
 - 인증 실패 사유(미존재/불일치/차단/비활성)는 응답으로 구분하지 않는다 — 로그에만.
 - X-Forwarded-* 헤더는 `server.trusted_proxies` 피어에서 온 경우에만 신뢰(`dependencies.client_ip`).
+  uvicorn/gunicorn의 proxy headers·`--forwarded-allow-ips`는 켜지 않는다(IP 위조 경로).
+- 새 암호화 컬럼은 `encryption_repository.ENCRYPTED_COLUMNS`에 등록(테스트가 LargeBinary 컬럼과 대조).
+  기동 시 `STORAGE_ENCRYPTION_KEY`가 DB 검증값과 다르면 시작을 거부한다.
 - HTML 폼 POST는 double-submit CSRF(`web/rendering.py`). JSON API는 JSON 본문 + SameSite 쿠키에 의존.
 - MySQL 전용 SQL이 필요하면 SQLite 번역은 `tests/sqlite_compat.py`에만 추가(앱 코드 dialect 분기 금지).
 

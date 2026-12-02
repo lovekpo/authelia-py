@@ -38,6 +38,7 @@ from pydantic import (
 from pydantic_settings import (
     BaseSettings,
     EnvSettingsSource,
+    NoDecode,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     YamlConfigSettingsSource,
@@ -251,6 +252,13 @@ class ServerConfig(_Section):
 
 class LogConfig(_Section):
     level: Literal["debug", "info", "warning", "error"] = "info"
+    format: Literal["text", "json"] = "text"
+    disable_timestamp: bool = False
+    # Write logs to this file instead of stdout. "%d" or "{datetime}" / "{datetime:<strftime>}"
+    # is replaced with the process start time (UTC, default "%Y-%m-%dT%H:%M:%SZ").
+    # The file is reopened when logrotate moves it away.
+    file_path: str = ""
+    keep_stdout: bool = False  # also log to stdout when file_path is set
 
 
 class TOTPConfig(_Section):
@@ -401,6 +409,17 @@ def _as_list(value: Any) -> Any:
 
 
 type StrList = Annotated[list[str], BeforeValidator(_as_list)]
+
+
+def _comma_list(value: Any) -> Any:
+    """Env/SSM friendly list: "a,b" or a JSON/YAML list."""
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return _as_list(value)
+
+
+# NoDecode: pydantic-settings would otherwise insist on JSON for list env values.
+type CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
 
 
 class AccessControlRuleConfig(_Section):
@@ -687,7 +706,23 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=10, gt=0)
     db_max_overflow: int = Field(default=20, ge=0)
     # "memory://" uses an in-process fake (requires the `memory` extra) — dev only.
+    # rediss:// enables TLS. With Sentinel the URL still supplies credentials, the
+    # database index and the scheme; its host/port are replaced by the elected master.
     redis_url: str = "redis://localhost:6379/0"
+    redis_max_connections: int = Field(default=100, gt=0)
+    redis_connect_timeout: float = Field(default=2.0, gt=0)
+    redis_socket_timeout: float = Field(default=3.0, gt=0)
+    # High availability: "host:port,host:port" of the Sentinel nodes + the master name.
+    redis_sentinel_nodes: CommaList = []
+    redis_sentinel_master: str = ""
+    redis_sentinel_username: str = ""
+    redis_sentinel_password: SecretStr = SecretStr("")
+    # TLS (rediss://). Also used for the Sentinel nodes when Sentinel is enabled.
+    redis_tls_ca_file: str = ""
+    redis_tls_cert_file: str = ""  # client certificate (mTLS)
+    redis_tls_key_file: str = ""
+    redis_tls_skip_verify: bool = False
+    redis_tls_min_version: Literal["TLS1.2", "TLS1.3"] = "TLS1.2"
     # Encrypts TOTP secrets at rest. At least 20 characters; required in production.
     storage_encryption_key: SecretStr = SecretStr("")
     # Signs OIDC opaque tokens (HMAC). At least 32 characters when OIDC is enabled.
@@ -754,7 +789,47 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"session.cookies[{cookie.domain}].authelia_url must use https"
                 )
+        self._validate_redis()
         return self
+
+    def _validate_redis(self) -> None:
+        scheme = self.redis_url.split("://", 1)[0].lower()
+        if scheme not in ("redis", "rediss", "unix", "memory"):
+            raise ValueError(
+                "redis_url must use redis://, rediss://, unix:// or memory://"
+            )
+        if scheme == "memory" and self.app_env == "production":
+            raise ValueError("redis_url memory:// is for local development only")
+        if bool(self.redis_sentinel_nodes) != bool(self.redis_sentinel_master):
+            raise ValueError(
+                "redis_sentinel_nodes and redis_sentinel_master must be set together"
+            )
+        if self.redis_sentinel_nodes and scheme not in ("redis", "rediss"):
+            raise ValueError("redis sentinel needs a redis:// or rediss:// redis_url")
+        for node in self.redis_sentinel_nodes:
+            host, sep, port = node.rpartition(":")
+            if not sep or not host or not port.isdigit():
+                raise ValueError(
+                    f"redis_sentinel_nodes: expected host:port, got {node!r}"
+                )
+        tls_options = (
+            self.redis_tls_ca_file,
+            self.redis_tls_cert_file,
+            self.redis_tls_key_file,
+            self.redis_tls_skip_verify,
+        )
+        if any(tls_options) and scheme != "rediss":
+            raise ValueError("redis_tls_* options require a rediss:// redis_url")
+        if bool(self.redis_tls_cert_file) != bool(self.redis_tls_key_file):
+            raise ValueError("redis_tls_cert_file and redis_tls_key_file go together")
+        if self.redis_tls_skip_verify and self.app_env == "production":
+            # Replayed by log_config_sources() once logging is configured.
+            _ssm_log_records.append(
+                (
+                    logging.WARNING,
+                    "[config] redis_tls_skip_verify disables certificate checks",
+                )
+            )
 
     # ---- helpers
 

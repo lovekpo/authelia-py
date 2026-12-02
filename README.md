@@ -143,6 +143,8 @@ uv run authelia-py crypto rand --length 64   # 시크릿 생성
 uv run authelia-py crypto rsa --output oidc.pem
 uv run authelia-py storage migrate           # alembic upgrade head
 uv run authelia-py storage cleanup           # 만료 토큰·코드, 오래된 인증 로그 정리 (cron)
+uv run authelia-py storage encryption check  # 저장 데이터 암호화 키 검증
+uv run authelia-py storage encryption change-key  # 암호화 키 교체(재암호화)
 ```
 
 ## 구조
@@ -157,7 +159,8 @@ app/
 ├── entrypoints/
 │   ├── api/                 # dependencies(조립 루트), health, v1/, oidc/
 │   ├── web/                 # Jinja2 포털 라우터 + CSRF
-│   └── cli/                 # typer CLI, 정리 워커
+│   ├── cli/                 # typer CLI, 정리 워커
+│   └── gunicorn_conf.py     # gunicorn 설정 + 워커 클래스
 ├── templates/{web,email}/   # Jinja2
 └── static/                  # portal.css, portal.js
 migrations/                  # Alembic (async)
@@ -183,8 +186,50 @@ docker run -p 9091:9091 -e CONFIG_FILE=/config/config.yml -v $PWD/config:/config
   -e MYSQL_URL=... -e REDIS_URL=... -e STORAGE_ENCRYPTION_KEY=... authelia-py
 ```
 
-컨테이너는 gunicorn + uvicorn worker로 9091 포트에서 실행되며 `/api/health`로 헬스체크한다.
+컨테이너는 gunicorn + uvicorn worker(`app/entrypoints/gunicorn_conf.py`, `GUNICORN_WORKERS`)로
+9091 포트에서 실행되며 `/api/health`로 헬스체크한다.
 마이그레이션(`storage migrate`)과 정리 워커(`storage cleanup`)는 별도 잡으로 실행한다.
+
+> 클라이언트 IP는 앱이 `server.trusted_proxies` 기준으로 직접 판단한다. gunicorn/uvicorn의
+> `--forwarded-allow-ips`·`--proxy-headers`를 켜지 말 것 — 켜면 클라이언트가 보낸
+> `X-Forwarded-For`로 IP를 위조해 규제·요청 수 제한·네트워크 규칙을 우회할 수 있다.
+
+## 운영
+
+### Redis (세션 · 요청 수 제한)
+
+| 구성 | 설정 |
+|---|---|
+| 단일 서버 | `REDIS_URL=redis://:password@redis:6379/0` |
+| TLS | `REDIS_URL=rediss://…` + `REDIS_TLS_CA_FILE`, (mTLS) `REDIS_TLS_CERT_FILE`·`REDIS_TLS_KEY_FILE`, `REDIS_TLS_MIN_VERSION` |
+| Sentinel(HA) | `REDIS_SENTINEL_NODES=s1:26379,s2:26379,s3:26379`, `REDIS_SENTINEL_MASTER=mymaster`, (선택) `REDIS_SENTINEL_USERNAME`·`REDIS_SENTINEL_PASSWORD` |
+
+- Sentinel 모드에서 `REDIS_URL`은 스킴(TLS 여부)·마스터 인증 정보·DB 번호만 쓰이고, 호스트는 Sentinel이
+  알려 주는 마스터로 대체된다. 페일오버 시 연결이 새 마스터로 따라가고, 30초 이상 놀던 연결은 재사용 전 PING으로 확인한다.
+- TLS는 Sentinel 노드 연결에도 같은 설정으로 적용된다.
+- `REDIS_MAX_CONNECTIONS`(기본 100), `REDIS_CONNECT_TIMEOUT`(2초), `REDIS_SOCKET_TIMEOUT`(3초).
+- `memory://`는 `APP_ENV=production`에서 부팅을 거부한다.
+
+### 로그 (`log`)
+
+- `format: json` — 한 줄에 JSON 객체 하나(`level`, `logger`, `message`, `timestamp`). uvicorn·gunicorn 로그도
+  같은 형식으로 나온다.
+- `file_path` — 파일로 기록(`keep_stdout: true`면 stdout도 유지). `%d`, `{datetime}`, `{datetime:%Y-%m-%d}`는
+  프로세스 시작 시각(UTC)으로 치환된다. logrotate가 파일을 옮기면 자동으로 다시 연다(copytruncate 불필요).
+  워커가 여러 개면 날짜만 쓰는 형식을 권장한다(워커마다 시작 시각이 달라 파일이 나뉠 수 있다).
+
+### 저장 데이터 암호화 키 (`STORAGE_ENCRYPTION_KEY`)
+
+TOTP 시크릿은 AES-256-GCM으로 암호화되어 저장된다. DB에는 키 검증값이 함께 저장되어,
+**다른 키로 기동하면 워커가 시작을 거부한다**(모든 TOTP 로그인이 조용히 깨지는 것을 방지).
+
+```bash
+uv run authelia-py storage encryption check --verbose   # 현재 키로 모든 암호문 복호화 확인
+uv run authelia-py storage encryption change-key        # 새 키 입력(프롬프트) → 한 트랜잭션으로 재암호화
+```
+
+키 교체 절차: ① 모든 인스턴스 중지 → ② `change-key` 실행(현재 키는 환경 변수에서) →
+③ `STORAGE_ENCRYPTION_KEY`를 새 키로 바꿔 기동. 현재 키로 복호화되지 않는 데이터가 있으면 교체를 거부한다.
 
 ## 원본과의 차이 / 제약
 
@@ -193,5 +238,7 @@ docker run -p 9091:9091 -e CONFIG_FILE=/config/config.yml -v $PWD/config:/config
 - `authelia.bearer.authz` 클라이언트: 원본은 PAR(`require_pushed_authorization_requests`)도 요구하지만 PAR이 없어 PKCE(S256) + explicit consent만 강제한다
 - 요청 수 제한은 고정 창 방식이라 창 경계에서 순간적으로 최대 2배까지 허용될 수 있다 (원본은 토큰 버킷)
 - 인증 전략 `HeaderLegacy`와 `scheme_basic_cache_lifespan`은 지원하지 않는다
+- Redis: Sentinel 복제본 읽기 분산(`route_by_latency`/`route_randomly`)과 최소 유휴 연결 수는 지원하지 않는다(항상 마스터 사용)
+- 로그 파일 재오픈은 SIGHUP 대신 파일 이동 감지(`WatchedFileHandler`)로 동작한다
 - 개발 환경에서 OIDC `jwks` 미설정 시 기동마다 임시 키를 생성한다 (재시작하면 토큰 무효)
 - Duo API 타임아웃은 30초 고정

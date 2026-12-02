@@ -7,6 +7,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from app.domain.encryption.repositories.encryption_repository import (
+    EncryptionRepository,
+)
+from app.domain.encryption.services.encryption_service import (
+    EncryptionKeyMismatchError,
+    EncryptionService,
+)
 from app.entrypoints.api.dependencies import build_notifier
 from app.entrypoints.api.health import router as health_router
 from app.entrypoints.api.oidc.router import oidc_router
@@ -14,8 +21,10 @@ from app.entrypoints.api.rate_limit import RateLimitMiddleware
 from app.entrypoints.api.v1.router import v1_router
 from app.entrypoints.web.router import web_router
 from app.infrastructure.config import log_config_sources, settings
-from app.infrastructure.database import engine
-from app.infrastructure.exceptions import register_exception_handlers
+from app.infrastructure.crypto import storage_secret
+from app.infrastructure.database import AsyncSessionFactory, engine
+from app.infrastructure.exceptions import StorageError, register_exception_handlers
+from app.infrastructure.log import configure_logging
 from app.infrastructure.redis import redis_pool
 from app.infrastructure.templating import STATIC_DIR
 
@@ -35,8 +44,26 @@ def _init_sentry() -> None:
     sentry_sdk.init(dsn=settings.sentry_dsn, environment=settings.app_env)
 
 
+async def verify_storage_encryption_key() -> None:
+    """Refuse to start with a key that cannot read the stored secrets.
+
+    A database that cannot be reached (or is not migrated yet) is only logged: the
+    health check reports it and the next start verifies again.
+    """
+    async with AsyncSessionFactory() as session:
+        service = EncryptionService(EncryptionRepository(session))
+        try:
+            await service.ensure_key(storage_secret())
+        except EncryptionKeyMismatchError:
+            logger.critical("storage encryption key check failed", exc_info=True)
+            raise
+        except StorageError:
+            logger.error("could not verify the storage encryption key", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    await verify_storage_encryption_key()
     if not settings.notifier.disable_startup_check:
         try:
             await build_notifier().check()
@@ -51,11 +78,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 
 def create_app() -> FastAPI:
-    logging.basicConfig(
-        level=getattr(logging, settings.log.level.upper()),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    # After basicConfig so the config-source records captured at import survive.
+    configure_logging(settings.log)
+    # After logging is configured so the records captured at import are not lost.
     log_config_sources()
     _init_sentry()
     if not settings.session.cookies:

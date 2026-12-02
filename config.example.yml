@@ -43,6 +43,13 @@ server:
 
 log:
   level: info                   # debug | info | warning | error
+  format: text                  # text | json (one JSON object per line)
+  disable_timestamp: false
+  # file_path: /var/log/authelia/authelia.{datetime:%Y-%m-%d}.log
+  #   "%d" / "{datetime}" / "{datetime:<strftime>}" = process start time (UTC). With
+  #   several gunicorn workers prefer a date-only format so they share one file.
+  #   The file is reopened after logrotate moves it (no copytruncate needed).
+  # keep_stdout: false          # also log to stdout when file_path is set
 
 totp:
   disable: false

@@ -49,6 +49,7 @@ VOLUME ["/config"]
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
   CMD curl -fsS --max-time 3 http://127.0.0.1:9091/api/health || exit 1
 
-# gunicorn manages uvicorn workers. Sessions live in Redis, so workers are stateless
-# (do NOT use REDIS_URL=memory:// with more than one worker).
-CMD ["sh", "-c", "exec gunicorn app.main:app --worker-class uvicorn_worker.UvicornWorker --workers ${GUNICORN_WORKERS} --bind 0.0.0.0:9091 --forwarded-allow-ips='*'"]
+# gunicorn manages uvicorn workers (bind/workers/worker class/logging in
+# app/entrypoints/gunicorn_conf.py; GUNICORN_WORKERS sets the count). Sessions live in
+# Redis, so workers are stateless (memory:// is refused in production).
+CMD ["gunicorn", "-c", "python:app.entrypoints.gunicorn_conf", "app.main:app"]

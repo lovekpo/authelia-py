@@ -24,6 +24,7 @@ flowchart LR
     DUO[duo]
     OP[oidc]
     RL[ratelimit]
+    ENC[encryption]
   end
   subgraph infrastructure
     CFG[config]
@@ -35,7 +36,7 @@ flowchart LR
   API -->|Bearer| OP
   WEB --> AUTHN & SESS & ID
   OIDC --> OP & SESS & USER
-  CLI --> REG & ID & OP & TOTP
+  CLI --> REG & ID & OP & TOTP & ENC
   AUTHN --> USER & REG & SESS
   ID --> NOTIF & USER & SESS
   USER -->|file / LDAP| CFG
@@ -88,5 +89,6 @@ quota back. An unreachable Redis fails open — regulation still guards logins.
 | `webauthn_credentials`, `webauthn_users` | webauthn | credentials, per-user opaque handle |
 | `duo_devices` | duo | selected Duo device/method |
 | `oauth2_*`, `user_opaque_identifiers` | oidc | consent, preconfigured consent, tokens (HMAC digests), subject ids |
+| `encryption_checks` | encryption | known value encrypted with `STORAGE_ENCRYPTION_KEY` (startup key check) |
 
 Sessions are not in the database: Redis key `authelia:session:<sha256(id)>` (JSON, TTL).

@@ -28,25 +28,32 @@ def _derive_key(secret: str) -> bytes:
     return hashlib.sha256(secret.encode()).digest()
 
 
-def _storage_key() -> bytes:
+def storage_secret() -> str:
+    """The configured STORAGE_ENCRYPTION_KEY (development falls back to a fixed key)."""
     secret = settings.storage_encryption_key.get_secret_value()
-    if not secret:
-        # Production refuses to boot without a key (config validator). Dev falls back.
-        secret = _DEV_ENCRYPTION_KEY
-    return _derive_key(secret)
+    # Production refuses to boot without a key (config validator). Dev falls back.
+    return secret or _DEV_ENCRYPTION_KEY
+
+
+def encrypt_with(secret: str, plaintext: bytes) -> bytes:
+    nonce = os.urandom(_NONCE_SIZE)
+    return nonce + AESGCM(_derive_key(secret)).encrypt(nonce, plaintext, None)
+
+
+def decrypt_with(secret: str, ciphertext: bytes) -> bytes:
+    nonce, body = ciphertext[:_NONCE_SIZE], ciphertext[_NONCE_SIZE:]
+    try:
+        return AESGCM(_derive_key(secret)).decrypt(nonce, body, None)
+    except (InvalidTag, ValueError) as exc:
+        raise DecryptionError("unable to decrypt stored value") from exc
 
 
 def encrypt(plaintext: bytes) -> bytes:
-    nonce = os.urandom(_NONCE_SIZE)
-    return nonce + AESGCM(_storage_key()).encrypt(nonce, plaintext, None)
+    return encrypt_with(storage_secret(), plaintext)
 
 
 def decrypt(ciphertext: bytes) -> bytes:
-    nonce, body = ciphertext[:_NONCE_SIZE], ciphertext[_NONCE_SIZE:]
-    try:
-        return AESGCM(_storage_key()).decrypt(nonce, body, None)
-    except (InvalidTag, ValueError) as exc:
-        raise DecryptionError("unable to decrypt stored value") from exc
+    return decrypt_with(storage_secret(), ciphertext)
 
 
 def random_token(nbytes: int = 32) -> str:
