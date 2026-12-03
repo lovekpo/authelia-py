@@ -33,6 +33,9 @@ uv run authelia-py serve --reload            # http://localhost:9091, Swagger: /
 ```
 
 > `memory://`는 단일 프로세스 개발 전용이다. 운영은 반드시 Redis와 MySQL을 쓴다.
+> 포털은 `session.cookies`의 도메인에 속한 호스트에서만 열린다. 예제 설정의 `localhost` 항목이
+> `http://localhost:9091`을 위한 것이며(점 없는 도메인·IP는 Domain 속성 없는 호스트 전용 쿠키로 발급),
+> 운영 설정에서는 지운다(`APP_ENV=production`은 `http://` 포털 주소를 거부한다).
 
 ## 설정
 

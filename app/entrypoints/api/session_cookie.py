@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from urllib.parse import urlencode
 
 from fastapi import Response
@@ -11,6 +12,20 @@ from app.domain.session.schemas.session import UserSessionSchema
 from app.domain.session.services.cookie_resolver import CookieResolver
 from app.domain.session.services.session_service import SessionService
 from app.infrastructure.config import settings
+
+
+def cookie_domain_attribute(domain: str) -> str | None:
+    """The ``Domain`` attribute for a cookie domain, or None for a host-only cookie.
+
+    Browsers drop cookies whose ``Domain`` is a single label (``localhost``) or an IP
+    address, so those get a host-only cookie: it is valid for that host only, which is
+    all such a domain can cover anyway.
+    """
+    try:
+        ipaddress.ip_address(domain)
+    except ValueError:
+        return domain if "." in domain else None
+    return None
 
 
 def write_session_cookie(
@@ -26,7 +41,7 @@ def write_session_cookie(
         key=cookie.name,
         value=session.session_id,
         max_age=max_age,
-        domain=cookie.domain,
+        domain=cookie_domain_attribute(cookie.domain),
         path="/",
         secure=cookie.secure,
         httponly=True,
@@ -37,7 +52,7 @@ def write_session_cookie(
 def clear_session_cookie(response: Response, cookie: SessionCookieSchema) -> None:
     response.delete_cookie(
         key=cookie.name,
-        domain=cookie.domain,
+        domain=cookie_domain_attribute(cookie.domain),
         path="/",
         secure=cookie.secure,
         httponly=True,

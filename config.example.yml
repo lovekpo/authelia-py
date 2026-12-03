@@ -162,6 +162,10 @@ session:
     - domain: example.com
       authelia_url: https://auth.example.com
       default_redirection_url: https://www.example.com
+    # Local development (README 빠른 시작, http://localhost:9091). Remove it in
+    # production: an http:// authelia_url is refused when APP_ENV=production.
+    - domain: localhost
+      authelia_url: http://localhost:9091
 
 regulation:
   max_retries: 3                # 0 disables
