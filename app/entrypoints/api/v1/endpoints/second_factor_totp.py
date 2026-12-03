@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from app.domain.session.schemas.session import UserSessionSchema
 from app.domain.session.services.cookie_resolver import CookieResolver
@@ -38,6 +38,7 @@ class MethodDisabledError(NotFoundError):
 
 async def complete_second_factor(
     response: Response,
+    request: Request,
     sessions: SessionService,
     session: UserSessionSchema,
     amr: list[str],
@@ -46,7 +47,7 @@ async def complete_second_factor(
 ) -> RedirectResponseSchema:
     """Shared tail of every successful second factor: upgrade, rotate, redirect."""
     upgraded = await sessions.mark_second_factor(session, amr)
-    write_session_cookie(response, sessions, upgraded)
+    write_session_cookie(response, sessions, upgraded, request)
     return RedirectResponseSchema(
         redirect=redirect_after_authentication(
             safe_target(target_url, resolver), sessions.cookie, resolver
@@ -80,6 +81,7 @@ async def get_totp(
 async def sign_totp(
     body: TOTPSignRequestSchema,
     response: Response,
+    request: Request,
     session: OneFactorSession,
     totp: TOTPServiceDep,
     sessions: SessionServiceDep,
@@ -88,7 +90,7 @@ async def sign_totp(
 ) -> RedirectResponseSchema:
     await totp.verify(session, body.token, context)
     return await complete_second_factor(
-        response, sessions, session, ["otp"], body.target_url, resolver
+        response, request, sessions, session, ["otp"], body.target_url, resolver
     )
 
 

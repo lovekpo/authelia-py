@@ -86,6 +86,10 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   그 시각까지의 실패를 자동 차단 계산에서 뺀다.
 - **요청 수 제한** (`ratelimit/`, `entrypoints/api/rate_limit.py`): 클라이언트 IP별 Redis 고정 창. 거절된 요청과
   면제 응답(예: OIDC 토큰 200)은 카운트를 돌려준다. Redis 장애 시 허용(fail-open). 테스트는 conftest가 매번 초기화.
+- **계정 선택기** (`session/services/account_chooser.py`): 계정마다 서버 세션을 따로 두고, 목록은 포털 호스트 전용
+  암호화 쿠키(`__Host-authelia_accounts`)에 `(username, display_name, session_id)`로 담는다. 갱신 지점은
+  `write_session_cookie` 하나(세션 ID 재발급마다 목록도 새 ID로) — 세션 쿠키를 내주는 새 코드도 반드시 이걸 쓴다.
+  전환은 살아 있는 세션의 재활성화일 뿐이라 `load`(도메인·비활성)·사용자명 일치·사용자 갱신·2FA 판정을 그대로 거친다.
 - **elevation** (`identity/services/elevation_service.py`): 2FA 장치 등록/삭제·비밀번호 변경 전
   이메일 OTC로 세션 상승. 엔드포인트는 `ElevatedSession` 의존성으로 강제.
 - **OIDC 인가** (`oidc/services/authorize_service.py`): PAR 요청은 `oauth2_tokens`(kind `par`)에 저장하고

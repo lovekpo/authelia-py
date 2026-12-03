@@ -1,0 +1,39 @@
+{% extends "web/_layout.html" %}
+{% block title %}{{ _("Choose an account") }}{% endblock %}
+{% block content %}
+<ul class="accounts">
+  {% for account in accounts %}
+  <li>
+    <form method="post" action="/accounts/switch" class="account-pick">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="username" value="{{ account.username }}">
+      <input type="hidden" name="rd" value="{{ target }}">
+      <input type="hidden" name="rm" value="{{ target_method }}">
+      <button type="submit" class="account">
+        <span class="avatar" aria-hidden="true">{{ (account.display_name or account.username)[:1]|upper }}</span>
+        <span class="who">
+          <strong>{{ account.display_name }}</strong>
+          {% if account.display_name != account.username %}<span class="hint">{{ account.username }}</span>{% endif %}
+        </span>
+        <span class="state{% if account.signed_in %} on{% endif %}">
+          {% if account.current %}{{ _("Current") }}
+          {% elif account.signed_in %}{{ _("Signed in") }}
+          {% else %}{{ _("Signed out") }}{% endif %}
+        </span>
+      </button>
+    </form>
+    <form method="post" action="/accounts/remove">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="username" value="{{ account.username }}">
+      <input type="hidden" name="rd" value="{{ target }}">
+      <input type="hidden" name="rm" value="{{ target_method }}">
+      <button type="submit" class="link remove"
+              aria-label="{{ _('Remove %(name)s from this list', name=account.username) }}"
+              title="{{ _('Remove from this list') }}">&times;</button>
+    </form>
+  </li>
+  {% endfor %}
+</ul>
+<p><a class="button secondary" href="{{ add_account_url }}">{{ _("Use another account") }}</a></p>
+<p class="hint">{{ _("Removing an account signs it out on this browser.") }}</p>
+{% endblock %}

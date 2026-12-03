@@ -5,13 +5,27 @@ from __future__ import annotations
 import ipaddress
 from urllib.parse import urlencode
 
-from fastapi import Response
+from fastapi import Request, Response
 
+from app.domain.session.schemas.account import RememberedAccountSchema
 from app.domain.session.schemas.cookie import SessionCookieSchema
 from app.domain.session.schemas.session import UserSessionSchema
+from app.domain.session.services.account_chooser import (
+    decode_accounts,
+    encode_accounts,
+    mark_signed_out,
+    remember,
+)
 from app.domain.session.services.cookie_resolver import CookieResolver
 from app.domain.session.services.session_service import SessionService
+from app.entrypoints.api.dependencies import forwarded_proto
 from app.infrastructure.config import settings
+
+# Account chooser list. Host-only on the portal (no Domain attribute), so protected
+# apps on sibling subdomains never receive it; ``__Host-`` pins that over HTTPS.
+ACCOUNTS_COOKIE = "authelia_accounts"  # plain HTTP (development) only
+ACCOUNTS_COOKIE_SECURE = "__Host-authelia_accounts"
+ACCOUNTS_COOKIE_MAX_AGE = 180 * 24 * 3600
 
 
 def cookie_domain_attribute(domain: str) -> str | None:
@@ -28,9 +42,60 @@ def cookie_domain_attribute(domain: str) -> str | None:
     return None
 
 
-def write_session_cookie(
-    response: Response, sessions: SessionService, session: UserSessionSchema
+def _accounts_cookie_name(request: Request) -> str:
+    return (
+        ACCOUNTS_COOKIE_SECURE
+        if forwarded_proto(request) == "https"
+        else ACCOUNTS_COOKIE
+    )
+
+
+def read_accounts(request: Request) -> list[RememberedAccountSchema]:
+    return decode_accounts(request.cookies.get(_accounts_cookie_name(request)))
+
+
+def write_accounts(
+    response: Response, request: Request, accounts: list[RememberedAccountSchema]
 ) -> None:
+    name = _accounts_cookie_name(request)
+    secure = name == ACCOUNTS_COOKIE_SECURE
+    if not accounts:
+        response.delete_cookie(
+            name, path="/", secure=secure, httponly=True, samesite="lax"
+        )
+        return
+    response.set_cookie(
+        name,
+        encode_accounts(accounts),
+        max_age=ACCOUNTS_COOKIE_MAX_AGE,
+        path="/",
+        secure=secure,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def mark_accounts_signed_out(
+    response: Response, request: Request, *usernames: str
+) -> None:
+    """Keep the accounts in the chooser, as signed out (all of them when empty)."""
+    accounts = read_accounts(request)
+    if accounts:
+        names = usernames or tuple(a.username for a in accounts)
+        write_accounts(response, request, mark_signed_out(accounts, *names))
+
+
+def write_session_cookie(
+    response: Response,
+    sessions: SessionService,
+    session: UserSessionSchema,
+    request: Request,
+) -> None:
+    """Hand out ``session``'s cookie and, once signed in, record it for the chooser.
+
+    Every privilege change issues a new session id, so this is the one place that
+    keeps the account list pointing at each account's live session.
+    """
     cookie = sessions.cookie
     max_age = (
         int(sessions.ttl(session).total_seconds())
@@ -47,6 +112,8 @@ def write_session_cookie(
         httponly=True,
         samesite=cookie.same_site,  # type: ignore[arg-type]
     )
+    if not session.is_anonymous:
+        write_accounts(response, request, remember(read_accounts(request), session))
 
 
 def clear_session_cookie(response: Response, cookie: SessionCookieSchema) -> None:

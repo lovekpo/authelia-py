@@ -9,8 +9,12 @@
 <p><a class="button secondary" href="/2fa">{{ _("Complete second factor") }}</a></p>
 {% endif %}
 <p><a class="button secondary" href="/settings">{{ _("Security settings") }}</a></p>
-<form method="post" action="/logout">
+<p><a class="button secondary" href="/accounts">{{ _("Switch or add account") }}</a></p>
+<form method="post" action="/logout" class="form">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <button type="submit" class="primary">{{ _("Sign out") }}</button>
+  {% if multiple_accounts %}
+  <button type="submit" name="all" value="true" class="secondary">{{ _("Sign out of all accounts") }}</button>
+  {% endif %}
 </form>
 {% endblock %}

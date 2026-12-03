@@ -22,8 +22,12 @@
         data-target="{{ target }}">{{ _("Sign in with a passkey") }}</button>
 <p class="status" id="passkey-status" aria-live="polite"></p>
 {% endif %}
-{% if password_reset_enabled %}
-<p class="links"><a href="/reset-password/start">{{ _("Reset password?") }}</a></p>
+{% if password_reset_enabled or has_accounts %}
+<p class="links">
+  {% if has_accounts %}<a href="/accounts{% if target %}?{{ {'rd': target, 'rm': target_method}|urlencode }}{% endif %}">{{ _("Choose another account") }}</a>{% endif %}
+  {% if password_reset_enabled and has_accounts %} · {% endif %}
+  {% if password_reset_enabled %}<a href="/reset-password/start">{{ _("Reset password?") }}</a>{% endif %}
+</p>
 {% endif %}
 {% endblock %}
 {% block scripts %}{% if passkey_login %}{% include "web/_scripts.html" %}{% endif %}{% endblock %}

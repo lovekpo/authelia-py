@@ -54,6 +54,7 @@ from app.domain.regulation.services.regulation_service import RegulationService
 from app.domain.session.repositories.session_repository import SessionRepository
 from app.domain.session.schemas.cookie import SessionCookieSchema
 from app.domain.session.schemas.session import AuthenticationLevel, UserSessionSchema
+from app.domain.session.services.account_chooser import AccountChooserService
 from app.domain.session.services.cookie_resolver import CookieResolver
 from app.domain.session.services.session_service import SessionService
 from app.domain.totp.repositories.totp_repository import TOTPRepository
@@ -245,6 +246,17 @@ def get_session_service(redis: RedisClient, cookie: SessionCookie) -> SessionSer
 
 
 SessionServiceDep = Annotated[SessionService, Depends(get_session_service)]
+
+
+def get_account_chooser_service(
+    sessions: SessionServiceDep, users: UserServiceDep
+) -> AccountChooserService:
+    return AccountChooserService(sessions, users)
+
+
+AccountChooserDep = Annotated[
+    AccountChooserService, Depends(get_account_chooser_service)
+]
 
 
 def get_regulation_service(session: DBSession) -> RegulationService:

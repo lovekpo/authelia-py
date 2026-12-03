@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Request, Response
 
 from app.entrypoints.api.dependencies import (
     AuthzServiceDep,
@@ -13,6 +13,7 @@ from app.entrypoints.api.dependencies import (
 )
 from app.entrypoints.api.session_cookie import (
     clear_session_cookie,
+    mark_accounts_signed_out,
     redirect_after_authentication,
     safe_target,
     write_session_cookie,
@@ -52,6 +53,7 @@ def needs_second_factor(
 async def first_factor(
     body: FirstFactorRequestSchema,
     response: Response,
+    request: Request,
     session: CurrentSession,
     first_factor: FirstFactorServiceDep,
     sessions: SessionServiceDep,
@@ -67,7 +69,7 @@ async def first_factor(
         keep_me_logged_in=body.keep_me_logged_in,
         context=context,
     )
-    write_session_cookie(response, sessions, session)
+    write_session_cookie(response, sessions, session, request)
     target_url = safe_target(body.target_url, resolver)
     if needs_second_factor(
         authz,
@@ -87,12 +89,15 @@ async def first_factor(
 async def logout(
     body: LogoutRequestSchema,
     response: Response,
+    request: Request,
     session: CurrentSession,
     sessions: SessionServiceDep,
     resolver: CookieResolverDep,
 ) -> LogoutResponseSchema:
     await sessions.destroy(session)
     clear_session_cookie(response, sessions.cookie)
+    if not session.is_anonymous:
+        mark_accounts_signed_out(response, request, session.username)
     return LogoutResponseSchema(
         safe_target_url=safe_target(body.target_url, resolver) is not None
     )

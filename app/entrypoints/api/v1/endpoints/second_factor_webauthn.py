@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from app.entrypoints.api.dependencies import (
     CookieResolverDep,
@@ -53,6 +53,7 @@ async def assertion_options(
 async def sign_webauthn(
     body: WebAuthnSignRequestSchema,
     response: Response,
+    request: Request,
     session: OneFactorSession,
     webauthn: WebAuthnServiceDep,
     sessions: SessionServiceDep,
@@ -63,7 +64,7 @@ async def sign_webauthn(
     result = await webauthn.verify_assertion(session, rp, body.credential, context)
     amr = ["hwk", "user"] if result.user_verified else ["hwk"]
     return await complete_second_factor(
-        response, sessions, session, amr, body.target_url, resolver
+        response, request, sessions, session, amr, body.target_url, resolver
     )
 
 

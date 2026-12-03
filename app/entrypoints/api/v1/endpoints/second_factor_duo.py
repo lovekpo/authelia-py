@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from app.entrypoints.api.dependencies import (
     CookieResolverDep,
@@ -40,6 +40,7 @@ router = APIRouter(
 async def sign_duo(
     body: DuoSignRequestSchema,
     response: Response,
+    request: Request,
     session: OneFactorSession,
     duo: DuoServiceDep,
     sessions: SessionServiceDep,
@@ -50,7 +51,7 @@ async def sign_duo(
     if result.result != "allow":
         return DuoSignResponseSchema.model_validate(result.model_dump())
     redirect = await complete_second_factor(
-        response, sessions, session, ["mca"], body.target_url, resolver
+        response, request, sessions, session, ["mca"], body.target_url, resolver
     )
     return DuoSignResponseSchema(result="allow", redirect=redirect.redirect)
 

@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: authelia-py VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-03 11:31+0900\n"
+"POT-Creation-Date: 2026-12-03 12:04+0900\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -108,6 +108,12 @@ msgstr ""
 msgid "Choose a new password"
 msgstr ""
 
+msgid "Choose an account"
+msgstr ""
+
+msgid "Choose another account"
+msgstr ""
+
 msgid "Code"
 msgstr ""
 
@@ -136,6 +142,9 @@ msgid "Consent Request"
 msgstr ""
 
 msgid "Continue"
+msgstr ""
+
+msgid "Current"
 msgstr ""
 
 msgid "Current password"
@@ -376,10 +385,20 @@ msgid "Remove"
 msgstr ""
 
 #, python-format
+msgid "Remove %(name)s from this list"
+msgstr ""
+
+#, python-format
 msgid "Remove %(name)s?"
 msgstr ""
 
+msgid "Remove from this list"
+msgstr ""
+
 msgid "Remove the authenticator app?"
+msgstr ""
+
+msgid "Removing an account signs it out on this browser."
 msgstr ""
 
 msgid "Replace authenticator app"
@@ -471,7 +490,19 @@ msgstr ""
 msgid "Sign out"
 msgstr ""
 
+msgid "Sign out of all accounts"
+msgstr ""
+
+msgid "Signed in"
+msgstr ""
+
+msgid "Signed out"
+msgstr ""
+
 msgid "Storage unavailable."
+msgstr ""
+
+msgid "Switch or add account"
 msgstr ""
 
 msgid "TOTP is not configured for this user."
@@ -557,6 +588,9 @@ msgid "Upstream service failed."
 msgstr ""
 
 msgid "Use OpenID to verify your identity"
+msgstr ""
+
+msgid "Use another account"
 msgstr ""
 
 msgid "Use security key"

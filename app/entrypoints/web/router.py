@@ -14,8 +14,18 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Form, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from app.domain.session.schemas.session import AuthenticationLevel
+from app.domain.authorization.services.authz_service import AuthzService
+from app.domain.regulation.schemas.regulation import RequestContextSchema
+from app.domain.session.schemas.cookie import SessionCookieSchema
+from app.domain.session.schemas.session import AuthenticationLevel, UserSessionSchema
+from app.domain.session.services.account_chooser import (
+    AccountChooserService,
+    find_account,
+    forget,
+)
+from app.domain.session.services.cookie_resolver import CookieResolver
 from app.entrypoints.api.dependencies import (
+    AccountChooserDep,
     AuthzServiceDep,
     CookieResolverDep,
     CurrentSession,
@@ -29,8 +39,11 @@ from app.entrypoints.api.dependencies import (
 )
 from app.entrypoints.api.session_cookie import (
     clear_session_cookie,
+    mark_accounts_signed_out,
+    read_accounts,
     redirect_after_authentication,
     safe_target,
+    write_accounts,
     write_session_cookie,
 )
 from app.entrypoints.api.v1.endpoints.first_factor import needs_second_factor
@@ -50,8 +63,11 @@ Target = Annotated[str | None, Query(alias="rd", max_length=4096)]
 TargetMethod = Annotated[str | None, Query(alias="rm", max_length=10)]
 
 
-def _with_target(path: str, target: str | None, method: str | None = None) -> str:
-    query = {k: v for k, v in (("rd", target), ("rm", method)) if v}
+def _with_target(
+    path: str, target: str | None, method: str | None = None, **extra: str
+) -> str:
+    pairs = (("rd", target), ("rm", method), *extra.items())
+    query = {k: v for k, v in pairs if v}
     return f"{path}?{urlencode(query)}" if query else path
 
 
@@ -89,25 +105,142 @@ async def index(
     resolver: CookieResolverDep,
     authz: AuthzServiceDep,
     context: RequestContext,
+    chooser: AccountChooserDep,
     rd: Target = None,
     rm: TargetMethod = None,
+    other: Annotated[bool, Query()] = False,
+    u: Annotated[str, Query(max_length=256)] = "",
 ) -> Response:
     target = safe_target(rd, resolver)
-    if session.level >= AuthenticationLevel.ONE_FACTOR:
-        two_factor_needed = needs_second_factor(
-            authz, target, rm, session.username, session.groups, context.remote_ip
-        )
-        if session.level < AuthenticationLevel.TWO_FACTOR and two_factor_needed:
-            return _redirect(_with_target("/2fa", target, rm))
-        destination = redirect_after_authentication(target, cookie, resolver)
-        if target and destination:
-            return _redirect(destination)
-        return _redirect("/authenticated")
+    accounts = read_accounts(request)
+    if not other:
+        if session.level >= AuthenticationLevel.ONE_FACTOR:
+            return _after_sign_in(session, target, rm, cookie, resolver, authz, context)
+        if accounts:
+            return await _render_chooser(request, chooser, session, target, rm)
     return render(
         request,
         "web/login.html",
-        {**_portal_context(target, rm), "remember_me": cookie.remember_me_enabled},
+        {
+            **_portal_context(target, rm),
+            "remember_me": cookie.remember_me_enabled,
+            "username": u,
+            "has_accounts": bool(accounts),
+        },
     )
+
+
+def _after_sign_in(
+    session: UserSessionSchema,
+    target: str | None,
+    method: str | None,
+    cookie: SessionCookieSchema,
+    resolver: CookieResolver,
+    authz: AuthzService,
+    context: RequestContextSchema,
+) -> RedirectResponse:
+    """Where a signed-in browser goes: second factor, the target, or the portal."""
+    two_factor_needed = needs_second_factor(
+        authz, target, method, session.username, session.groups, context.remote_ip
+    )
+    if session.level < AuthenticationLevel.TWO_FACTOR and two_factor_needed:
+        return _redirect(_with_target("/2fa", target, method))
+    destination = redirect_after_authentication(target, cookie, resolver)
+    if target and destination:
+        return _redirect(destination)
+    return _redirect("/authenticated")
+
+
+async def _render_chooser(
+    request: Request,
+    chooser: AccountChooserService,
+    session: UserSessionSchema,
+    target: str | None,
+    method: str | None,
+) -> Response:
+    choices = await chooser.choices(read_accounts(request), session)
+    return render(
+        request,
+        "web/accounts.html",
+        {
+            **_portal_context(target, method),
+            "accounts": choices,
+            "add_account_url": _with_target("/", target, method, other="1"),
+        },
+    )
+
+
+# --- account chooser --------------------------------------------------------------------
+
+
+@web_router.get("/accounts", response_class=HTMLResponse)
+async def accounts_page(
+    request: Request,
+    session: CurrentSession,
+    resolver: CookieResolverDep,
+    chooser: AccountChooserDep,
+    rd: Target = None,
+    rm: TargetMethod = None,
+) -> Response:
+    """Switch to or add an account, also while signed in."""
+    target = safe_target(rd, resolver)
+    if not read_accounts(request):
+        return _redirect(_with_target("/", target, rm, other="1"))
+    return await _render_chooser(request, chooser, session, target, rm)
+
+
+@web_router.post("/accounts/switch")
+async def accounts_switch(
+    request: Request,
+    _csrf: CSRFProtected,
+    sessions: SessionServiceDep,
+    chooser: AccountChooserDep,
+    authz: AuthzServiceDep,
+    cookie: SessionCookie,
+    resolver: CookieResolverDep,
+    context: RequestContext,
+    username: Annotated[str, Form(max_length=256)] = "",
+    rd: Annotated[str, Form(max_length=4096)] = "",
+    rm: Annotated[str, Form(max_length=10)] = "",
+) -> Response:
+    target = safe_target(rd or None, resolver)
+    accounts = read_accounts(request)
+    switched = await chooser.switch(accounts, username)
+    if switched is None:
+        # Signed out (or never listed): sign in again with the username filled in.
+        known = find_account(accounts, username) is not None
+        response = _redirect(
+            _with_target("/", target, rm, other="1", u=username if known else "")
+        )
+        if known:
+            mark_accounts_signed_out(response, request, username)
+        return response
+    response = _after_sign_in(switched, target, rm, cookie, resolver, authz, context)
+    write_session_cookie(response, sessions, switched, request)
+    return response
+
+
+@web_router.post("/accounts/remove")
+async def accounts_remove(
+    request: Request,
+    _csrf: CSRFProtected,
+    session: CurrentSession,
+    sessions: SessionServiceDep,
+    chooser: AccountChooserDep,
+    resolver: CookieResolverDep,
+    username: Annotated[str, Form(max_length=256)] = "",
+    rd: Annotated[str, Form(max_length=4096)] = "",
+    rm: Annotated[str, Form(max_length=10)] = "",
+) -> Response:
+    """Sign the account out on this browser and drop it from the chooser."""
+    accounts = read_accounts(request)
+    await chooser.sign_out(accounts, username)
+    response = _redirect(_with_target("/", safe_target(rd or None, resolver), rm))
+    if session.username == username:
+        await sessions.destroy(session)
+        clear_session_cookie(response, sessions.cookie)
+    write_accounts(response, request, forget(accounts, username))
+    return response
 
 
 @web_router.post("/login")
@@ -132,6 +265,7 @@ async def login_submit(
         **_portal_context(target, rm),
         "remember_me": cookie.remember_me_enabled,
         "username": username,
+        "has_accounts": bool(read_accounts(request)),
     }
     if not username or not password:
         return render(
@@ -163,7 +297,7 @@ async def login_submit(
     else:
         destination = redirect_after_authentication(target, cookie, resolver)
         response = _redirect(destination or "/authenticated")
-    write_session_cookie(response, sessions, session)
+    write_session_cookie(response, sessions, session, request)
     return response
 
 
@@ -200,21 +334,34 @@ async def authenticated(request: Request, session: CurrentSession) -> Response:
             "display_name": session.display_name or session.username,
             "level": int(session.level),
             "available_methods": settings.available_second_factor_methods,
+            "multiple_accounts": len(read_accounts(request)) > 1,
         },
     )
 
 
 @web_router.post("/logout")
 async def logout(
+    request: Request,
     _csrf: CSRFProtected,
     session: CurrentSession,
     sessions: SessionServiceDep,
+    chooser: AccountChooserDep,
     resolver: CookieResolverDep,
     rd: Annotated[str, Form(max_length=4096)] = "",
+    all: Annotated[bool, Form()] = False,  # noqa: A002 - form field name
 ) -> Response:
+    """Sign out the current account, or with ``all`` every account on this browser.
+
+    Signed-out accounts stay in the chooser (with a password prompt) until removed.
+    """
     await sessions.destroy(session)
     response = _redirect(safe_target(rd or None, resolver) or "/")
     clear_session_cookie(response, sessions.cookie)
+    if all:
+        await chooser.sign_out(read_accounts(request))
+        mark_accounts_signed_out(response, request)
+    elif not session.is_anonymous:
+        mark_accounts_signed_out(response, request, session.username)
     return response
 
 
@@ -226,7 +373,11 @@ async def logout_page(
     return render(
         request,
         "web/logout.html",
-        {"target": rd or "", "signed_in": not session.is_anonymous},
+        {
+            "target": rd or "",
+            "signed_in": not session.is_anonymous,
+            "multiple_accounts": len(read_accounts(request)) > 1,
+        },
     )
 
 

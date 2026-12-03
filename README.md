@@ -11,7 +11,7 @@
 | 1차 인증 | 파일(YAML, argon2/bcrypt/pbkdf2/scrypt/sha2crypt) · LDAP(ldap3) · 패스키 로그인 |
 | 2차 인증 | TOTP(pyotp) · WebAuthn(webauthn) · Duo Push(duo_client) |
 | 접근 제어 | domain / domain_regex / `{user}`·`{group}` 플레이스홀더 / resources / methods / networks / subject, 첫 매칭 규칙 승 |
-| 세션 | Redis, 권한 변경 시 ID 재발급, 비활성 타임아웃, remember-me, 다중 쿠키 도메인 |
+| 세션 | Redis, 권한 변경 시 ID 재발급, 비활성 타임아웃, remember-me, 다중 쿠키 도메인, 계정 선택기(한 브라우저 여러 계정 · 비밀번호 없이 전환) |
 | 보안 | 브루트포스 규제(사용자/IP 단위 ban), 엔드포인트별 요청 수 제한(429), 실패 응답 균일화 + 지연 패딩, CSRF(`__Host-` double-submit, JSON API는 `application/json` 강제), open redirect 방지, 신뢰 프록시 기반 X-Forwarded-* |
 | 계정 | 이메일 링크 비밀번호 재설정/취소, 비밀번호 변경, 이메일 OTC 세션 상승(elevation), 비밀번호 정책(standard/zxcvbn) |
 | 알림 | SMTP(aiosmtplib) / 파일, Jinja2 HTML+텍스트 메일 |
@@ -114,7 +114,16 @@ http:
 ## 엔드포인트
 
 **포털(HTML)**: `/`, `/login`, `/2fa`, `/authenticated`, `/logout`, `/settings`,
+`/accounts`, `/accounts/{switch,remove}`,
 `/reset-password/{start,finish,revoke}`, `/revoke/one-time-code`, `/consent`
+
+**계정 선택기**: Google처럼 한 브라우저에서 로그인한 계정마다 세션을 따로 유지한다. 로그인하지 않은 상태로
+`/`에 오면(또는 `/accounts`) 목록이 나오고, 세션이 살아 있는 계정은 비밀번호 없이 전환된다(활성 세션
+쿠키만 바뀌므로 forward-auth는 그대로). 비활성 타임아웃·사용자 갱신·2FA 요구는 전환에도 똑같이 적용되고,
+만료되었거나 로그아웃한 계정은 아이디가 채워진 로그인 폼으로 간다. `/logout`은 현재 계정만, `all=true`면 모든
+계정을 로그아웃하며 목록에는 "로그아웃됨"으로 남는다(목록의 ×는 로그아웃 + 목록에서 삭제). 목록은 포털 호스트
+전용 쿠키 `__Host-authelia_accounts`(최근 10개, 180일)에 `STORAGE_ENCRYPTION_KEY`에서 파생한 키로
+암호화되어 담기므로, 키를 바꾸면 목록이 비워진다(세션은 유지).
 
 **JSON API (`/api/v1`)**
 
@@ -371,6 +380,7 @@ uv run authelia-py storage encryption change-key        # 새 키 입력(프롬�
 
 키 교체 절차: ① 모든 인스턴스 중지 → ② `change-key` 실행(현재 키는 환경 변수에서) →
 ③ `STORAGE_ENCRYPTION_KEY`를 새 키로 바꿔 기동. 현재 키로 복호화되지 않는 데이터가 있으면 교체를 거부한다.
+키를 바꾸면 브라우저의 계정 선택기 목록은 읽히지 않아 비워진다(다시 로그인하면 채워짐).
 
 ## 원본과의 차이 / 제약
 

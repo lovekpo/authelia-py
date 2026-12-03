@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: authelia-py 0.1.0\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 11:31+0900\n"
+"POT-Creation-Date: 2026-12-03 12:04+0900\n"
 "PO-Revision-Date: 2026-12-03 11:21+0900\n"
 "Last-Translator: authelia-py\n"
 "Language: ko\n"
@@ -102,6 +102,12 @@ msgstr "이메일을 확인하세요"
 msgid "Choose a new password"
 msgstr "새 비밀번호 설정"
 
+msgid "Choose an account"
+msgstr "계정 선택"
+
+msgid "Choose another account"
+msgstr "다른 계정 선택"
+
 msgid "Code"
 msgstr "코드"
 
@@ -131,6 +137,9 @@ msgstr "권한 동의 요청"
 
 msgid "Continue"
 msgstr "계속"
+
+msgid "Current"
+msgstr "현재 계정"
 
 msgid "Current password"
 msgstr "현재 비밀번호"
@@ -367,11 +376,21 @@ msgid "Remove"
 msgstr "삭제"
 
 #, python-format
+msgid "Remove %(name)s from this list"
+msgstr "목록에서 %(name)s 삭제"
+
+#, python-format
 msgid "Remove %(name)s?"
 msgstr "%(name)s을(를) 삭제할까요?"
 
+msgid "Remove from this list"
+msgstr "목록에서 삭제"
+
 msgid "Remove the authenticator app?"
 msgstr "인증 앱을 삭제할까요?"
+
+msgid "Removing an account signs it out on this browser."
+msgstr "목록에서 삭제하면 이 브라우저에서 그 계정이 로그아웃됩니다."
 
 msgid "Replace authenticator app"
 msgstr "인증 앱 다시 등록"
@@ -460,8 +479,20 @@ msgstr "패스키로 로그인"
 msgid "Sign out"
 msgstr "로그아웃"
 
+msgid "Sign out of all accounts"
+msgstr "모든 계정에서 로그아웃"
+
+msgid "Signed in"
+msgstr "로그인됨"
+
+msgid "Signed out"
+msgstr "로그아웃됨"
+
 msgid "Storage unavailable."
 msgstr "저장소를 사용할 수 없습니다."
+
+msgid "Switch or add account"
+msgstr "계정 전환 또는 추가"
 
 msgid "TOTP is not configured for this user."
 msgstr "등록된 인증 앱이 없습니다."
@@ -541,6 +572,9 @@ msgstr "외부 서비스에서 오류가 발생했습니다."
 
 msgid "Use OpenID to verify your identity"
 msgstr "OpenID로 본인 확인"
+
+msgid "Use another account"
+msgstr "다른 계정 사용"
 
 msgid "Use security key"
 msgstr "보안 키 사용"

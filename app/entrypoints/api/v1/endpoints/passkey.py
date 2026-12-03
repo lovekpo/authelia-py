@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from app.entrypoints.api.dependencies import (
     CookieResolverDep,
@@ -42,6 +42,7 @@ router = APIRouter(
 @router.get("")
 async def passkey_options(
     response: Response,
+    request: Request,
     session: CurrentSession,
     webauthn: WebAuthnServiceDep,
     sessions: SessionServiceDep,
@@ -49,7 +50,7 @@ async def passkey_options(
 ) -> dict[str, Any]:
     options = await webauthn.passkey_options(session, rp)
     # The (possibly anonymous) session now carries the challenge: hand out its cookie.
-    write_session_cookie(response, sessions, session)
+    write_session_cookie(response, sessions, session, request)
     return options
 
 
@@ -57,6 +58,7 @@ async def passkey_options(
 async def passkey_sign(
     body: PasskeySignRequestSchema,
     response: Response,
+    request: Request,
     session: CurrentSession,
     webauthn: WebAuthnServiceDep,
     sessions: SessionServiceDep,
@@ -78,7 +80,7 @@ async def passkey_sign(
     if result.user_verified:
         # Possession (authenticator) + inherence/knowledge (UV) = two factors.
         session = await sessions.mark_second_factor(session, ["hwk", "user"])
-    write_session_cookie(response, sessions, session)
+    write_session_cookie(response, sessions, session, request)
     if not result.user_verified and settings.available_second_factor_methods:
         return RedirectResponseSchema(redirect=None)
     return RedirectResponseSchema(
