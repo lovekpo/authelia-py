@@ -36,3 +36,4 @@ template_env.install_gettext_callables(  # type: ignore[attr-defined]
 )
 template_env.globals["current_locale"] = i18n.get_locale
 template_env.globals["js_messages"] = i18n.js_messages
+template_env.globals["languages"] = i18n.language_names()

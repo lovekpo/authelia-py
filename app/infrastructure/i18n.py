@@ -5,7 +5,8 @@ holds the translations and is read directly at startup (no compiled ``.mo`` file
 keep in sync). English needs no catalog.
 
 The locale of the current request lives in a context variable set by
-``LocaleMiddleware`` from ``Accept-Language``. Everything rendered while handling the
+``LocaleMiddleware``: the language the user picked in the portal footer (cookie
+``LANGUAGE_COOKIE``), else ``Accept-Language``. Everything rendered while handling the
 request — pages, JSON error details, emails (also those delivered by a background task,
 which copies the context) — uses it. Outside a request (CLI) it is ``DEFAULT_LOCALE``.
 
@@ -24,11 +25,13 @@ from functools import cache
 from gettext import NullTranslations
 from pathlib import Path
 
+from babel import Locale
 from babel.dates import format_timedelta
 from babel.messages.extract import extract_from_file
 from babel.messages.mofile import write_mo
 from babel.messages.pofile import read_po
 from babel.support import Translations
+from starlette.requests import cookie_parser
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 LOCALES_DIR = Path(__file__).resolve().parent.parent / "locales"
@@ -42,6 +45,11 @@ SUPPORTED_LOCALES: tuple[str, ...] = (
         if (p / "LC_MESSAGES" / "messages.po").is_file()
     ),
 )
+
+# Host-only preference cookie. A sibling subdomain could set one for the parent domain;
+# the worst it can do is pick another supported language.
+LANGUAGE_COOKIE = "authelia_lang"
+LANGUAGE_COOKIE_MAX_AGE = 365 * 24 * 3600
 
 _locale: ContextVar[str] = ContextVar("locale", default=DEFAULT_LOCALE)
 
@@ -83,6 +91,14 @@ def negotiate(accept_language: str | None) -> str:
         if language in SUPPORTED_LOCALES:
             return language
     return DEFAULT_LOCALE
+
+
+def language_names() -> list[tuple[str, str]]:
+    """(locale, its name in that language) for the language switcher."""
+    return [
+        (code, Locale.parse(code).get_display_name(code).capitalize())
+        for code in SUPPORTED_LOCALES
+    ]
 
 
 def get_locale() -> str:
@@ -134,7 +150,7 @@ def js_messages() -> dict[str, str]:
 
 
 class LocaleMiddleware:
-    """Picks the request's locale from ``Accept-Language``."""
+    """Picks the request's locale: preference cookie, then ``Accept-Language``."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -143,6 +159,15 @@ class LocaleMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        header = dict(scope["headers"]).get(b"accept-language", b"")
-        with use_locale(negotiate(header.decode("latin-1"))):
+        cookies: dict[str, str] = {}
+        accept_language = ""
+        for name, value in scope["headers"]:
+            if name == b"cookie":  # HTTP/2 may split cookies over several headers
+                cookies.update(cookie_parser(value.decode("latin-1")))
+            elif name == b"accept-language":
+                accept_language = value.decode("latin-1")
+        chosen = cookies.get(LANGUAGE_COOKIE)
+        if chosen not in SUPPORTED_LOCALES:
+            chosen = negotiate(accept_language)
+        with use_locale(chosen):
             await self.app(scope, receive, send)

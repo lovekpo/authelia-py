@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: authelia-py 0.1.0\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 11:22+0900\n"
+"POT-Creation-Date: 2026-12-03 11:31+0900\n"
 "PO-Revision-Date: 2026-12-03 11:21+0900\n"
 "Last-Translator: authelia-py\n"
 "Language: ko\n"
@@ -229,6 +229,9 @@ msgstr "보안 키를 연결하거나 터치하세요. 기기의 패스키를 �
 
 msgid "Invalid or missing CSRF token. Reload the page and try again."
 msgstr "요청 확인 토큰이 없거나 올바르지 않습니다. 페이지를 새로고침한 뒤 다시 시도하세요."
+
+msgid "Language"
+msgstr "언어"
 
 msgid "Loading…"
 msgstr "불러오는 중…"

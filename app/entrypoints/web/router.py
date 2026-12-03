@@ -7,6 +7,7 @@ Second factor and settings pages are rendered here and drive the JSON API
 
 from __future__ import annotations
 
+import re
 from typing import Annotated
 from urllib.parse import urlencode
 
@@ -33,9 +34,14 @@ from app.entrypoints.api.session_cookie import (
     write_session_cookie,
 )
 from app.entrypoints.api.v1.endpoints.first_factor import needs_second_factor
-from app.entrypoints.web.rendering import CSRFProtected, render
+from app.entrypoints.web.rendering import CSRFProtected, is_https, render
 from app.infrastructure.config import settings
 from app.infrastructure.exceptions import AutheliaError, AuthenticationFailedError
+from app.infrastructure.i18n import (
+    LANGUAGE_COOKIE,
+    LANGUAGE_COOKIE_MAX_AGE,
+    SUPPORTED_LOCALES,
+)
 from app.infrastructure.i18n import gettext as _
 
 web_router = APIRouter(include_in_schema=False)
@@ -51,6 +57,14 @@ def _with_target(path: str, target: str | None, method: str | None = None) -> st
 
 def _redirect(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=303)
+
+
+# A path on this host: "/x", never "//evil" or "/\\evil" (browsers read both as hosts).
+_LOCAL_PATH = re.compile(r"/(?![/\\])[^\\\x00-\x20\x7f]*")
+
+
+def _local_path(path: str) -> str:
+    return path if _LOCAL_PATH.fullmatch(path) else "/"
 
 
 def _portal_context(target: str | None, method: str | None = None) -> dict:
@@ -427,3 +441,28 @@ async def revoke_one_time_code(
             else _("The code was already used, expired or revoked."),
         },
     )
+
+
+# --- language ---------------------------------------------------------------------------
+
+
+@web_router.post("/language")
+async def set_language(
+    request: Request,
+    _csrf: CSRFProtected,
+    lang: Annotated[str, Form(max_length=16)] = "",
+    rd: Annotated[str, Form(max_length=4096)] = "/",
+) -> Response:
+    """Footer language switcher: remember the choice, back to the same page."""
+    response = _redirect(_local_path(rd))
+    if lang in SUPPORTED_LOCALES:
+        response.set_cookie(
+            LANGUAGE_COOKIE,
+            lang,
+            max_age=LANGUAGE_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            secure=is_https(request),
+            path="/",
+        )
+    return response

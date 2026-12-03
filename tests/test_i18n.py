@@ -11,10 +11,11 @@ import pytest
 from babel.messages.extract import extract_from_dir
 from babel.messages.frontend import parse_mapping_cfg
 from babel.messages.pofile import read_po
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 
 from app.domain.user.services.password_policy import PasswordPolicyError
 from app.infrastructure.i18n import (
+    LANGUAGE_COOKIE,
     LOCALES_DIR,
     SUPPORTED_LOCALES,
     format_lifespan,
@@ -150,7 +151,7 @@ async def test_portal_defaults_to_english(client: AsyncClient) -> None:
     assert '<html lang="en"' in resp.text
     assert "Username" in resp.text
     assert resp.headers["content-language"] == "en"
-    assert resp.headers["vary"] == "Accept-Language"
+    assert resp.headers["vary"] == "Accept-Language, Cookie"
 
 
 async def test_portal_in_korean(client: AsyncClient) -> None:
@@ -190,3 +191,88 @@ async def test_email_uses_the_requesters_locale(client: AsyncClient) -> None:
     assert "본인 확인" in mail  # subject + title
     assert "분 후에 만료됩니다" in mail
     assert "John Doe님, 안녕하세요." in mail
+
+
+# --- language switcher -----------------------------------------------------------------
+
+
+def _csrf(html: str) -> str:
+    match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+    assert match
+    return match.group(1)
+
+
+async def _switch(client: AsyncClient, lang: str, rd: str) -> Response:
+    page = await client.get("/")
+    return await client.post(
+        "/language", data={"csrf_token": _csrf(page.text), "lang": lang, "rd": rd}
+    )
+
+
+async def test_footer_offers_every_language(client: AsyncClient) -> None:
+    html = (await client.get("/reset-password/start", headers=KO)).text
+    assert 'name="rd" value="/reset-password/start"' in html
+    assert 'value="en" lang="en" class="link">English</button>' in html
+    assert (
+        'value="ko" lang="ko" class="link" aria-current="true" disabled>한국어' in html
+    )
+
+
+async def test_chosen_language_beats_accept_language(client: AsyncClient) -> None:
+    resp = await _switch(client, "ko", "/settings?x=1")
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/settings?x=1"
+    cookie = resp.headers["set-cookie"]
+    assert cookie.startswith(f"{LANGUAGE_COOKIE}=ko;")
+    assert "httponly" in cookie.lower() and "samesite=lax" in cookie.lower()
+    assert "domain=" not in cookie.lower()  # host-only
+
+    page = await client.get("/", headers={"Accept-Language": "en"})
+    assert '<html lang="ko"' in page.text
+    assert page.headers["vary"] == "Accept-Language, Cookie"
+    # The choice also applies to the JSON API (and so to emails sent by it).
+    resp = await client.post(
+        "/api/v1/firstfactor", json={"username": "john", "password": "wrong"}
+    )
+    assert resp.json()["detail"] == "인증에 실패했습니다. 입력한 정보를 확인하세요."
+
+    await _switch(client, "en", "/")
+    assert '<html lang="en"' in (await client.get("/", headers=KO)).text
+
+
+async def test_unknown_language_is_ignored(client: AsyncClient) -> None:
+    resp = await _switch(client, "xx", "/")
+    assert resp.status_code == 303
+    assert "set-cookie" not in resp.headers
+    client.cookies.set(LANGUAGE_COOKIE, "xx")
+    assert '<html lang="ko"' in (await client.get("/", headers=KO)).text
+
+
+@pytest.mark.parametrize(
+    "rd",
+    ["//evil.com/", "/\\evil.com", "https://evil.com/", "evil", "/\t/evil.com", ""],
+)
+async def test_switcher_only_returns_to_local_paths(
+    client: AsyncClient, rd: str
+) -> None:
+    resp = await _switch(client, "ko", rd)
+    assert resp.headers["location"] == "/"
+
+
+async def test_switcher_requires_csrf(client: AsyncClient) -> None:
+    resp = await client.post("/language", data={"lang": "ko", "rd": "/"})
+    assert resp.status_code == 403
+    assert (
+        "set-cookie" not in resp.headers
+        or LANGUAGE_COOKIE not in (resp.headers["set-cookie"])
+    )
+
+
+async def test_pages_rendered_by_a_post_return_home(client: AsyncClient) -> None:
+    page = await client.get("/")
+    resp = await client.post(
+        "/login",
+        data={"csrf_token": _csrf(page.text), "username": "john", "password": "x"},
+    )
+    assert resp.status_code == 401
+    assert 'name="rd" value="/"' in resp.text.split('action="/language"')[1]

@@ -16,7 +16,7 @@
 | 계정 | 이메일 링크 비밀번호 재설정/취소, 비밀번호 변경, 이메일 OTC 세션 상승(elevation), 비밀번호 정책(standard/zxcvbn) |
 | 알림 | SMTP(aiosmtplib) / 파일, Jinja2 HTML+텍스트 메일 |
 | OIDC | 인가 코드 + PKCE, refresh_token, client_credentials, introspection, revocation, userinfo, discovery, JWKS(무중단 서명 키 교체), consent(explicit/implicit/pre-configured), PAR, `response_mode`(query/fragment/form_post), `private_key_jwt`, 커스텀 스코프·클레임 |
-| 포털 | Jinja2 서버 렌더링 (로그인, 2FA, 설정, 재설정, consent) + 바닐라 JS, 한국어·영어(`Accept-Language`, 메일 포함) |
+| 포털 | Jinja2 서버 렌더링 (로그인, 2FA, 설정, 재설정, consent) + 바닐라 JS, 한국어·영어(하단 언어 선택 / `Accept-Language`, 메일 포함) |
 
 ## 빠른 시작
 
@@ -315,8 +315,9 @@ docker run -p 9091:9091 -e CONFIG_FILE=/config/config.yml -v $PWD/config:/config
 
 ### 다국어 (포털 · 메일)
 
-포털 페이지, JSON API 오류 메시지(`detail`), 메일은 요청의 `Accept-Language`에 맞춰 한국어 또는 영어로 나간다
-(지원하지 않는 언어는 영어). 비밀번호 재설정·본인 확인 메일은 **요청한 브라우저의 언어**로 보낸다.
+포털 페이지, JSON API 오류 메시지(`detail`), 메일은 한국어 또는 영어로 나간다. 언어는 사용자가 포털 하단에서
+고른 언어(쿠키 `authelia_lang`, 1년, 호스트 전용)가 우선이고, 없으면 `Accept-Language`(지원하지 않는 언어는 영어)를
+따른다. 비밀번호 재설정·본인 확인 메일은 **요청한 브라우저의 언어**로 보낸다.
 OAuth 프로토콜 오류(`error_description`)와 로그는 영어 그대로다.
 
 번역은 `app/locales/<언어>/LC_MESSAGES/messages.po`(gettext)이며 기동 시 그대로 읽는다(`.mo` 컴파일 불필요).
@@ -385,6 +386,6 @@ uv run authelia-py storage encryption change-key        # 새 키 입력(프롬�
 - Redis: Sentinel 복제본 읽기 분산(`route_by_latency`/`route_randomly`)과 최소 유휴 연결 수는 지원하지 않는다(항상 마스터 사용)
 - 로그 파일 재오픈은 SIGHUP 대신 파일 이동 감지(`WatchedFileHandler`)로 동작한다
 - 개발 환경에서 OIDC `jwks` 미설정 시 기동마다 임시 키를 생성한다 (재시작하면 토큰 무효)
-- 포털 언어는 한국어·영어만 제공하며 사용자가 직접 고르는 언어 선택 UI는 없다(브라우저 언어를 따른다)
+- 포털 언어는 한국어·영어만 제공한다. 고른 언어는 브라우저 쿠키에만 저장되고 계정에는 저장되지 않는다(다른 기기에서는 다시 고른다)
 - OIDC 서명 키 교체는 설정 변경 + 재시작으로 한다(실행 중 키 다시 읽기·자동 교체는 없음)
 - Duo API 타임아웃은 30초 고정

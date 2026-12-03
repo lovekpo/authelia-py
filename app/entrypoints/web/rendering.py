@@ -35,12 +35,12 @@ class CSRFError(ForbiddenError):
     )
 
 
-def _is_https(request: Request) -> bool:
+def is_https(request: Request) -> bool:
     return forwarded_proto(request) == "https"
 
 
 def csrf_cookie_name(request: Request) -> str:
-    return CSRF_COOKIE_SECURE if _is_https(request) else CSRF_COOKIE
+    return CSRF_COOKIE_SECURE if is_https(request) else CSRF_COOKIE
 
 
 def csrf_token_for(request: Request) -> tuple[str, bool]:
@@ -58,8 +58,16 @@ def render(
     status_code: int = 200,
 ) -> HTMLResponse:
     token, is_new = csrf_token_for(request)
+    # Where the language switcher returns to. A page rendered by a form POST has no
+    # GET route at its URL, so it goes back to the start page instead.
+    return_to = "/"
+    if request.method == "GET":
+        return_to = request.url.path + (
+            f"?{request.url.query}" if request.url.query else ""
+        )
     page_context = {
         "csrf_token": token,
+        "return_to": return_to,
         "theme": settings.theme,
         "error": None,
         "message": None,
@@ -74,14 +82,14 @@ def render(
             token,
             httponly=True,
             samesite="strict",
-            secure=_is_https(request),
+            secure=is_https(request),
             path="/",
         )
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Content-Language"] = get_locale()
-    response.headers["Vary"] = "Accept-Language"
+    response.headers["Vary"] = "Accept-Language, Cookie"
     return response
 
 

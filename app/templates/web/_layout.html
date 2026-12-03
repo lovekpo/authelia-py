@@ -17,7 +17,18 @@
     {% if message %}<div class="alert alert-info" role="status">{{ message }}</div>{% endif %}
     {% block content %}{% endblock %}
   </main>
-  <footer class="footer">Powered by authelia-py</footer>
+  <footer class="footer">
+    {% if languages|length > 1 %}
+    <form method="post" action="/language" class="languages" aria-label="{{ _('Language') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="rd" value="{{ return_to }}">
+      {% for code, name in languages %}
+      <button type="submit" name="lang" value="{{ code }}" lang="{{ code }}" class="link"{% if code == current_locale() %} aria-current="true" disabled{% endif %}>{{ name }}</button>
+      {% endfor %}
+    </form>
+    {% endif %}
+    Powered by authelia-py
+  </footer>
   {% block scripts %}{% endblock %}
 </body>
 </html>

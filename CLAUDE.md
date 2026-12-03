@@ -124,6 +124,8 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   템플릿은 `{{ _("…") }}`, 예외 메시지·상수는 `N_("…")`로 표시하고 응답 시 `exc.localized()`/`gettext`로 번역,
   `portal.js`는 `t("…")`. 문자열을 바꾸면 README "다국어"의 `pybabel extract/update`를 돌리고 ko 번역을 채운다
   (`tests/test_i18n.py`가 누락·placeholder 불일치를 잡는다). 로그와 OAuth `error_description`은 영어 그대로 둔다.
+  언어는 `LocaleMiddleware`가 쿠키 `authelia_lang`(하단 선택, `POST /language`) → `Accept-Language` 순으로 정한다.
+  `POST /language`의 복귀 경로는 같은 호스트의 경로만 허용한다(`router._local_path`).
 - OIDC 서명 키는 `jwks`의 `signing: true` RS256 키 중 첫 번째. 교체는 공개(`signing: false`) → 전환 → 퇴역 순서
   (`oidc/services/keys.py` docstring). 키 매니저는 설정 객체별로 캐시된다(`oidc/dependencies.get_key_manager`).
 - MySQL DATETIME은 초 단위로 반올림해 저장한다. "이 시각 이후" 비교는 같은 초를 배제하는 `>`로 쓰고,

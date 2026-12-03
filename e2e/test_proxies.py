@@ -3,6 +3,7 @@ auth_request): redirects, cookie scope, identity headers, header spoofing, 2FA, 
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from urllib.parse import parse_qs, urlsplit
@@ -139,6 +140,24 @@ def test_portal_csrf_cookie_behind_proxy(client: httpx.Client) -> None:
     cookie = resp.headers["set-cookie"]
     assert cookie.startswith("__Host-authelia_csrf=")
     assert "secure" in cookie.lower()
+
+
+def test_language_choice_behind_proxy(client: httpx.Client) -> None:
+    """The footer language choice is a Secure host-only cookie and sticks."""
+    page = client.get(f"{PORTAL}/reset-password/start")
+    token = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+    assert token
+    resp = client.post(
+        f"{PORTAL}/language",
+        data={"csrf_token": token.group(1), "lang": "ko", "rd": "/settings"},
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/settings"
+    cookie = resp.headers["set-cookie"].lower()
+    assert cookie.startswith("authelia_lang=ko;")
+    assert "secure" in cookie and "domain=" not in cookie
+    home = client.get(f"{PORTAL}/", headers={"Accept-Language": "en"})
+    assert '<html lang="ko"' in home.text
 
 
 def test_non_json_api_call_refused_behind_proxy(client: httpx.Client) -> None:

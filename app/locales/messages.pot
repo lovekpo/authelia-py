@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: authelia-py VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-03 11:22+0900\n"
+"POT-Creation-Date: 2026-12-03 11:31+0900\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -236,6 +236,9 @@ msgid "Insert or touch your security key, or use your device's passkey."
 msgstr ""
 
 msgid "Invalid or missing CSRF token. Reload the page and try again."
+msgstr ""
+
+msgid "Language"
 msgstr ""
 
 msgid "Loading…"
