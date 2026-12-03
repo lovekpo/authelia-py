@@ -333,11 +333,35 @@ async def reset_password_finish(
     )
 
 
+# Emailed revoke links only show a confirmation (GET is safe): mail security scanners
+# open every link in a message and would otherwise revoke it before the user sees it.
+
+
 @web_router.get("/reset-password/revoke", response_class=HTMLResponse)
+async def reset_password_revoke_confirm(
+    request: Request, token: Annotated[str, Query(max_length=512)] = ""
+) -> Response:
+    return render(
+        request,
+        "web/confirm_revoke.html",
+        {
+            "title": "Revoke reset link",
+            "prompt": "Didn't ask to reset your password? Revoke the link so it "
+            "can't be used.",
+            "action": "/reset-password/revoke",
+            "field": "token",
+            "value": token,
+            "button": "Revoke link",
+        },
+    )
+
+
+@web_router.post("/reset-password/revoke", response_class=HTMLResponse)
 async def reset_password_revoke(
     request: Request,
+    _csrf: CSRFProtected,
     service: PasswordResetServiceDep,
-    token: Annotated[str, Query(max_length=512)] = "",
+    token: Annotated[str, Form(max_length=512)] = "",
 ) -> Response:
     revoked = await service.revoke(token) if token else False
     return render(
@@ -353,10 +377,29 @@ async def reset_password_revoke(
 
 
 @web_router.get("/revoke/one-time-code", response_class=HTMLResponse)
+async def revoke_one_time_code_confirm(
+    request: Request, id: Annotated[str, Query(max_length=64)] = ""
+) -> Response:
+    return render(
+        request,
+        "web/confirm_revoke.html",
+        {
+            "title": "Revoke one-time code",
+            "prompt": "Didn't request this code? Revoke it so it can't be used.",
+            "action": "/revoke/one-time-code",
+            "field": "id",
+            "value": id,
+            "button": "Revoke code",
+        },
+    )
+
+
+@web_router.post("/revoke/one-time-code", response_class=HTMLResponse)
 async def revoke_one_time_code(
     request: Request,
+    _csrf: CSRFProtected,
     elevation: ElevationServiceDep,
-    id: Annotated[str, Query(max_length=64)] = "",
+    id: Annotated[str, Form(max_length=64)] = "",
 ) -> Response:
     revoked = await elevation.revoke_code(id) if id else False
     return render(

@@ -109,6 +109,16 @@ def compose_exec(service: str, *command: str) -> str:
     ).stdout
 
 
+def service_logs(service: str) -> str:
+    return subprocess.run(
+        ["docker", "compose", "-f", str(E2E_DIR / "docker-compose.yml"), "logs"]
+        + ["--no-color", service],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
 def read_notifications() -> str:
     return compose_exec("authelia", "cat", "/tmp/notification.txt")
 

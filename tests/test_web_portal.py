@@ -144,10 +144,42 @@ async def test_password_reset_revoke(client: AsyncClient) -> None:
         read_notifications(),
     )
     assert revoke
-    resp = await client.get(revoke.group(1))
-    assert "revoked" in resp.text.lower()
+    # Opening the link (as a mail scanner would) only asks for confirmation.
+    page = await client.get(revoke.group(1))
+    assert page.status_code == 200
     finish = revoke.group(1).replace("/revoke?", "/finish?")
+    assert (await client.get(finish)).status_code == 200
+
+    token = re.search(r'name="token" value="([^"]+)"', page.text).group(1)
+    forged = await client.post("/reset-password/revoke", data={"token": token})
+    assert forged.status_code == 403  # no CSRF token
+    resp = await client.post(
+        "/reset-password/revoke",
+        data={"csrf_token": _csrf(page.text), "token": token},
+    )
+    assert "revoked" in resp.text.lower()
     assert (await client.get(finish)).status_code == 403
+
+
+async def test_one_time_code_revoke_needs_confirmation(client: AsyncClient) -> None:
+    await login(client)
+    assert (await client.post("/api/v1/user/session/elevation")).status_code == 200
+    link = re.search(
+        r"https://auth\.example\.com(/revoke/one-time-code\?id=\S+)",
+        read_notifications(),
+    )
+    assert link
+    page = await client.get(link.group(1))
+    assert page.status_code == 200
+    code = re.search(r"^\s{4}(\w+)\s*$", read_notifications(), re.M).group(1)
+
+    code_id = re.search(r'name="id" value="([^"]+)"', page.text).group(1)
+    resp = await client.post(
+        "/revoke/one-time-code", data={"csrf_token": _csrf(page.text), "id": code_id}
+    )
+    assert "revoked" in resp.text.lower()
+    used = await client.put("/api/v1/user/session/elevation", json={"code": code})
+    assert used.status_code == 401
 
 
 async def test_elevation_and_change_password(client: AsyncClient) -> None:

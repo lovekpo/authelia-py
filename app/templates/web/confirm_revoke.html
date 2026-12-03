@@ -1,0 +1,12 @@
+{% extends "web/_layout.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+{# Revocation needs a click: mail scanners that open every link must not revoke it. #}
+<p>{{ prompt }}</p>
+<form method="post" action="{{ action }}" class="form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="{{ field }}" value="{{ value }}">
+  <button type="submit" class="primary">{{ button }}</button>
+</form>
+<p class="links"><a href="/">Back to sign in</a></p>
+{% endblock %}

@@ -19,6 +19,7 @@ from e2e.conftest import (
     last_code,
     logged_ips,
     login,
+    service_logs,
     url,
     whoami_header,
 )
@@ -159,6 +160,15 @@ def test_unknown_host_has_no_oidc_issuer(client: httpx.Client) -> None:
     )
     assert resp.status_code == 200  # Traefik strips the client's X-Forwarded-Host
     assert resp.json()["issuer"] == PORTAL
+
+
+def test_access_log_hides_emailed_tokens(client: httpx.Client) -> None:
+    secret = f"tok{uuid.uuid4().hex}"
+    resp = client.get(f"{PORTAL}/reset-password/revoke?token={secret}")
+    assert resp.status_code == 200  # a confirmation page: nothing is revoked yet
+    logs = service_logs("authelia")
+    assert "/reset-password/revoke?token=[REDACTED]" in logs
+    assert secret not in logs
 
 
 def test_logout_ends_access(client: httpx.Client) -> None:

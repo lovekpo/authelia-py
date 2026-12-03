@@ -44,6 +44,7 @@ _ROUTES: dict[tuple[str, str], _Route] = {
     ("GET", "/reset-password/finish"): _Route("reset_password_finish", "html"),
     ("POST", "/reset-password/finish"): _Route("reset_password_finish", "html"),
     ("GET", "/reset-password/revoke"): _Route("reset_password_finish", "html"),
+    ("POST", "/reset-password/revoke"): _Route("reset_password_finish", "html"),
     ("POST", "/api/v1/secondfactor/totp"): _Route("second_factor_totp", "api"),
     ("POST", "/api/v1/secondfactor/duo"): _Route("second_factor_duo", "api"),
     ("POST", "/api/v1/user/session/elevation"): _Route(

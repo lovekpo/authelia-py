@@ -326,6 +326,8 @@ uv run authelia-py storage encryption change-key        # 새 키 입력(프롬�
 - JSON API(`/api/v1`, forward-auth 제외)의 POST/PUT/PATCH/DELETE는 본문이 없어도 `Content-Type: application/json`이어야 한다(아니면 415)
 - OIDC 엔드포인트는 `session.cookies` 도메인에 속한 호스트에서만 응답한다(그 외 Host는 400)
 - OIDC `redirect_uris`에는 fragment와 `javascript:`·`data:` 등 브라우저 실행 스킴을 쓸 수 없다
+- 메일의 폐기 링크(재설정 링크·일회용 코드)는 열면 확인 페이지가 나오고, 버튼을 눌러야 폐기된다(메일 스캐너 대비)
+- 접근 로그에서 `token`·`code`·`id` 등 자격 증명이 담긴 쿼리 값은 `[REDACTED]`로 가린다
 - 비밀번호 재설정 메일은 응답 후 백그라운드로 발송된다(발송 실패는 로그에만 남는다)
 - 요청 수 제한은 고정 창 방식이라 창 경계에서 순간적으로 최대 2배까지 허용될 수 있다 (원본은 토큰 버킷)
 - 인증 전략 `HeaderLegacy`와 `scheme_basic_cache_lifespan`은 지원하지 않는다

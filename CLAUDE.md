@@ -113,6 +113,10 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   거부한다(브라우저와 `urlsplit`의 해석 차이로 open redirect가 생김).
 - OIDC issuer는 쿠키 도메인 설정에서만 나온다. 설정에 없는 Host는 400(Host 헤더로 issuer/assertion `aud`를
   고르지 못하게).
+- 이메일 링크(재설정 폐기, OTC 폐기)는 GET에서 상태를 바꾸지 않는다. GET은 확인 페이지, 실제 동작은 CSRF 보호
+  POST(메일 보안 스캐너가 링크를 미리 열어도 폐기되지 않게).
+- 접근 로그(`uvicorn.access`)는 `log.RedactQueryFilter`가 `token`·`id`·`code` 등 쿼리 값을 가린다. 새 엔드포인트가
+  자격 증명을 쿼리로 받으면 `_SENSITIVE_QUERY`에 파라미터 이름을 추가한다.
 - 계정 존재 여부가 응답 시간으로 드러나는 흐름(비밀번호 재설정 시작)은 메일을 백그라운드로 보내고 최소 시간을 맞춘다.
   테스트는 conftest가 인라인 발송·패딩 0으로 바꾼다.
 - MySQL DATETIME은 초 단위로 반올림해 저장한다. "이 시각 이후" 비교는 같은 초를 배제하는 `>`로 쓰고,

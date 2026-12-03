@@ -218,3 +218,43 @@ def test_dangerous_redirect_uris_rejected(uri: str) -> None:
 )
 def test_redirect_uris_accepted(uri: str) -> None:
     OIDCClientConfig(client_id="c", client_secret="s", redirect_uris=[uri])
+
+
+# --- access log redaction ---------------------------------------------------------------
+
+
+def test_access_log_redacts_credentials_in_query() -> None:
+    import logging
+
+    from app.infrastructure.log import RedactQueryFilter, configure_logging
+
+    configure_logging(settings.log)
+    assert any(
+        isinstance(f, RedactQueryFilter)
+        for f in logging.getLogger("uvicorn.access").filters
+    )
+    # uvicorn.access: '%s - "%s %s HTTP/%s" %d'
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        (
+            "10.0.0.1:5000",
+            "GET",
+            "/reset-password/finish?token=s3cr3t-T0ken&rd=https://a.example.com/",
+            "1.1",
+            200,
+        ),
+        None,
+    )
+    RedactQueryFilter().filter(record)
+    line = record.getMessage()
+    assert "s3cr3t-T0ken" not in line
+    assert "token=[REDACTED]&rd=https://a.example.com/" in line
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 1, "GET /cb?Code=abc&ID=x1", (), None
+    )
+    RedactQueryFilter().filter(record)
+    assert record.getMessage() == "GET /cb?Code=[REDACTED]&ID=[REDACTED]"

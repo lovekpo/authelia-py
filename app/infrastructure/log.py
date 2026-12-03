@@ -29,6 +29,28 @@ _SERVER_LOGGERS = (
     "gunicorn.error",
     "gunicorn.access",
 )
+_ACCESS_LOGGERS = ("uvicorn.access", "gunicorn.access")
+# Query parameters that carry a credential: emailed reset/revoke tokens, one-time-code
+# ids, OAuth codes and tokens. Access logs keep the request line, not these values.
+_SENSITIVE_QUERY = re.compile(
+    r"([?&](?:token|id|code|access_token|refresh_token|id_token|client_secret"
+    r"|client_assertion|request_uri|password)=)[^&\s\"]*",
+    re.IGNORECASE,
+)
+
+
+class RedactQueryFilter(logging.Filter):
+    """Replaces credential-bearing query values in access log lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = _SENSITIVE_QUERY.sub(r"\1[REDACTED]", message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        return True
+
+
 _PLACEHOLDER = re.compile(r"%d|\{datetime(?::([^}]+))?\}")
 _DEFAULT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _HANDLER_MARK = "_authelia_py_handler"
@@ -84,3 +106,7 @@ def configure_logging(config: LogConfig) -> None:
         server_logger = logging.getLogger(name)
         server_logger.handlers.clear()
         server_logger.propagate = True
+    for name in _ACCESS_LOGGERS:
+        access_logger = logging.getLogger(name)
+        if not any(isinstance(f, RedactQueryFilter) for f in access_logger.filters):
+            access_logger.addFilter(RedactQueryFilter())
