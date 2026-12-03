@@ -31,7 +31,7 @@ uv export --frozen --all-extras --no-emit-project -o /tmp/req.txt && uvx pip-aud
 uv run ruff check .                  # 린트 (반드시 통과)
 uv run ruff format .                 # 포맷 (폭 88; E501만 100까지 허용)
 
-uv run authelia-py validate-config   # CONFIG_FILE + env 검증
+uv run authelia-py validate-config   # CONFIG_FILE + env 검증 (OIDC 키별 서명/공개 역할 표시)
 uv run authelia-py storage migrate   # alembic upgrade head (MYSQL_URL)
 uv run authelia-py storage cleanup   # 만료 토큰/코드·오래된 인증 로그 정리 (cron 워커)
 uv run authelia-py storage encryption check|change-key   # 저장 암호화 키 검증 / 교체
@@ -120,6 +120,12 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
   자격 증명을 쿼리로 받으면 `_SENSITIVE_QUERY`에 파라미터 이름을 추가한다.
 - 계정 존재 여부가 응답 시간으로 드러나는 흐름(비밀번호 재설정 시작)은 메일을 백그라운드로 보내고 최소 시간을 맞춘다.
   테스트는 conftest가 인라인 발송·패딩 0으로 바꾼다.
+- 사용자에게 보이는 문자열은 모두 번역 대상이다(`infrastructure/i18n.py`, 카탈로그 `app/locales/ko/…/messages.po`).
+  템플릿은 `{{ _("…") }}`, 예외 메시지·상수는 `N_("…")`로 표시하고 응답 시 `exc.localized()`/`gettext`로 번역,
+  `portal.js`는 `t("…")`. 문자열을 바꾸면 README "다국어"의 `pybabel extract/update`를 돌리고 ko 번역을 채운다
+  (`tests/test_i18n.py`가 누락·placeholder 불일치를 잡는다). 로그와 OAuth `error_description`은 영어 그대로 둔다.
+- OIDC 서명 키는 `jwks`의 `signing: true` RS256 키 중 첫 번째. 교체는 공개(`signing: false`) → 전환 → 퇴역 순서
+  (`oidc/services/keys.py` docstring). 키 매니저는 설정 객체별로 캐시된다(`oidc/dependencies.get_key_manager`).
 - MySQL DATETIME은 초 단위로 반올림해 저장한다. "이 시각 이후" 비교는 같은 초를 배제하는 `>`로 쓰고,
   테스트에서 만료 시각을 `now` 근처로 잡지 않는다.
 - MySQL 전용 SQL이 필요하면 SQLite 번역은 `tests/sqlite_compat.py`에만 추가(앱 코드 dialect 분기 금지).

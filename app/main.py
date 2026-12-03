@@ -25,6 +25,7 @@ from app.infrastructure.config import log_config_sources, settings
 from app.infrastructure.crypto import storage_secret
 from app.infrastructure.database import AsyncSessionFactory, engine
 from app.infrastructure.exceptions import StorageError, register_exception_handlers
+from app.infrastructure.i18n import LocaleMiddleware
 from app.infrastructure.log import configure_logging
 from app.infrastructure.redis import redis_pool
 from app.infrastructure.templating import STATIC_DIR
@@ -99,6 +100,7 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
     app.add_middleware(JSONOnlyMiddleware)
     app.add_middleware(RateLimitMiddleware)
+    app.add_middleware(LocaleMiddleware)  # outermost: every handler sees the locale
     app.include_router(health_router)
     app.include_router(v1_router, prefix="/api/v1")
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

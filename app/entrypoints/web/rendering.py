@@ -20,6 +20,7 @@ from app.entrypoints.api.dependencies import forwarded_proto
 from app.infrastructure.config import settings
 from app.infrastructure.crypto import constant_time_equals, random_token
 from app.infrastructure.exceptions import ForbiddenError
+from app.infrastructure.i18n import N_, get_locale
 from app.infrastructure.templating import template_env
 
 CSRF_COOKIE = "authelia_csrf"  # plain HTTP (development) only
@@ -29,7 +30,9 @@ templates = Jinja2Templates(env=template_env)
 
 
 class CSRFError(ForbiddenError):
-    default_message = "Invalid or missing CSRF token. Reload the page and try again."
+    default_message = N_(
+        "Invalid or missing CSRF token. Reload the page and try again."
+    )
 
 
 def _is_https(request: Request) -> bool:
@@ -77,6 +80,8 @@ def render(
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Language"] = get_locale()
+    response.headers["Vary"] = "Accept-Language"
     return response
 
 

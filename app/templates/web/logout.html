@@ -1,15 +1,15 @@
 {% extends "web/_layout.html" %}
-{% block title %}Sign out{% endblock %}
+{% block title %}{{ _("Sign out") }}{% endblock %}
 {% block content %}
 {% if signed_in %}
-<p class="lead">Do you want to sign out?</p>
+<p class="lead">{{ _("Do you want to sign out?") }}</p>
 <form method="post" action="/logout">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input type="hidden" name="rd" value="{{ target }}">
-  <button type="submit" class="primary">Sign out</button>
+  <button type="submit" class="primary">{{ _("Sign out") }}</button>
 </form>
 {% else %}
-<p class="lead">You are signed out.</p>
-<p><a class="button secondary" href="/">Sign in</a></p>
+<p class="lead">{{ _("You are signed out.") }}</p>
+<p><a class="button secondary" href="/">{{ _("Sign in") }}</a></p>
 {% endif %}
 {% endblock %}

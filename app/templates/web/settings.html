@@ -1,43 +1,44 @@
 {% extends "web/_layout.html" %}
-{% block title %}Security settings{% endblock %}
+{% block title %}{{ _("Security settings") }}{% endblock %}
 {% block content %}
+{% set method_names = {"totp": _("One-time password"), "webauthn": _("Security key"), "mobile_push": _("Push notification")} %}
 <div id="settings" data-methods="{{ available_methods|join(',') }}">
   <p class="lead">{{ display_name }}{% if emails %} · {{ emails[0] }}{% endif %}</p>
 
   <section class="box" id="elevation">
-    <h2>Identity verification</h2>
-    <p data-elevated {% if not elevated %}hidden{% endif %}>Your session is verified for sensitive changes.</p>
+    <h2>{{ _("Identity verification") }}</h2>
+    <p data-elevated {% if not elevated %}hidden{% endif %}>{{ _("Your session is verified for sensitive changes.") }}</p>
     <div data-not-elevated {% if elevated %}hidden{% endif %}>
-      <p>Changing security settings requires a one-time code sent to your email.</p>
-      <button type="button" class="secondary" id="elevation-start">Email me a code</button>
+      <p>{{ _("Changing security settings requires a one-time code sent to your email.") }}</p>
+      <button type="button" class="secondary" id="elevation-start">{{ _("Email me a code") }}</button>
       <form id="elevation-form" class="form inline" hidden>
-        <input name="code" autocomplete="one-time-code" placeholder="Code" required>
-        <button type="submit" class="primary">Verify</button>
+        <input name="code" autocomplete="one-time-code" placeholder="{{ _('Code') }}" required>
+        <button type="submit" class="primary">{{ _("Verify") }}</button>
       </form>
     </div>
   </section>
 
   {% if available_methods|length > 1 %}
   <section class="box">
-    <h2>Preferred method</h2>
+    <h2>{{ _("Preferred method") }}</h2>
     <select id="preferred-method">
-      {% for m in available_methods %}<option value="{{ m }}">{{ {"totp": "One-time password", "webauthn": "Security key", "mobile_push": "Push notification"}[m] }}</option>{% endfor %}
+      {% for m in available_methods %}<option value="{{ m }}">{{ method_names[m] }}</option>{% endfor %}
     </select>
   </section>
   {% endif %}
 
   {% if 'totp' in available_methods %}
   <section class="box" id="totp">
-    <h2>One-time password</h2>
-    <p data-totp-state>Loading…</p>
-    <button type="button" class="secondary" id="totp-register">Register authenticator app</button>
-    <button type="button" class="danger" id="totp-delete" hidden>Remove</button>
+    <h2>{{ _("One-time password") }}</h2>
+    <p data-totp-state>{{ _("Loading…") }}</p>
+    <button type="button" class="secondary" id="totp-register">{{ _("Register authenticator app") }}</button>
+    <button type="button" class="danger" id="totp-delete" hidden>{{ _("Remove") }}</button>
     <div id="totp-setup" hidden>
       <div id="totp-qr" class="qr"></div>
-      <p class="hint">Secret: <code id="totp-secret"></code></p>
+      <p class="hint">{{ _("Secret:") }} <code id="totp-secret"></code></p>
       <form id="totp-confirm" class="form inline">
-        <input name="token" inputmode="numeric" autocomplete="one-time-code" placeholder="Code" required>
-        <button type="submit" class="primary">Confirm</button>
+        <input name="token" inputmode="numeric" autocomplete="one-time-code" placeholder="{{ _('Code') }}" required>
+        <button type="submit" class="primary">{{ _("Confirm") }}</button>
       </form>
     </div>
   </section>
@@ -45,28 +46,28 @@
 
   {% if 'webauthn' in available_methods %}
   <section class="box" id="webauthn">
-    <h2>Security keys &amp; passkeys</h2>
+    <h2>{{ _("Security keys & passkeys") }}</h2>
     <ul id="webauthn-list" class="list"></ul>
     <form id="webauthn-register" class="form inline">
-      <input name="description" maxlength="64" placeholder="Name (e.g. YubiKey)" required>
-      <button type="submit" class="secondary">Add</button>
+      <input name="description" maxlength="64" placeholder="{{ _('Name (e.g. YubiKey)') }}" required>
+      <button type="submit" class="secondary">{{ _("Add") }}</button>
     </form>
   </section>
   {% endif %}
 
   {% if password_change_enabled %}
   <section class="box">
-    <h2>Password</h2>
+    <h2>{{ _("Password") }}</h2>
     <form id="password-change" class="form">
-      <label>Current password <input name="old_password" type="password" autocomplete="current-password" required></label>
-      <label>New password <input name="new_password" type="password" autocomplete="new-password" required></label>
-      <button type="submit" class="secondary">Change password</button>
+      <label>{{ _("Current password") }} <input name="old_password" type="password" autocomplete="current-password" required></label>
+      <label>{{ _("New password") }} <input name="new_password" type="password" autocomplete="new-password" required></label>
+      <button type="submit" class="secondary">{{ _("Change password") }}</button>
     </form>
   </section>
   {% endif %}
 
   <p class="status" id="status" aria-live="polite"></p>
-  <p class="links"><a href="/authenticated">Done</a></p>
+  <p class="links"><a href="/authenticated">{{ _("Done") }}</a></p>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/portal.js" defer></script>{% endblock %}
+{% block scripts %}{% include "web/_scripts.html" %}{% endblock %}

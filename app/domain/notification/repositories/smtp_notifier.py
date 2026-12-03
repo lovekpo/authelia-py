@@ -16,10 +16,11 @@ import aiosmtplib
 from app.domain.notification.schemas.notification import EmailMessageSchema
 from app.infrastructure.config import SMTPNotifierConfig
 from app.infrastructure.exceptions import ExternalServiceError
+from app.infrastructure.i18n import N_
 
 
 class NotifierError(ExternalServiceError):
-    default_message = "Unable to send the email."
+    default_message = N_("Unable to send the email.")
 
 
 class SMTPNotifier:

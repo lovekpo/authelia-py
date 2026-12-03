@@ -1,8 +1,20 @@
-"""Issuer signing keys (JWKS) for ID tokens."""
+"""Issuer signing keys (JWKS) for ID tokens.
+
+Rotation (``identity_providers.oidc.jwks``, each step a config change + restart):
+
+1. add the new key with ``signing: false`` — it is published in the JWKS but signs
+   nothing, so every instance and every relying party's JWKS cache can learn it first;
+2. move ``signing: true`` to the new key (``signing: false`` on the old one) — new ID
+   tokens use the new ``kid`` while the old key stays published for tokens in flight;
+3. remove the old key once the ID token lifespan (plus RP JWKS caching) has passed.
+
+Of the keys with ``signing: true``, the first of each algorithm signs.
+"""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from joserfc.jwk import ECKey, KeySet, RSAKey
@@ -14,15 +26,42 @@ logger = logging.getLogger(__name__)
 type SigningKey = RSAKey | ECKey
 
 
+@dataclass(frozen=True)
+class IssuerKey:
+    algorithm: str
+    key: SigningKey
+    signing: bool = True  # False: published in the JWKS only (rotation)
+
+    @property
+    def kid(self) -> str:
+        return str(self.key.kid)
+
+
 class KeyManager:
-    def __init__(self, keys: list[tuple[str, SigningKey]]) -> None:
+    def __init__(self, keys: list[IssuerKey]) -> None:
         if not keys:
             raise ValueError("at least one signing key is required")
-        self._keys = keys  # (alg, key) — the first RS256 key signs by default
+        kids = [k.kid for k in keys]
+        duplicate = next((kid for kid in kids if kids.count(kid) > 1), None)
+        if duplicate is not None:
+            raise ValueError(
+                f"identity_providers.oidc.jwks: duplicate key_id {duplicate!r}"
+            )
+        prints = [k.key.thumbprint() for k in keys]
+        if len(set(prints)) != len(prints):
+            raise ValueError(
+                "identity_providers.oidc.jwks: the same key is configured twice"
+            )
+        if not any(k.signing and k.algorithm == "RS256" for k in keys):
+            raise ValueError(
+                "identity_providers.oidc.jwks must include an RS256 key with "
+                "signing: true"
+            )
+        self._keys = keys
 
     @classmethod
     def from_config(cls, config: OIDCConfig, *, allow_ephemeral: bool) -> KeyManager:
-        keys: list[tuple[str, SigningKey]] = []
+        keys: list[IssuerKey] = []
         for item in config.issuer_private_keys:
             pem = item.key.get_secret_value()
             key: SigningKey = (
@@ -39,7 +78,7 @@ class KeyManager:
                 key.as_dict(private=True),
                 {"kid": kid, "alg": item.algorithm, "use": "sig"},
             )
-            keys.append((item.algorithm, key))
+            keys.append(IssuerKey(item.algorithm, key, item.signing))
         if not keys:
             if not allow_ephemeral:
                 raise ValueError("identity_providers.oidc.jwks is required")
@@ -52,25 +91,28 @@ class KeyManager:
                 generated.as_dict(private=True),
                 {"kid": generated.thumbprint(), "alg": "RS256", "use": "sig"},
             )
-            keys.append(("RS256", generated))
-        if not any(alg == "RS256" for alg, _ in keys):
-            raise ValueError("identity_providers.oidc.jwks must include an RS256 key")
+            keys.append(IssuerKey("RS256", generated))
         return cls(keys)
 
+    @property
+    def keys(self) -> list[IssuerKey]:
+        return list(self._keys)
+
     def signing_key(self, alg: str = "RS256") -> tuple[str, SigningKey]:
-        for key_alg, key in self._keys:
-            if key_alg == alg:
-                return key_alg, key
-        return self._keys[0]
+        signing = [k for k in self._keys if k.signing]
+        chosen = next((k for k in signing if k.algorithm == alg), signing[0])
+        return chosen.algorithm, chosen.key
 
     @property
     def algorithms(self) -> list[str]:
-        return sorted({alg for alg, _ in self._keys})
+        """Algorithms ID tokens may be signed with (discovery)."""
+        return sorted({k.algorithm for k in self._keys if k.signing})
 
     def jwks(self) -> dict[str, Any]:
-        return {"keys": [key.as_dict(private=False) for _, key in self._keys]}
+        """Every configured key, signing or not: relying parties verify with these."""
+        return {"keys": [k.key.as_dict(private=False) for k in self._keys]}
 
     def public_key_set(self) -> KeySet:
         return KeySet(
-            [type(k).import_key(k.as_dict(private=False)) for _, k in self._keys]
+            [type(k.key).import_key(k.key.as_dict(private=False)) for k in self._keys]
         )

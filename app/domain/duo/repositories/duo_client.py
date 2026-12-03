@@ -11,6 +11,7 @@ import duo_client
 from app.domain.duo.schemas.duo import DuoDeviceSchema, DuoPreAuthSchema
 from app.infrastructure.config import DuoConfig
 from app.infrastructure.exceptions import ExternalServiceError
+from app.infrastructure.i18n import N_
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +20,7 @@ SUPPORTED_METHODS = ("push", "phone")
 
 
 class DuoUnavailableError(ExternalServiceError):
-    default_message = "Duo is unavailable."
+    default_message = N_("Duo is unavailable.")
 
 
 class DuoAPIClient:

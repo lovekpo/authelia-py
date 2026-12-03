@@ -36,6 +36,7 @@ from app.entrypoints.api.v1.endpoints.first_factor import needs_second_factor
 from app.entrypoints.web.rendering import CSRFProtected, render
 from app.infrastructure.config import settings
 from app.infrastructure.exceptions import AutheliaError, AuthenticationFailedError
+from app.infrastructure.i18n import gettext as _
 
 web_router = APIRouter(include_in_schema=False)
 
@@ -120,7 +121,10 @@ async def login_submit(
     }
     if not username or not password:
         return render(
-            request, "web/login.html", {**page, "error": "Enter your credentials."}, 400
+            request,
+            "web/login.html",
+            {**page, "error": _("Enter your credentials.")},
+            400,
         )
     try:
         session = await first_factor.login(
@@ -131,9 +135,13 @@ async def login_submit(
             context=context,
         )
     except AuthenticationFailedError as exc:
-        return render(request, "web/login.html", {**page, "error": str(exc)}, 401)
+        return render(
+            request, "web/login.html", {**page, "error": exc.localized()}, 401
+        )
     except AutheliaError as exc:
-        return render(request, "web/login.html", {**page, "error": str(exc)}, 503)
+        return render(
+            request, "web/login.html", {**page, "error": exc.localized()}, 503
+        )
     if needs_second_factor(
         authz, target, rm, session.username, session.groups, context.remote_ip
     ):
@@ -260,21 +268,23 @@ async def reset_password_start(
         return render(
             request,
             "web/reset_password_start.html",
-            {"error": "Enter your username."},
+            {"error": _("Enter your username.")},
             400,
         )
     try:
         await service.start(username, portal, context)
     except AutheliaError as exc:
         return render(
-            request, "web/reset_password_start.html", {"error": str(exc)}, 503
+            request, "web/reset_password_start.html", {"error": exc.localized()}, 503
         )
     return render(
         request,
         "web/message.html",
         {
-            "title": "Check your email",
-            "message": "If the account exists, an email with a reset link has been sent.",
+            "title": _("Check your email"),
+            "message": _(
+                "If the account exists, an email with a reset link has been sent."
+            ),
         },
     )
 
@@ -291,7 +301,7 @@ async def reset_password_finish_page(
         return render(
             request,
             "web/message.html",
-            {"title": "Reset password", "error": str(exc)},
+            {"title": _("Reset password"), "error": exc.localized()},
             403,
         )
     return render(request, "web/reset_password_finish.html", {"token": token})
@@ -313,22 +323,25 @@ async def reset_password_finish(
         return render(
             request,
             "web/reset_password_finish.html",
-            {**page, "error": "Passwords do not match."},
+            {**page, "error": _("Passwords do not match.")},
             400,
         )
     try:
         username = await service.complete(token, password, context)
     except AutheliaError as exc:
         return render(
-            request, "web/reset_password_finish.html", {**page, "error": str(exc)}, 400
+            request,
+            "web/reset_password_finish.html",
+            {**page, "error": exc.localized()},
+            400,
         )
     await sessions.destroy_all_for_user(username, keep=None)
     return render(
         request,
         "web/message.html",
         {
-            "title": "Password changed",
-            "message": "Your password has been reset. You can now sign in.",
+            "title": _("Password changed"),
+            "message": _("Your password has been reset. You can now sign in."),
         },
     )
 
@@ -345,13 +358,15 @@ async def reset_password_revoke_confirm(
         request,
         "web/confirm_revoke.html",
         {
-            "title": "Revoke reset link",
-            "prompt": "Didn't ask to reset your password? Revoke the link so it "
-            "can't be used.",
+            "title": _("Revoke reset link"),
+            "prompt": _(
+                "Didn't ask to reset your password? Revoke the link so it can't "
+                "be used."
+            ),
             "action": "/reset-password/revoke",
             "field": "token",
             "value": token,
-            "button": "Revoke link",
+            "button": _("Revoke link"),
         },
     )
 
@@ -368,10 +383,10 @@ async def reset_password_revoke(
         request,
         "web/message.html",
         {
-            "title": "Reset link revoked" if revoked else "Nothing to revoke",
-            "message": "The password reset link can no longer be used."
+            "title": _("Reset link revoked") if revoked else _("Nothing to revoke"),
+            "message": _("The password reset link can no longer be used.")
             if revoked
-            else "The link was already used, expired or revoked.",
+            else _("The link was already used, expired or revoked."),
         },
     )
 
@@ -384,12 +399,12 @@ async def revoke_one_time_code_confirm(
         request,
         "web/confirm_revoke.html",
         {
-            "title": "Revoke one-time code",
-            "prompt": "Didn't request this code? Revoke it so it can't be used.",
+            "title": _("Revoke one-time code"),
+            "prompt": _("Didn't request this code? Revoke it so it can't be used."),
             "action": "/revoke/one-time-code",
             "field": "id",
             "value": id,
-            "button": "Revoke code",
+            "button": _("Revoke code"),
         },
     )
 
@@ -406,9 +421,9 @@ async def revoke_one_time_code(
         request,
         "web/message.html",
         {
-            "title": "Code revoked" if revoked else "Nothing to revoke",
-            "message": "The one-time code can no longer be used."
+            "title": _("Code revoked") if revoked else _("Nothing to revoke"),
+            "message": _("The one-time code can no longer be used.")
             if revoked
-            else "The code was already used, expired or revoked.",
+            else _("The code was already used, expired or revoked."),
         },
     )

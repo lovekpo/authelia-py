@@ -44,6 +44,7 @@ from app.infrastructure.clock import utcnow
 from app.infrastructure.config import OIDCClientConfig, OIDCConfig, ResponseMode
 from app.infrastructure.crypto import random_token, token_digest
 from app.infrastructure.exceptions import ForbiddenError, NotFoundError
+from app.infrastructure.i18n import N_
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +76,11 @@ def append_query(url: str, params: dict[str, str]) -> str:
 
 
 class ConsentNotFoundError(NotFoundError):
-    default_message = "The consent request does not exist or has expired."
+    default_message = N_("The consent request does not exist or has expired.")
 
 
 class ConsentForbiddenError(ForbiddenError):
-    default_message = "This consent request belongs to another user."
+    default_message = N_("This consent request belongs to another user.")
 
 
 class AuthorizeService:

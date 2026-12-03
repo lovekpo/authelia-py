@@ -6,6 +6,9 @@ format (forward-auth, OAuth2/OIDC, HTML pages) catch and translate them locally.
 
 Authentication failures deliberately share one generic message — the reason (unknown
 user, wrong password, banned, disabled) only goes to the logs.
+
+Messages are English gettext ids (marked with ``N_``); ``str(exc)`` stays English for the
+logs and ``exc.localized()`` translates for the response in the request's locale.
 """
 
 from __future__ import annotations
@@ -16,24 +19,32 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.infrastructure.i18n import N_, gettext
+
 logger = logging.getLogger(__name__)
 
 
 class AutheliaError(Exception):
     """Base class for domain errors."""
 
-    default_message = "Operation failed."
+    default_message = N_("Operation failed.")
 
-    def __init__(self, message: str | None = None) -> None:
-        super().__init__(message or self.default_message)
+    def __init__(self, message: str | None = None, **params: object) -> None:
+        self.message = message or self.default_message
+        self.params = params
+        super().__init__(self.message % params if params else self.message)
+
+    def localized(self) -> str:
+        """The message in the current request's locale."""
+        return gettext(self.message, **self.params)
 
 
 class NotFoundError(AutheliaError):
-    default_message = "Not found."
+    default_message = N_("Not found.")
 
 
 class ConflictError(AutheliaError):
-    default_message = "Conflict."
+    default_message = N_("Conflict.")
 
 
 class ValidationError(AutheliaError):
@@ -43,7 +54,7 @@ class ValidationError(AutheliaError):
 class AuthenticationFailedError(AutheliaError):
     """Credentials rejected. ``reason`` is for logs only and never returned."""
 
-    default_message = "Authentication failed. Check your credentials."
+    default_message = N_("Authentication failed. Check your credentials.")
 
     def __init__(self, reason: str = "invalid_credentials") -> None:
         super().__init__()
@@ -53,37 +64,37 @@ class AuthenticationFailedError(AutheliaError):
 class UnauthorizedError(AutheliaError):
     """Caller is not authenticated (or not to the required level)."""
 
-    default_message = "Authentication required."
+    default_message = N_("Authentication required.")
 
 
 class ForbiddenError(AutheliaError):
-    default_message = "Forbidden."
+    default_message = N_("Forbidden.")
 
 
 class ElevationRequiredError(ForbiddenError):
     """A sensitive operation needs an elevated session (email one-time code)."""
 
-    default_message = "Elevated session required."
+    default_message = N_("Elevated session required.")
 
 
 class StorageError(AutheliaError):
     """A storage backend (DB) failed. Fail closed with 503."""
 
-    default_message = "Storage unavailable."
+    default_message = N_("Storage unavailable.")
 
 
 class ServiceUnavailableError(AutheliaError):
-    default_message = "Service temporarily unavailable."
+    default_message = N_("Service temporarily unavailable.")
 
 
 class ExternalServiceError(AutheliaError):
     """An upstream (LDAP, Duo, SMTP) failed."""
 
-    default_message = "Upstream service failed."
+    default_message = N_("Upstream service failed.")
 
 
 def _json(status: int, exc: AutheliaError) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"detail": str(exc)})
+    return JSONResponse(status_code=status, content={"detail": exc.localized()})
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -120,7 +131,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         # Log only the driver error: str(StatementError) embeds the SQL statement.
         logger.error("storage error: %r", getattr(cause, "orig", cause))
         return JSONResponse(
-            status_code=503, content={"detail": StorageError.default_message}
+            status_code=503, content={"detail": gettext(StorageError.default_message)}
         )
 
     @app.exception_handler(ServiceUnavailableError)

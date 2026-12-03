@@ -1,14 +1,16 @@
 {% extends "web/_layout.html" %}
-{% block title %}Authenticated{% endblock %}
+{% block title %}{{ _("Authenticated") }}{% endblock %}
 {% block content %}
-<p class="lead">You are signed in as <strong>{{ display_name }}</strong>
-  ({{ "two factors" if level == 2 else "one factor" }}).</p>
+<p class="lead">
+  {% if level == 2 %}{{ _("You are signed in as <strong>%(name)s</strong> (two factors).", name=display_name) }}
+  {% else %}{{ _("You are signed in as <strong>%(name)s</strong> (one factor).", name=display_name) }}{% endif %}
+</p>
 {% if level == 1 and available_methods %}
-<p><a class="button secondary" href="/2fa">Complete second factor</a></p>
+<p><a class="button secondary" href="/2fa">{{ _("Complete second factor") }}</a></p>
 {% endif %}
-<p><a class="button secondary" href="/settings">Security settings</a></p>
+<p><a class="button secondary" href="/settings">{{ _("Security settings") }}</a></p>
 <form method="post" action="/logout">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit" class="primary">Sign out</button>
+  <button type="submit" class="primary">{{ _("Sign out") }}</button>
 </form>
 {% endblock %}

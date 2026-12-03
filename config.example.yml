@@ -193,12 +193,15 @@ identity_validation:
 # identity_providers:
 #   oidc:
 #     jwks:                     # generate: uv run authelia-py crypto rsa --output oidc.pem
-#       - key_id: main
+#       - key_id: main            # default: the key's thumbprint
 #         algorithm: RS256
+#         signing: true           # false = published in /jwks.json only (key rotation)
 #         key: |
 #           -----BEGIN PRIVATE KEY-----
 #           ...
 #           -----END PRIVATE KEY-----
+#       # Rotation: add the new key with signing: false → restart → swap the signing
+#       # flags → restart → remove the old key after lifespans.id_token (README).
 #     lifespans:
 #       access_token: 1h
 #       authorize_code: 1m

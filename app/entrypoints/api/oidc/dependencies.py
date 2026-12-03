@@ -21,8 +21,9 @@ from app.entrypoints.api.dependencies import (
 from app.infrastructure.config import OIDCConfig, settings
 from app.infrastructure.exceptions import NotFoundError
 
-# Keyed by the config object so an ephemeral development key stays stable per process.
-_key_managers: dict[int, KeyManager] = {}
+# Per config object so an ephemeral development key stays stable per process. The
+# config is kept alongside: a collected config's id() could be reused by a new one.
+_key_managers: dict[int, tuple[OIDCConfig, KeyManager]] = {}
 
 
 def require_oidc() -> OIDCConfig:
@@ -36,12 +37,13 @@ OIDCConfigDep = Annotated[OIDCConfig, Depends(require_oidc)]
 
 
 def get_key_manager(config: OIDCConfigDep) -> KeyManager:
-    manager = _key_managers.get(id(config))
-    if manager is None:
-        manager = KeyManager.from_config(
-            config, allow_ephemeral=settings.app_env != "production"
-        )
-        _key_managers[id(config)] = manager
+    cached = _key_managers.get(id(config))
+    if cached is not None and cached[0] is config:
+        return cached[1]
+    manager = KeyManager.from_config(
+        config, allow_ephemeral=settings.app_env != "production"
+    )
+    _key_managers[id(config)] = (config, manager)
     return manager
 
 

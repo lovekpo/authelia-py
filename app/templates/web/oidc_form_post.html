@@ -1,12 +1,12 @@
 {% extends "web/_layout.html" %}
-{% block title %}Redirecting{% endblock %}
+{% block title %}{{ _("Redirecting") }}{% endblock %}
 {% block content %}
 <form id="oidc-form-post" method="post" action="{{ redirect_uri }}">
   {% for name, value in params.items() %}
   <input type="hidden" name="{{ name }}" value="{{ value }}">
   {% endfor %}
-  <p class="lead">Returning to the application…</p>
-  <noscript><button type="submit" class="button">Continue</button></noscript>
+  <p class="lead">{{ _("Returning to the application…") }}</p>
+  <noscript><button type="submit" class="button">{{ _("Continue") }}</button></noscript>
 </form>
 {% endblock %}
 {% block scripts %}

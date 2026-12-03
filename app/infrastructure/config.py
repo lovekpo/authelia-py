@@ -625,9 +625,12 @@ class IdentityValidationConfig(_Section):
 
 
 class OIDCJWKConfig(_Section):
-    key_id: str = ""
+    key_id: str = ""  # default: the key's RFC 7638 thumbprint
     algorithm: Literal["RS256", "ES256"] = "RS256"
     key: SecretStr  # PEM encoded private key
+    # False: published in the JWKS but never used to sign — a key being rolled in
+    # before it signs, or one rolled out while tokens it signed are still valid.
+    signing: bool = True
 
 
 class OIDCLifespansConfig(_Section):
@@ -835,6 +838,13 @@ class OIDCConfig(_Section):
         ids = [c.client_id for c in self.clients]
         if len(ids) != len(set(ids)):
             raise ValueError(f"{where}: client_id values must be unique")
+        key_ids = [k.key_id for k in self.issuer_private_keys if k.key_id]
+        if len(key_ids) != len(set(key_ids)):
+            raise ValueError(f"{where}.jwks: key_id values must be unique")
+        if self.issuer_private_keys and not any(
+            k.signing and k.algorithm == "RS256" for k in self.issuer_private_keys
+        ):
+            raise ValueError(f"{where}.jwks: needs an RS256 key with signing: true")
         for scope, definition in self.scopes.items():
             if scope in STANDARD_SCOPES or scope == BEARER_AUTHZ_SCOPE:
                 raise ValueError(f"{where}.scopes: {scope!r} is a built-in scope")

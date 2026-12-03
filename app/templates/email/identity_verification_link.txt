@@ -1,8 +1,8 @@
-Hi {{ display_name }},
+{{ _("Hi %(name)s,", name=display_name) }}
 
-A password reset was requested for your account from {{ remote_ip }}.
+{{ _("A password reset was requested for your account from %(ip)s.", ip=remote_ip) }}
 
-Reset your password: {{ link }}
+{{ _("Reset your password:") }} {{ link }}
 
-This link expires in {{ lifespan }} and can be used once.
-If this wasn't you, revoke the link: {{ revoke_link }}
+{{ _("This link expires in %(lifespan)s and can be used once.", lifespan=lifespan) }}
+{{ _("If this wasn't you, revoke the link:") }} {{ revoke_link }}

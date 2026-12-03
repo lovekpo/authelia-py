@@ -15,10 +15,11 @@ from app.domain.webauthn.schemas.webauthn import (
     WebAuthnCredentialSchema,
 )
 from app.infrastructure.exceptions import ConflictError, StorageError
+from app.infrastructure.i18n import N_
 
 
 class DuplicateCredentialError(ConflictError):
-    default_message = "A credential with this description or id already exists."
+    default_message = N_("A credential with this description or id already exists.")
 
 
 class WebAuthnRepository:

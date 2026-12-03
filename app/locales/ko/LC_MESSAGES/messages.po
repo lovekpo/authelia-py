@@ -1,0 +1,612 @@
+# Korean translations for authelia-py.
+msgid ""
+msgstr ""
+"Project-Id-Version: authelia-py 0.1.0\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-03 11:22+0900\n"
+"PO-Revision-Date: 2026-12-03 11:21+0900\n"
+"Last-Translator: authelia-py\n"
+"Language: ko\n"
+"Language-Team: ko\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+msgid "A code has been sent to your email."
+msgstr "이메일로 코드를 보냈습니다."
+
+msgid "A credential with this description already exists."
+msgstr "같은 이름의 보안 키가 이미 있습니다."
+
+msgid "A credential with this description or id already exists."
+msgstr "같은 이름 또는 ID의 보안 키가 이미 있습니다."
+
+msgid "A description is required."
+msgstr "이름을 입력하세요."
+
+#, python-format
+msgid "A password reset was requested for your account from %(ip)s."
+msgstr "%(ip)s에서 계정의 비밀번호 재설정을 요청했습니다."
+
+#, python-format
+msgid "A password reset was requested for your account from <strong>%(ip)s</strong>."
+msgstr "<strong>%(ip)s</strong>에서 계정의 비밀번호 재설정을 요청했습니다."
+
+msgid "A push notification will be sent to your Duo device."
+msgstr "Duo 기기로 푸시 알림을 보냅니다."
+
+msgid "Accept"
+msgstr "허용"
+
+#, python-format
+msgid "Access to %(scope)s"
+msgstr "%(scope)s 접근"
+
+msgid "Access your display name and username"
+msgstr "표시 이름과 사용자 이름 조회"
+
+msgid "Access your email addresses"
+msgstr "이메일 주소 조회"
+
+msgid "Access your group membership"
+msgstr "소속 그룹 조회"
+
+msgid "Add"
+msgstr "추가"
+
+msgid "An authenticator app is registered."
+msgstr "인증 앱이 등록되어 있습니다."
+
+#, python-format
+msgid "Audience: %(audience)s"
+msgstr "대상: %(audience)s"
+
+msgid "Authenticated"
+msgstr "인증 완료"
+
+msgid "Authenticated."
+msgstr "인증되었습니다."
+
+msgid "Authentication failed. Check your credentials."
+msgstr "인증에 실패했습니다. 입력한 정보를 확인하세요."
+
+msgid "Authentication required."
+msgstr "로그인이 필요합니다."
+
+msgid "Authenticator app registered."
+msgstr "인증 앱을 등록했습니다."
+
+msgid "Authenticator app removed."
+msgstr "인증 앱을 삭제했습니다."
+
+msgid "Authorization Error"
+msgstr "권한 요청 오류"
+
+msgid "Automatically refresh these permissions without user interaction"
+msgstr "사용자 확인 없이 이 권한을 자동으로 갱신"
+
+msgid "Back to sign in"
+msgstr "로그인으로 돌아가기"
+
+msgid "Change password"
+msgstr "비밀번호 변경"
+
+msgid "Changing security settings requires a one-time code sent to your email."
+msgstr "보안 설정을 바꾸려면 이메일로 받은 일회용 코드로 본인 확인이 필요합니다."
+
+msgid "Check your email"
+msgstr "이메일을 확인하세요"
+
+msgid "Choose a new password"
+msgstr "새 비밀번호 설정"
+
+msgid "Code"
+msgstr "코드"
+
+msgid "Code revoked"
+msgstr "코드를 폐기했습니다"
+
+msgid "Complete second factor"
+msgstr "2단계 인증 완료하기"
+
+msgid "Complete second factor authentication first."
+msgstr "먼저 2단계 인증을 완료하세요."
+
+msgid "Confirm"
+msgstr "확인"
+
+msgid "Confirm password"
+msgstr "비밀번호 확인"
+
+msgid "Confirm your identity"
+msgstr "본인 확인"
+
+msgid "Conflict."
+msgstr "요청이 현재 상태와 충돌합니다."
+
+msgid "Consent Request"
+msgstr "권한 동의 요청"
+
+msgid "Continue"
+msgstr "계속"
+
+msgid "Current password"
+msgstr "현재 비밀번호"
+
+msgid "Deny"
+msgstr "거부"
+
+msgid "Description"
+msgstr "설명"
+
+msgid "Device"
+msgstr "기기"
+
+msgid "Didn't ask to reset your password? Revoke the link so it can't be used."
+msgstr "비밀번호 재설정을 요청하지 않았나요? 링크를 폐기해 사용할 수 없게 하세요."
+
+msgid "Didn't request this code? Revoke it so it can't be used."
+msgstr "이 코드를 요청하지 않았나요? 코드를 폐기해 사용할 수 없게 하세요."
+
+msgid "Do you want to sign out?"
+msgstr "로그아웃할까요?"
+
+msgid "Done"
+msgstr "완료"
+
+msgid "Duo is unavailable."
+msgstr "Duo를 사용할 수 없습니다."
+
+msgid "Elevated session required."
+msgstr "본인 확인이 필요합니다."
+
+msgid "Email me a code"
+msgstr "이메일로 코드 받기"
+
+msgid "Enroll a Duo device"
+msgstr "Duo 기기 등록"
+
+msgid "Enter the code from your authenticator app"
+msgstr "인증 앱에 표시된 코드를 입력하세요"
+
+msgid "Enter your credentials."
+msgstr "사용자 이름과 비밀번호를 입력하세요."
+
+msgid "Enter your username."
+msgstr "사용자 이름을 입력하세요."
+
+msgid "Error"
+msgstr "오류"
+
+msgid "Forbidden."
+msgstr "권한이 없습니다."
+
+#, python-format
+msgid "Hi %(name)s,"
+msgstr "%(name)s님, 안녕하세요."
+
+#, python-format
+msgid "Hi %(name)s, <strong>%(client)s</strong> is requesting access to your account."
+msgstr "%(name)s님, <strong>%(client)s</strong>에서 계정 접근 권한을 요청합니다."
+
+#, python-format
+msgid "Hi %(name)s, confirm it's you."
+msgstr "%(name)s님, 본인임을 확인해 주세요."
+
+msgid "IP"
+msgstr "IP"
+
+msgid "Identity verification"
+msgstr "본인 확인"
+
+msgid "Identity verified."
+msgstr "본인 확인을 마쳤습니다."
+
+msgid "If the account exists, an email with a reset link has been sent."
+msgstr "계정이 있으면 재설정 링크를 이메일로 보냈습니다."
+
+#, python-format
+msgid "If this wasn't you, <a href=\"%(url)s\">revoke the code</a>."
+msgstr "본인이 요청하지 않았다면 <a href=\"%(url)s\">코드를 폐기</a>하세요."
+
+#, python-format
+msgid "If this wasn't you, <a href=\"%(url)s\">revoke the link</a>."
+msgstr "본인이 요청하지 않았다면 <a href=\"%(url)s\">링크를 폐기</a>하세요."
+
+msgid "If this wasn't you, revoke the code:"
+msgstr "본인이 요청하지 않았다면 코드를 폐기하세요:"
+
+msgid "If this wasn't you, revoke the link:"
+msgstr "본인이 요청하지 않았다면 링크를 폐기하세요:"
+
+msgid "If you did not make this change, contact your administrator immediately."
+msgstr "본인이 변경하지 않았다면 즉시 관리자에게 알리세요."
+
+msgid "Insert or touch your security key, or use your device's passkey."
+msgstr "보안 키를 연결하거나 터치하세요. 기기의 패스키를 사용해도 됩니다."
+
+msgid "Invalid or missing CSRF token. Reload the page and try again."
+msgstr "요청 확인 토큰이 없거나 올바르지 않습니다. 페이지를 새로고침한 뒤 다시 시도하세요."
+
+msgid "Loading…"
+msgstr "불러오는 중…"
+
+msgid "Method"
+msgstr "방식"
+
+msgid "Name (e.g. YubiKey)"
+msgstr "이름 (예: YubiKey)"
+
+msgid "New password"
+msgstr "새 비밀번호"
+
+msgid "No Duo device enrolled."
+msgstr "등록된 Duo 기기가 없습니다."
+
+msgid "No TOTP registration in progress or it has expired."
+msgstr "진행 중인 인증 앱 등록이 없거나 만료되었습니다."
+
+msgid "No WebAuthn ceremony in progress or it has expired."
+msgstr "진행 중인 보안 키 인증이 없거나 만료되었습니다."
+
+msgid "No WebAuthn credentials are registered for this user."
+msgstr "등록된 보안 키가 없습니다."
+
+msgid "No authenticator app registered."
+msgstr "등록된 인증 앱이 없습니다."
+
+msgid "No security keys registered."
+msgstr "등록된 보안 키가 없습니다."
+
+msgid "Not found."
+msgstr "찾을 수 없습니다."
+
+msgid "Nothing to revoke"
+msgstr "폐기할 항목이 없습니다"
+
+msgid "One-time password"
+msgstr "일회용 비밀번호"
+
+msgid "Operation failed."
+msgstr "요청을 처리하지 못했습니다."
+
+msgid "Passkey sign-in failed."
+msgstr "패스키 로그인에 실패했습니다."
+
+msgid "Password"
+msgstr "비밀번호"
+
+msgid "Password Changed"
+msgstr "비밀번호 변경"
+
+msgid "Password Reset"
+msgstr "비밀번호 재설정"
+
+msgid "Password change is disabled."
+msgstr "비밀번호 변경이 비활성화되어 있습니다."
+
+msgid "Password changed"
+msgstr "비밀번호를 변경했습니다"
+
+msgid "Password changed."
+msgstr "비밀번호를 변경했습니다."
+
+msgid "Password is too weak."
+msgstr "비밀번호가 너무 약합니다."
+
+#, python-format
+msgid "Password must be at least %(count)s characters."
+msgstr "비밀번호는 %(count)s자 이상이어야 합니다."
+
+#, python-format
+msgid "Password must be at most %(count)s characters."
+msgstr "비밀번호는 %(count)s자 이하여야 합니다."
+
+msgid "Password must contain a lowercase letter."
+msgstr "비밀번호에 영문 소문자가 있어야 합니다."
+
+msgid "Password must contain a number."
+msgstr "비밀번호에 숫자가 있어야 합니다."
+
+msgid "Password must contain a special character."
+msgstr "비밀번호에 특수 문자가 있어야 합니다."
+
+msgid "Password must contain an uppercase letter."
+msgstr "비밀번호에 영문 대문자가 있어야 합니다."
+
+msgid "Password must not be empty."
+msgstr "비밀번호를 입력하세요."
+
+msgid "Password reset is disabled."
+msgstr "비밀번호 재설정이 비활성화되어 있습니다."
+
+msgid "Passwords do not match."
+msgstr "비밀번호가 일치하지 않습니다."
+
+msgid "Preferred method"
+msgstr "기본 인증 방식"
+
+msgid "Preferred method saved."
+msgstr "기본 인증 방식을 저장했습니다."
+
+msgid "Push notification"
+msgstr "푸시 알림"
+
+msgid "Push sent. Approve it on your device…"
+msgstr "푸시를 보냈습니다. 기기에서 승인하세요…"
+
+msgid "QR code for your authenticator app"
+msgstr "인증 앱용 QR 코드"
+
+msgid "Redirecting"
+msgstr "이동 중"
+
+msgid "Register authenticator app"
+msgstr "인증 앱 등록"
+
+msgid "Register one"
+msgstr "등록하기"
+
+msgid "Remember me"
+msgstr "로그인 상태 유지"
+
+msgid "Remember this consent"
+msgstr "이 동의 기억하기"
+
+#, python-format
+msgid "Remember this consent for %(num)d day"
+msgid_plural "Remember this consent for %(num)d days"
+msgstr[0] "%(num)d일 동안 이 동의 기억하기"
+
+msgid "Remove"
+msgstr "삭제"
+
+#, python-format
+msgid "Remove %(name)s?"
+msgstr "%(name)s을(를) 삭제할까요?"
+
+msgid "Remove the authenticator app?"
+msgstr "인증 앱을 삭제할까요?"
+
+msgid "Replace authenticator app"
+msgstr "인증 앱 다시 등록"
+
+msgid "Request failed."
+msgstr "요청에 실패했습니다."
+
+msgid "Reset link revoked"
+msgstr "재설정 링크를 폐기했습니다"
+
+msgid "Reset password"
+msgstr "비밀번호 재설정"
+
+msgid "Reset password?"
+msgstr "비밀번호를 잊으셨나요?"
+
+msgid "Reset your password"
+msgstr "비밀번호 재설정"
+
+msgid "Reset your password:"
+msgstr "비밀번호 재설정:"
+
+msgid "Return to the application and try again. If the problem persists, contact the administrator."
+msgstr "애플리케이션으로 돌아가 다시 시도하세요. 문제가 계속되면 관리자에게 문의하세요."
+
+msgid "Returning to the application…"
+msgstr "애플리케이션으로 돌아가는 중…"
+
+msgid "Revoke code"
+msgstr "코드 폐기"
+
+msgid "Revoke link"
+msgstr "링크 폐기"
+
+msgid "Revoke one-time code"
+msgstr "일회용 코드 폐기"
+
+msgid "Revoke reset link"
+msgstr "재설정 링크 폐기"
+
+msgid "Second Factor Method Added"
+msgstr "2단계 인증 수단 추가"
+
+msgid "Second Factor Method Removed"
+msgstr "2단계 인증 수단 삭제"
+
+msgid "Second factor"
+msgstr "2단계 인증"
+
+msgid "Secret:"
+msgstr "비밀 키:"
+
+msgid "Security key"
+msgstr "보안 키"
+
+msgid "Security key registered."
+msgstr "보안 키를 등록했습니다."
+
+msgid "Security key verification failed."
+msgstr "보안 키 확인에 실패했습니다."
+
+msgid "Security keys & passkeys"
+msgstr "보안 키와 패스키"
+
+msgid "Security settings"
+msgstr "보안 설정"
+
+msgid "Send push"
+msgstr "푸시 보내기"
+
+msgid "Send reset link"
+msgstr "재설정 링크 보내기"
+
+msgid "Service temporarily unavailable."
+msgstr "서비스를 일시적으로 사용할 수 없습니다."
+
+msgid "Session store unavailable."
+msgstr "세션 저장소를 사용할 수 없습니다."
+
+msgid "Sign in"
+msgstr "로그인"
+
+msgid "Sign in with a passkey"
+msgstr "패스키로 로그인"
+
+msgid "Sign out"
+msgstr "로그아웃"
+
+msgid "Storage unavailable."
+msgstr "저장소를 사용할 수 없습니다."
+
+msgid "TOTP is not configured for this user."
+msgstr "등록된 인증 앱이 없습니다."
+
+msgid "The WebAuthn credential could not be verified."
+msgstr "보안 키를 확인하지 못했습니다."
+
+msgid "The application sent an invalid authorization request."
+msgstr "애플리케이션이 올바르지 않은 권한 요청을 보냈습니다."
+
+#, python-format
+msgid "The code expires in %(lifespan)s."
+msgstr "코드는 %(lifespan)s 후에 만료됩니다."
+
+msgid "The code was already used, expired or revoked."
+msgstr "이미 사용했거나 만료 또는 폐기된 코드입니다."
+
+msgid "The consent request does not exist or has expired."
+msgstr "동의 요청이 없거나 만료되었습니다."
+
+msgid "The link is invalid, expired or has already been used."
+msgstr "올바르지 않거나 만료되었거나 이미 사용한 링크입니다."
+
+msgid "The link was already used, expired or revoked."
+msgstr "이미 사용했거나 만료 또는 폐기된 링크입니다."
+
+msgid "The one-time code can no longer be used."
+msgstr "이제 이 일회용 코드는 사용할 수 없습니다."
+
+msgid "The password reset link can no longer be used."
+msgstr "이제 이 비밀번호 재설정 링크는 사용할 수 없습니다."
+
+msgid "The push was denied."
+msgstr "푸시가 거부되었습니다."
+
+msgid "This consent request belongs to another user."
+msgstr "다른 사용자의 동의 요청입니다."
+
+msgid "This email was generated by Authelia (Python). If you did not expect it you can safely ignore it."
+msgstr "Authelia(Python)가 보낸 메일입니다. 요청한 적이 없다면 무시해도 됩니다."
+
+msgid "This host is not covered by any configured session cookie domain."
+msgstr "이 호스트는 설정된 세션 쿠키 도메인에 속하지 않습니다."
+
+#, python-format
+msgid "This is a notification about an important event on your account: %(event)s."
+msgstr "계정에서 중요한 변경이 있었습니다: %(event)s."
+
+#, python-format
+msgid "This is a notification about an important event on your account: <strong>%(event)s</strong>."
+msgstr "계정에서 중요한 변경이 있었습니다: <strong>%(event)s</strong>."
+
+#, python-format
+msgid "This link expires in %(lifespan)s and can be used once."
+msgstr "이 링크는 %(lifespan)s 후에 만료되며 한 번만 사용할 수 있습니다."
+
+msgid "This second factor method is disabled."
+msgstr "이 2단계 인증 수단은 비활성화되어 있습니다."
+
+msgid "Time"
+msgstr "시각"
+
+msgid "Unable to send the email."
+msgstr "이메일을 보내지 못했습니다."
+
+msgid "Unable to update the password."
+msgstr "비밀번호를 변경하지 못했습니다."
+
+msgid "Unknown Duo device or unsupported method."
+msgstr "알 수 없는 Duo 기기이거나 지원하지 않는 방식입니다."
+
+msgid "Unknown or disabled second factor method."
+msgstr "알 수 없거나 비활성화된 2단계 인증 수단입니다."
+
+msgid "Upstream service failed."
+msgstr "외부 서비스에서 오류가 발생했습니다."
+
+msgid "Use OpenID to verify your identity"
+msgstr "OpenID로 본인 확인"
+
+msgid "Use security key"
+msgstr "보안 키 사용"
+
+#, python-format
+msgid "Use this one-time code to confirm your identity (requested from %(ip)s):"
+msgstr "아래 일회용 코드로 본인 확인을 완료하세요(요청 위치: %(ip)s):"
+
+#, python-format
+msgid "Use this one-time code to confirm your identity (requested from <strong>%(ip)s</strong>):"
+msgstr "아래 일회용 코드로 본인 확인을 완료하세요(요청 위치: <strong>%(ip)s</strong>):"
+
+msgid "Username"
+msgstr "사용자 이름"
+
+msgid "Verify"
+msgstr "확인"
+
+msgid "Verify your identity first (email code above)."
+msgstr "먼저 위에서 이메일 코드로 본인 확인을 하세요."
+
+msgid "Waiting for your passkey…"
+msgstr "패스키를 기다리는 중…"
+
+msgid "Waiting for your security key…"
+msgstr "보안 키를 기다리는 중…"
+
+msgid "WebAuthn credential not found."
+msgstr "보안 키를 찾을 수 없습니다."
+
+#, python-format
+msgid "You are signed in as <strong>%(name)s</strong> (one factor)."
+msgstr "<strong>%(name)s</strong>(으)로 로그인했습니다(1단계 인증)."
+
+#, python-format
+msgid "You are signed in as <strong>%(name)s</strong> (two factors)."
+msgstr "<strong>%(name)s</strong>(으)로 로그인했습니다(2단계 인증)."
+
+msgid "You are signed out."
+msgstr "로그아웃했습니다."
+
+msgid "You cannot reuse your current password."
+msgstr "현재 비밀번호는 다시 사용할 수 없습니다."
+
+msgid "You have not registered a security key yet."
+msgstr "아직 등록한 보안 키가 없습니다."
+
+msgid "You have not registered an authenticator app yet."
+msgstr "아직 등록한 인증 앱이 없습니다."
+
+msgid "Your password has been reset. You can now sign in."
+msgstr "비밀번호를 재설정했습니다. 이제 로그인할 수 있습니다."
+
+msgid "Your session is verified for sensitive changes."
+msgstr "본인 확인을 마쳐 보안 설정을 바꿀 수 있습니다."
+
+msgid "Your supplied password does not meet the password policy requirements."
+msgstr "비밀번호가 비밀번호 정책을 충족하지 않습니다."
+
+#, python-format
+msgid "last used %(date)s"
+msgstr "마지막 사용 %(date)s"
+
+msgid "never used"
+msgstr "사용 기록 없음"
+
+msgid "or"
+msgstr "또는"
+
+msgid "unknown"
+msgstr "알 수 없음"
+

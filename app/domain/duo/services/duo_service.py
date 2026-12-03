@@ -17,12 +17,13 @@ from app.domain.regulation.services.regulation_service import RegulationService
 from app.domain.session.schemas.session import UserSessionSchema
 from app.infrastructure.config import DuoConfig
 from app.infrastructure.exceptions import AuthenticationFailedError, ValidationError
+from app.infrastructure.i18n import N_
 
 logger = logging.getLogger(__name__)
 
 
 class InvalidDuoDeviceError(ValidationError):
-    default_message = "Unknown Duo device or unsupported method."
+    default_message = N_("Unknown Duo device or unsupported method.")
 
 
 class DuoService:

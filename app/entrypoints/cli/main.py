@@ -89,6 +89,23 @@ def validate_config() -> None:
     typer.echo(f"  access rules: {len(loaded.access_control.rules)}")
     oidc = loaded.identity_providers.oidc
     typer.echo(f"  OIDC clients: {len(oidc.clients) if oidc else 0}")
+    if oidc and oidc.issuer_private_keys:
+        from app.domain.oidc.services.keys import KeyManager
+
+        try:
+            keys = KeyManager.from_config(oidc, allow_ephemeral=False)
+        except ValueError as exc:  # unparsable PEM, public key, duplicate kid …
+            typer.secho(f"OIDC keys are invalid: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1) from exc
+        signer = keys.signing_key("RS256")[1].kid  # ID tokens are signed RS256
+        for key in keys.keys:
+            if key.kid == signer:
+                role = "signs ID tokens"
+            elif key.signing and key.algorithm == "RS256":
+                role = "unused (an earlier RS256 key signs)"
+            else:
+                role = "published only"
+            typer.echo(f"  OIDC key {key.kid} ({key.algorithm}): {role}")
 
 
 @crypto_app.command("hash")

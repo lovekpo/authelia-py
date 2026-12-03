@@ -12,13 +12,18 @@ from typing import Any
 from urllib.parse import quote
 
 from app.domain.identity.repositories.identity_repository import IdentityRepository
-from app.domain.notification.services.notification_service import NotificationService
+from app.domain.notification.services.notification_service import (
+    DETAIL_IP,
+    EVENT_PASSWORD_RESET,
+    NotificationService,
+)
 from app.domain.regulation.schemas.regulation import RequestContextSchema
 from app.domain.user.services.user_service import UserService
 from app.infrastructure.clock import utcnow
 from app.infrastructure.config import ResetPasswordValidationConfig
 from app.infrastructure.crypto import random_token, token_digest
 from app.infrastructure.exceptions import ForbiddenError
+from app.infrastructure.i18n import N_
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +62,7 @@ async def _deliver(send: Coroutine[Any, Any, None]) -> None:
 
 
 class InvalidResetTokenError(ForbiddenError):
-    default_message = "The link is invalid, expired or has already been used."
+    default_message = N_("The link is invalid, expired or has already been used.")
 
 
 class PasswordResetService:
@@ -139,7 +144,9 @@ class PasswordResetService:
         details = await self._users.get_details(username)
         if details is not None:
             await self._notifications.send_event(
-                details, "Password Reset", {"IP": context.remote_ip or "unknown"}
+                details,
+                EVENT_PASSWORD_RESET,
+                {DETAIL_IP: context.remote_ip or "unknown"},
             )
         return username
 

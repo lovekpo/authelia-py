@@ -11,6 +11,7 @@ from jinja2 import Environment
 from app.domain.notification.schemas.notification import EmailMessageSchema
 from app.domain.user.schemas.user import UserDetailsSchema
 from app.infrastructure.clock import utcnow
+from app.infrastructure.i18n import N_, format_lifespan, gettext
 
 logger = logging.getLogger(__name__)
 
@@ -21,12 +22,14 @@ class Notifier(Protocol):
     async def check(self) -> None: ...
 
 
-def _human(delta: timedelta) -> str:
-    minutes = int(delta.total_seconds() // 60)
-    if minutes < 60:
-        return f"{minutes} minute{'s' if minutes != 1 else ''}"
-    hours = minutes // 60
-    return f"{hours} hour{'s' if hours != 1 else ''}"
+# Security events (``send_event``): callers pass one of these ids, translated on render.
+EVENT_PASSWORD_CHANGED = N_("Password Changed")
+EVENT_PASSWORD_RESET = N_("Password Reset")
+EVENT_SECOND_FACTOR_ADDED = N_("Second Factor Method Added")
+EVENT_SECOND_FACTOR_REMOVED = N_("Second Factor Method Removed")
+DETAIL_IP = N_("IP")
+DETAIL_METHOD = N_("Method")
+DETAIL_DESCRIPTION = N_("Description")
 
 
 class NotificationService:
@@ -73,12 +76,12 @@ class NotificationService:
     ) -> None:
         await self._send(
             user,
-            "Reset your password",
+            gettext("Reset your password"),
             "identity_verification_link",
             link=link,
             revoke_link=revoke_link,
-            lifespan=_human(lifespan),
-            remote_ip=remote_ip or "unknown",
+            lifespan=format_lifespan(lifespan),
+            remote_ip=remote_ip or gettext("unknown"),
         )
 
     async def send_one_time_code(
@@ -91,12 +94,12 @@ class NotificationService:
     ) -> None:
         await self._send(
             user,
-            "Confirm your identity",
+            gettext("Confirm your identity"),
             "identity_verification_otc",
             code=code,
             revoke_link=revoke_link,
-            lifespan=_human(lifespan),
-            remote_ip=remote_ip or "unknown",
+            lifespan=format_lifespan(lifespan),
+            remote_ip=remote_ip or gettext("unknown"),
         )
 
     async def send_event(
@@ -104,15 +107,17 @@ class NotificationService:
     ) -> None:
         """Security event notice (password changed, 2FA device added/removed …).
 
+        ``event`` and the ``details`` keys are ``EVENT_*`` / ``DETAIL_*`` gettext ids.
         Best effort: a failed notice never fails the operation it describes.
         """
         try:
+            title = gettext(event)
             await self._send(
                 user,
-                event,
+                title,
                 "event",
-                event=event,
-                details=details or {},
+                event=title,
+                details={gettext(k): v for k, v in (details or {}).items()},
                 when=utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
             )
         except Exception:

@@ -1,29 +1,29 @@
 {% extends "web/_layout.html" %}
-{% block title %}Sign in{% endblock %}
+{% block title %}{{ _("Sign in") }}{% endblock %}
 {% block content %}
 <form method="post" action="/login" class="form" autocomplete="on">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input type="hidden" name="rd" value="{{ target }}">
   <input type="hidden" name="rm" value="{{ target_method }}">
-  <label>Username
+  <label>{{ _("Username") }}
     <input name="username" value="{{ username|default('') }}" autocomplete="username webauthn" required autofocus>
   </label>
-  <label>Password
+  <label>{{ _("Password") }}
     <input name="password" type="password" autocomplete="current-password" required>
   </label>
   {% if remember_me %}
-  <label class="check"><input type="checkbox" name="keep_me_logged_in" value="true"> Remember me</label>
+  <label class="check"><input type="checkbox" name="keep_me_logged_in" value="true"> {{ _("Remember me") }}</label>
   {% endif %}
-  <button type="submit" class="primary">Sign in</button>
+  <button type="submit" class="primary">{{ _("Sign in") }}</button>
 </form>
 {% if passkey_login %}
-<div class="divider"><span>or</span></div>
+<div class="divider"><span>{{ _("or") }}</span></div>
 <button type="button" class="secondary" id="passkey-login"
-        data-target="{{ target }}">Sign in with a passkey</button>
+        data-target="{{ target }}">{{ _("Sign in with a passkey") }}</button>
 <p class="status" id="passkey-status" aria-live="polite"></p>
 {% endif %}
 {% if password_reset_enabled %}
-<p class="links"><a href="/reset-password/start">Reset password?</a></p>
+<p class="links"><a href="/reset-password/start">{{ _("Reset password?") }}</a></p>
 {% endif %}
 {% endblock %}
-{% block scripts %}{% if passkey_login %}<script src="/static/portal.js" defer></script>{% endif %}{% endblock %}
+{% block scripts %}{% if passkey_login %}{% include "web/_scripts.html" %}{% endif %}{% endblock %}

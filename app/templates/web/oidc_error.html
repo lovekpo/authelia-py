@@ -1,10 +1,10 @@
 {% extends "web/_layout.html" %}
-{% block title %}Authorization Error{% endblock %}
+{% block title %}{{ _("Authorization Error") }}{% endblock %}
 {% block content %}
-<p class="lead">The application sent an invalid authorization request.</p>
+<p class="lead">{{ _("The application sent an invalid authorization request.") }}</p>
 <dl class="details">
-  <dt>Error</dt><dd><code>{{ oauth_error }}</code></dd>
-  <dt>Description</dt><dd>{{ oauth_error_description }}</dd>
+  <dt>{{ _("Error") }}</dt><dd><code>{{ oauth_error }}</code></dd>
+  <dt>{{ _("Description") }}</dt><dd>{{ oauth_error_description }}</dd>
 </dl>
-<p class="hint">Return to the application and try again. If the problem persists, contact the administrator.</p>
+<p class="hint">{{ _("Return to the application and try again. If the problem persists, contact the administrator.") }}</p>
 {% endblock %}

@@ -1,8 +1,8 @@
-Hi {{ display_name }},
+{{ _("Hi %(name)s,", name=display_name) }}
 
-Use this one-time code to confirm your identity (requested from {{ remote_ip }}):
+{{ _("Use this one-time code to confirm your identity (requested from %(ip)s):", ip=remote_ip) }}
 
     {{ code }}
 
-The code expires in {{ lifespan }}.
-If this wasn't you, revoke the code: {{ revoke_link }}
+{{ _("The code expires in %(lifespan)s.", lifespan=lifespan) }}
+{{ _("If this wasn't you, revoke the code:") }} {{ revoke_link }}

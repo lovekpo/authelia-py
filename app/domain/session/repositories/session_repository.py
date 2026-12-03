@@ -19,6 +19,7 @@ from redis.exceptions import RedisError
 
 from app.domain.session.schemas.session import UserSessionSchema
 from app.infrastructure.exceptions import ServiceUnavailableError
+from app.infrastructure.i18n import N_
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 class SessionStoreUnavailableError(ServiceUnavailableError):
     """Sessions are required to decide anything — fail closed (503)."""
 
-    default_message = "Session store unavailable."
+    default_message = N_("Session store unavailable.")
 
 
 class SessionRepository:

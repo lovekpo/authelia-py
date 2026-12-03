@@ -5,6 +5,15 @@
   const API = "/api/v1";
   const csrf = document.querySelector('meta[name="csrf-token"]')?.content ?? "";
 
+  // Translations of the strings below, rendered into the page by the server (empty in
+  // English). Every user-visible literal goes through t() so `pybabel extract` finds it.
+  let messages = {};
+  try {
+    messages = JSON.parse(document.getElementById("i18n-messages")?.textContent || "{}");
+  } catch { messages = {}; }
+  const t = (message, params = {}) =>
+    (messages[message] || message).replace(/%\((\w+)\)s/g, (_, name) => String(params[name] ?? ""));
+
   async function api(method, path, body) {
     const response = await fetch(API + path, {
       method,
@@ -17,7 +26,7 @@
       try { data = await response.json(); } catch { data = null; }
     }
     if (!response.ok) {
-      const detail = typeof data?.detail === "string" ? data.detail : "Request failed.";
+      const detail = typeof data?.detail === "string" ? data.detail : t("Request failed.");
       const error = new Error(detail);
       error.status = response.status;
       throw error;
@@ -103,7 +112,7 @@
   if (passkeyButton) {
     passkeyButton.addEventListener("click", async () => {
       passkeyButton.disabled = true;
-      setStatus("Waiting for your passkey…");
+      setStatus(t("Waiting for your passkey…"));
       try {
         const credential = await webauthnAssert("/firstfactor/passkey");
         const remember = document.querySelector('input[name="keep_me_logged_in"]')?.checked ?? false;
@@ -115,7 +124,7 @@
         const target = passkeyButton.dataset.target;
         goTo(result?.redirect || (target ? "/?rd=" + encodeURIComponent(target) : "/"));
       } catch (error) {
-        setStatus(error.message || "Passkey sign-in failed.", "error");
+        setStatus(error.message || t("Passkey sign-in failed."), "error");
       } finally {
         passkeyButton.disabled = false;
       }
@@ -153,7 +162,7 @@
     }).catch(() => select(methods[0]));
 
     const done = (result) => {
-      setStatus("Authenticated.", "ok");
+      setStatus(t("Authenticated."), "ok");
       goTo(result?.redirect || (target ? target : "/authenticated"));
     };
 
@@ -170,12 +179,12 @@
 
     document.getElementById("webauthn-start")?.addEventListener("click", async (event) => {
       event.target.disabled = true;
-      setStatus("Waiting for your security key…");
+      setStatus(t("Waiting for your security key…"));
       try {
         const credential = await webauthnAssert("/secondfactor/webauthn");
         done(await api("POST", "/secondfactor/webauthn", { credential, target_url: target }));
       } catch (error) {
-        setStatus(error.message || "Security key verification failed.", "error");
+        setStatus(error.message || t("Security key verification failed."), "error");
       } finally {
         event.target.disabled = false;
       }
@@ -208,7 +217,7 @@
 
     document.getElementById("duo-start")?.addEventListener("click", async (event) => {
       event.target.disabled = true;
-      setStatus("Push sent. Approve it on your device…");
+      setStatus(t("Push sent. Approve it on your device…"));
       try {
         const device = document.getElementById("duo-device");
         if (device && !device.closest("[data-devices]").hidden) {
@@ -216,8 +225,8 @@
         }
         const result = await api("POST", "/secondfactor/duo", { target_url: target });
         if (result.result === "allow") done(result);
-        else if (result.result === "enroll" && result.enroll_url) setStatus("No Duo device enrolled.", "error");
-        else setStatus("The push was denied.", "error");
+        else if (result.result === "enroll" && result.enroll_url) setStatus(t("No Duo device enrolled."), "error");
+        else setStatus(t("The push was denied."), "error");
       } catch (error) {
         setStatus(error.message, "error");
       } finally {
@@ -231,7 +240,7 @@
   if (settings) {
     const methods = (settings.dataset.methods || "").split(",").filter(Boolean);
     const explain = (error) => {
-      if (error.status === 403) return "Verify your identity first (email code above).";
+      if (error.status === 403) return t("Verify your identity first (email code above).");
       return error.message;
     };
 
@@ -242,7 +251,7 @@
       try {
         await api("POST", "/user/session/elevation");
         elevationForm.hidden = false;
-        setStatus("A code has been sent to your email.", "ok");
+        setStatus(t("A code has been sent to your email."), "ok");
       } catch (error) { setStatus(error.message, "error"); }
     });
     elevationForm?.addEventListener("submit", async (event) => {
@@ -251,7 +260,7 @@
         await api("PUT", "/user/session/elevation", { code: new FormData(event.target).get("code") });
         document.querySelector("[data-elevated]").hidden = false;
         document.querySelector("[data-not-elevated]").hidden = true;
-        setStatus("Identity verified.", "ok");
+        setStatus(t("Identity verified."), "ok");
       } catch (error) { setStatus(error.message, "error"); }
     });
 
@@ -262,9 +271,9 @@
       if (preferred) preferred.value = info.method;
       const totpState = document.querySelector("[data-totp-state]");
       if (totpState) {
-        totpState.textContent = info.has_totp ? "An authenticator app is registered." : "No authenticator app registered.";
+        totpState.textContent = info.has_totp ? t("An authenticator app is registered.") : t("No authenticator app registered.");
         document.getElementById("totp-delete").hidden = !info.has_totp;
-        document.getElementById("totp-register").textContent = info.has_totp ? "Replace authenticator app" : "Register authenticator app";
+        document.getElementById("totp-register").textContent = info.has_totp ? t("Replace authenticator app") : t("Register authenticator app");
       }
       return info;
     };
@@ -273,7 +282,7 @@
     document.getElementById("preferred-method")?.addEventListener("change", async (event) => {
       try {
         await api("POST", "/user/info/2fa_method", { method: event.target.value });
-        setStatus("Preferred method saved.", "ok");
+        setStatus(t("Preferred method saved."), "ok");
       } catch (error) { setStatus(error.message, "error"); }
     });
 
@@ -285,7 +294,7 @@
         qr.innerHTML = "";
         const img = document.createElement("img");
         img.src = data.qr_svg;
-        img.alt = "QR code for your authenticator app";
+        img.alt = t("QR code for your authenticator app");
         qr.appendChild(img);
         document.getElementById("totp-secret").textContent = data.secret;
         document.getElementById("totp-setup").hidden = false;
@@ -296,15 +305,15 @@
       try {
         await api("POST", "/secondfactor/totp/register", { token: new FormData(event.target).get("token") });
         document.getElementById("totp-setup").hidden = true;
-        setStatus("Authenticator app registered.", "ok");
+        setStatus(t("Authenticator app registered."), "ok");
         await refreshInfo();
       } catch (error) { setStatus(explain(error), "error"); }
     });
     document.getElementById("totp-delete")?.addEventListener("click", async () => {
-      if (!window.confirm("Remove the authenticator app?")) return;
+      if (!window.confirm(t("Remove the authenticator app?"))) return;
       try {
         await api("DELETE", "/secondfactor/totp");
-        setStatus("Authenticator app removed.", "ok");
+        setStatus(t("Authenticator app removed."), "ok");
         await refreshInfo();
       } catch (error) { setStatus(explain(error), "error"); }
     });
@@ -317,20 +326,22 @@
       list.innerHTML = "";
       if (!credentials.length) {
         const empty = document.createElement("li");
-        empty.textContent = "No security keys registered.";
+        empty.textContent = t("No security keys registered.");
         list.appendChild(empty);
       }
       credentials.forEach((c) => {
         const item = document.createElement("li");
         const label = document.createElement("span");
-        const used = c.last_used_at ? `last used ${new Date(c.last_used_at + "Z").toLocaleDateString()}` : "never used";
+        const used = c.last_used_at
+          ? t("last used %(date)s", { date: new Date(c.last_used_at + "Z").toLocaleDateString(document.documentElement.lang) })
+          : t("never used");
         label.textContent = `${c.description} · ${used}`;
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "danger";
-        remove.textContent = "Remove";
+        remove.textContent = t("Remove");
         remove.addEventListener("click", async () => {
-          if (!window.confirm(`Remove ${c.description}?`)) return;
+          if (!window.confirm(t("Remove %(name)s?", { name: c.description }))) return;
           try {
             await api("DELETE", `/secondfactor/webauthn/credential/${encodeURIComponent(c.id)}`);
             await renderCredentials();
@@ -351,7 +362,7 @@
         const credential = await navigator.credentials.create({ publicKey });
         await api("POST", "/secondfactor/webauthn/credential/register", { credential: credentialToJSON(credential) });
         event.target.reset();
-        setStatus("Security key registered.", "ok");
+        setStatus(t("Security key registered."), "ok");
         await renderCredentials();
       } catch (error) { setStatus(explain(error), "error"); }
     });
@@ -366,7 +377,7 @@
           new_password: form.get("new_password"),
         });
         event.target.reset();
-        setStatus("Password changed.", "ok");
+        setStatus(t("Password changed."), "ok");
       } catch (error) { setStatus(explain(error), "error"); }
     });
   }

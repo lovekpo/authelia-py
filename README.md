@@ -15,8 +15,8 @@
 | 보안 | 브루트포스 규제(사용자/IP 단위 ban), 엔드포인트별 요청 수 제한(429), 실패 응답 균일화 + 지연 패딩, CSRF(`__Host-` double-submit, JSON API는 `application/json` 강제), open redirect 방지, 신뢰 프록시 기반 X-Forwarded-* |
 | 계정 | 이메일 링크 비밀번호 재설정/취소, 비밀번호 변경, 이메일 OTC 세션 상승(elevation), 비밀번호 정책(standard/zxcvbn) |
 | 알림 | SMTP(aiosmtplib) / 파일, Jinja2 HTML+텍스트 메일 |
-| OIDC | 인가 코드 + PKCE, refresh_token, client_credentials, introspection, revocation, userinfo, discovery, JWKS, consent(explicit/implicit/pre-configured), PAR, `response_mode`(query/fragment/form_post), `private_key_jwt`, 커스텀 스코프·클레임 |
-| 포털 | Jinja2 서버 렌더링 (로그인, 2FA, 설정, 재설정, consent) + 바닐라 JS |
+| OIDC | 인가 코드 + PKCE, refresh_token, client_credentials, introspection, revocation, userinfo, discovery, JWKS(무중단 서명 키 교체), consent(explicit/implicit/pre-configured), PAR, `response_mode`(query/fragment/form_post), `private_key_jwt`, 커스텀 스코프·클레임 |
+| 포털 | Jinja2 서버 렌더링 (로그인, 2FA, 설정, 재설정, consent) + 바닐라 JS, 한국어·영어(`Accept-Language`, 메일 포함) |
 
 ## 빠른 시작
 
@@ -146,6 +146,31 @@ http:
 - **커스텀 스코프·클레임** — 사용자 속성(파일 `extra_attributes` / LDAP `attributes.extra`)을
   `scopes.<이름>.claims`로 노출한다. 클레임은 userinfo에 들어가고, ID 토큰에는 클라이언트
   `claims_policy`의 `id_token`에 나열한 것만 들어간다. `custom_claims`로 클레임 이름 ↔ 속성 이름을 바꾼다.
+
+### OIDC 서명 키 교체 (`identity_providers.oidc.jwks`)
+
+`jwks`의 키는 모두 `/jwks.json`에 공개되고, `signing: true`(기본)인 RS256 키 중 **첫 번째**가 ID 토큰에
+서명한다. `signing: false`인 키는 공개만 된다. 이미 발급된 토큰을 깨지 않으려면 세 단계로 바꾼다
+(단계마다 설정 변경 후 재시작).
+
+```yaml
+jwks:
+  - key_id: k2026      # ① 새 키를 공개만 한다 → ② signing을 서로 바꾼다 → ③ 이전 키를 지운다
+    key: ...
+    signing: false
+  - key_id: k2025
+    key: ...
+```
+
+1. **공개** — 새 키를 `signing: false`로 추가한다. 인스턴스가 여러 개여도 모두 새 키를 공개한 뒤에야
+   그 키로 서명하므로, 롤링 재시작 중에 RP가 모르는 `kid`를 받는 일이 없다. RP의 JWKS 캐시가 갱신될 때까지 기다린다.
+2. **전환** — 새 키를 `signing: true`, 이전 키를 `signing: false`로 바꾼다. 새 ID 토큰은 새 `kid`로 서명되고,
+   이전 키로 서명된 토큰도 계속 검증된다.
+3. **퇴역** — `lifespans.id_token`(기본 1시간)이 지난 뒤 이전 키를 지운다.
+
+`uv run authelia-py validate-config`가 키마다 역할(`signs ID tokens` / `published only`)을 보여 준다.
+`key_id`를 비우면 키의 RFC 7638 thumbprint가 쓰인다. `key_id` 중복과 같은 키의 중복 등록은 거부한다.
+액세스·리프레시 토큰은 JWT가 아니라 DB에 저장된 불투명 토큰이라 키 교체의 영향을 받지 않는다.
 
 **헬스체크**: `/health`, `/api/health` (DB · Redis · 인증 백엔드, 하나라도 실패하면 503)
 
@@ -288,6 +313,26 @@ docker run -p 9091:9091 -e CONFIG_FILE=/config/config.yml -v $PWD/config:/config
 
 ## 운영
 
+### 다국어 (포털 · 메일)
+
+포털 페이지, JSON API 오류 메시지(`detail`), 메일은 요청의 `Accept-Language`에 맞춰 한국어 또는 영어로 나간다
+(지원하지 않는 언어는 영어). 비밀번호 재설정·본인 확인 메일은 **요청한 브라우저의 언어**로 보낸다.
+OAuth 프로토콜 오류(`error_description`)와 로그는 영어 그대로다.
+
+번역은 `app/locales/<언어>/LC_MESSAGES/messages.po`(gettext)이며 기동 시 그대로 읽는다(`.mo` 컴파일 불필요).
+문자열을 추가하거나 바꾼 뒤에는 카탈로그를 갱신하고 번역을 채운다. 빠진 번역은 `tests/test_i18n.py`가 잡는다.
+
+```bash
+uv run pybabel extract -F babel.cfg -k N_ -k t --no-location --sort-output --project authelia-py -o app/locales/messages.pot app
+uv run pybabel update -i app/locales/messages.pot -d app/locales --no-wrap
+uv run pybabel init -i app/locales/messages.pot -d app/locales -l ja --no-wrap   # 새 언어 추가
+```
+
+- 템플릿: `{{ _("Hi %(name)s,", name=x) }}` (`x`는 자동 이스케이프), 복수형은 `ngettext`
+- Python: 표시 시점에 번역할 문자열은 `N_("…")`로 표시하고 `i18n.gettext`로 번역한다. 예외 메시지는
+  `AutheliaError.localized()`
+- `portal.js`: `t("…")` — 서버가 페이지에 번역 사전을 넣어 준다
+
 ### Redis (세션 · 요청 수 제한)
 
 | 구성 | 설정 |
@@ -326,7 +371,7 @@ uv run authelia-py storage encryption change-key        # 새 키 입력(프롬�
 ## 원본과의 차이 / 제약
 
 - 설정 파일·DB 스키마·API 메시지는 Authelia와 호환되지 않는다 (기능 동등성 목표)
-- 미구현: 다국어(i18n), Prometheus 메트릭, OIDC JAR(`request` 객체)·device flow·implicit grant·`client_secret_jwt`
+- 미구현: Prometheus 메트릭, OIDC JAR(`request` 객체)·device flow·implicit grant·`client_secret_jwt`
 - `private_key_jwt` 공개키는 설정에 직접 등록한다 (클라이언트 `jwks_uri` 조회는 미지원)
 - `authelia.bearer.authz` 코드 흐름 클라이언트는 원본처럼 PKCE(S256) + explicit consent + PAR(`require_pushed_authorization_requests: true`)를 모두 요구한다
 - JSON API(`/api/v1`, forward-auth 제외)의 POST/PUT/PATCH/DELETE는 본문이 없어도 `Content-Type: application/json`이어야 한다(아니면 415)
@@ -340,4 +385,6 @@ uv run authelia-py storage encryption change-key        # 새 키 입력(프롬�
 - Redis: Sentinel 복제본 읽기 분산(`route_by_latency`/`route_randomly`)과 최소 유휴 연결 수는 지원하지 않는다(항상 마스터 사용)
 - 로그 파일 재오픈은 SIGHUP 대신 파일 이동 감지(`WatchedFileHandler`)로 동작한다
 - 개발 환경에서 OIDC `jwks` 미설정 시 기동마다 임시 키를 생성한다 (재시작하면 토큰 무효)
+- 포털 언어는 한국어·영어만 제공하며 사용자가 직접 고르는 언어 선택 UI는 없다(브라우저 언어를 따른다)
+- OIDC 서명 키 교체는 설정 변경 + 재시작으로 한다(실행 중 키 다시 읽기·자동 교체는 없음)
 - Duo API 타임아웃은 30초 고정

@@ -71,6 +71,7 @@ from app.domain.webauthn.services.webauthn_service import WebAuthnService
 from app.infrastructure.config import settings
 from app.infrastructure.database import get_db_session
 from app.infrastructure.exceptions import UnauthorizedError, ValidationError
+from app.infrastructure.i18n import N_
 from app.infrastructure.redis import get_redis
 from app.infrastructure.templating import template_env
 
@@ -169,7 +170,7 @@ CookieResolverDep = Annotated[CookieResolver, Depends(get_cookie_resolver)]
 
 
 class HostNotConfiguredError(ValidationError):
-    default_message = (
+    default_message = N_(
         "This host is not covered by any configured session cookie domain."
     )
 

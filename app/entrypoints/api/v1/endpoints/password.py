@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Response
 
+from app.domain.notification.services.notification_service import (
+    DETAIL_IP,
+    EVENT_PASSWORD_CHANGED,
+)
 from app.domain.user.schemas.user import UserDetailsSchema
 from app.entrypoints.api.dependencies import (
     ElevatedSession,
@@ -20,16 +24,17 @@ from app.entrypoints.api.v1.schemas.requests import (
 )
 from app.infrastructure.config import settings
 from app.infrastructure.exceptions import ForbiddenError
+from app.infrastructure.i18n import N_
 
 router = APIRouter(tags=["password"])
 
 
 class PasswordResetDisabledError(ForbiddenError):
-    default_message = "Password reset is disabled."
+    default_message = N_("Password reset is disabled.")
 
 
 class PasswordChangeDisabledError(ForbiddenError):
-    default_message = "Password change is disabled."
+    default_message = N_("Password change is disabled.")
 
 
 def _ensure_reset_enabled() -> None:
@@ -89,6 +94,6 @@ async def change_password(
             display_name=session.display_name,
             emails=session.emails,
         ),
-        "Password Changed",
-        {"IP": context.remote_ip or "unknown"},
+        EVENT_PASSWORD_CHANGED,
+        {DETAIL_IP: context.remote_ip or "unknown"},
     )

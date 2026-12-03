@@ -29,10 +29,11 @@ from app.entrypoints.api.v1.schemas.responses import (
 )
 from app.infrastructure.config import settings
 from app.infrastructure.exceptions import NotFoundError
+from app.infrastructure.i18n import N_
 
 
 class MethodDisabledError(NotFoundError):
-    default_message = "This second factor method is disabled."
+    default_message = N_("This second factor method is disabled.")
 
 
 async def complete_second_factor(

@@ -4,10 +4,11 @@ from app.domain.preference.repositories.preference_repository import (
     PreferenceRepository,
 )
 from app.infrastructure.exceptions import ValidationError
+from app.infrastructure.i18n import N_
 
 
 class UnknownMethodError(ValidationError):
-    default_message = "Unknown or disabled second factor method."
+    default_message = N_("Unknown or disabled second factor method.")
 
 
 class PreferenceService:

@@ -21,13 +21,14 @@ from app.infrastructure.exceptions import (
     ElevationRequiredError,
     UnauthorizedError,
 )
+from app.infrastructure.i18n import N_
 
 INTENT_ELEVATION = "elevation"
 MAX_CODE_ATTEMPTS = 5
 
 
 class SecondFactorRequiredError(ElevationRequiredError):
-    default_message = "Complete second factor authentication first."
+    default_message = N_("Complete second factor authentication first.")
 
 
 class ElevationService:

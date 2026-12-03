@@ -14,7 +14,12 @@ from datetime import timedelta
 import pyotp
 import segno
 
-from app.domain.notification.services.notification_service import NotificationService
+from app.domain.notification.services.notification_service import (
+    DETAIL_METHOD,
+    EVENT_SECOND_FACTOR_ADDED,
+    EVENT_SECOND_FACTOR_REMOVED,
+    NotificationService,
+)
 from app.domain.regulation.schemas.regulation import RequestContextSchema
 from app.domain.regulation.services.regulation_service import RegulationService
 from app.domain.session.schemas.session import UserSessionSchema
@@ -33,6 +38,7 @@ from app.infrastructure.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.infrastructure.i18n import N_
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +48,11 @@ _DIGESTS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.sh
 
 
 class TOTPNotConfiguredError(NotFoundError):
-    default_message = "TOTP is not configured for this user."
+    default_message = N_("TOTP is not configured for this user.")
 
 
 class TOTPRegistrationError(ValidationError):
-    default_message = "No TOTP registration in progress or it has expired."
+    default_message = N_("No TOTP registration in progress or it has expired.")
 
 
 def _user(session: UserSessionSchema) -> UserDetailsSchema:
@@ -168,7 +174,7 @@ class TOTPService:
         session.pending = {k: v for k, v in session.pending.items() if k != PENDING_KEY}
         await self._sessions.save(session)
         await self._notifications.send_event(
-            _user(session), "Second Factor Method Added", {"Method": "TOTP"}
+            _user(session), EVENT_SECOND_FACTOR_ADDED, {DETAIL_METHOD: "TOTP"}
         )
 
     async def cancel_registration(self, session: UserSessionSchema) -> None:
@@ -179,7 +185,7 @@ class TOTPService:
         if not await self._repo.delete(session.username):
             raise TOTPNotConfiguredError
         await self._notifications.send_event(
-            _user(session), "Second Factor Method Removed", {"Method": "TOTP"}
+            _user(session), EVENT_SECOND_FACTOR_REMOVED, {DETAIL_METHOD: "TOTP"}
         )
 
     # ---- verification --------------------------------------------------------------

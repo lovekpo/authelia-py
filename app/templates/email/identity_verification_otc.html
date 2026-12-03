@@ -1,7 +1,7 @@
 {% extends "email/_layout.html" %}
 {% block content %}
-<p>Use this one-time code to confirm your identity (requested from <strong>{{ remote_ip }}</strong>):</p>
+<p>{{ _("Use this one-time code to confirm your identity (requested from <strong>%(ip)s</strong>):", ip=remote_ip) }}</p>
 <p style="font-size:28px;letter-spacing:6px;font-weight:700;margin:24px 0;font-family:monospace">{{ code }}</p>
-<p>The code expires in {{ lifespan }}.</p>
-<p>If this wasn't you, <a href="{{ revoke_link }}">revoke the code</a>.</p>
+<p>{{ _("The code expires in %(lifespan)s.", lifespan=lifespan) }}</p>
+<p>{{ _("If this wasn't you, <a href=\"%(url)s\">revoke the code</a>.", url=revoke_link) }}</p>
 {% endblock %}

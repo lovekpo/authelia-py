@@ -36,6 +36,7 @@ dependencies = [
     "uvicorn-worker>=0.3",
     "libpass>=1.9.5",
     "python-json-logger>=3.3",
+    "babel>=2.16",
 ]
 
 [project.optional-dependencies]

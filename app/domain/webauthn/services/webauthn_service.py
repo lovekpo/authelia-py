@@ -31,7 +31,13 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
-from app.domain.notification.services.notification_service import NotificationService
+from app.domain.notification.services.notification_service import (
+    DETAIL_DESCRIPTION,
+    DETAIL_METHOD,
+    EVENT_SECOND_FACTOR_ADDED,
+    EVENT_SECOND_FACTOR_REMOVED,
+    NotificationService,
+)
 from app.domain.regulation.schemas.regulation import RequestContextSchema
 from app.domain.regulation.services.regulation_service import RegulationService
 from app.domain.session.schemas.session import UserSessionSchema
@@ -51,6 +57,7 @@ from app.infrastructure.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.infrastructure.i18n import N_
 
 logger = logging.getLogger(__name__)
 
@@ -61,19 +68,19 @@ _KNOWN_TRANSPORTS = {t.value for t in AuthenticatorTransport}
 
 
 class CredentialNotFoundError(NotFoundError):
-    default_message = "WebAuthn credential not found."
+    default_message = N_("WebAuthn credential not found.")
 
 
 class NoCredentialsError(NotFoundError):
-    default_message = "No WebAuthn credentials are registered for this user."
+    default_message = N_("No WebAuthn credentials are registered for this user.")
 
 
 class CeremonyError(ValidationError):
-    default_message = "No WebAuthn ceremony in progress or it has expired."
+    default_message = N_("No WebAuthn ceremony in progress or it has expired.")
 
 
 class RegistrationFailedError(ValidationError):
-    default_message = "The WebAuthn credential could not be verified."
+    default_message = N_("The WebAuthn credential could not be verified.")
 
 
 def _user(session: UserSessionSchema) -> UserDetailsSchema:
@@ -157,7 +164,7 @@ class WebAuthnService:
         if not await self._repo.delete(session.username, id_):
             raise CredentialNotFoundError
         await self._notifications.send_event(
-            _user(session), "Second Factor Method Removed", {"Method": "WebAuthn"}
+            _user(session), EVENT_SECOND_FACTOR_REMOVED, {DETAIL_METHOD: "WebAuthn"}
         )
 
     async def _user_handle(self, rp_id: str, username: str) -> str:
@@ -174,10 +181,12 @@ class WebAuthnService:
     ) -> dict[str, Any]:
         description = description.strip()
         if not description:
-            raise ValidationError("A description is required.")
+            raise ValidationError(N_("A description is required."))
         existing = await self._repo.list_for_user(session.username, rp.id)
         if any(c.description == description for c in existing):
-            raise ValidationError("A credential with this description already exists.")
+            raise ValidationError(
+                N_("A credential with this description already exists.")
+            )
         handle = await self._user_handle(rp.id, session.username)
         resident = (
             ResidentKeyRequirement.PREFERRED
@@ -251,8 +260,8 @@ class WebAuthnService:
         )
         await self._notifications.send_event(
             _user(session),
-            "Second Factor Method Added",
-            {"Method": "WebAuthn", "Description": pending["description"]},
+            EVENT_SECOND_FACTOR_ADDED,
+            {DETAIL_METHOD: "WebAuthn", DETAIL_DESCRIPTION: pending["description"]},
         )
 
     # ---- assertion (second factor) -------------------------------------------------

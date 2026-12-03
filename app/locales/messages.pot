@@ -1,0 +1,631 @@
+# Translations template for authelia-py.
+# Copyright (C) 2026 ORGANIZATION
+# This file is distributed under the same license as the authelia-py
+# project.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: authelia-py VERSION\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-03 11:22+0900\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+msgid "A code has been sent to your email."
+msgstr ""
+
+msgid "A credential with this description already exists."
+msgstr ""
+
+msgid "A credential with this description or id already exists."
+msgstr ""
+
+msgid "A description is required."
+msgstr ""
+
+#, python-format
+msgid "A password reset was requested for your account from %(ip)s."
+msgstr ""
+
+#, python-format
+msgid ""
+"A password reset was requested for your account from "
+"<strong>%(ip)s</strong>."
+msgstr ""
+
+msgid "A push notification will be sent to your Duo device."
+msgstr ""
+
+msgid "Accept"
+msgstr ""
+
+#, python-format
+msgid "Access to %(scope)s"
+msgstr ""
+
+msgid "Access your display name and username"
+msgstr ""
+
+msgid "Access your email addresses"
+msgstr ""
+
+msgid "Access your group membership"
+msgstr ""
+
+msgid "Add"
+msgstr ""
+
+msgid "An authenticator app is registered."
+msgstr ""
+
+#, python-format
+msgid "Audience: %(audience)s"
+msgstr ""
+
+msgid "Authenticated"
+msgstr ""
+
+msgid "Authenticated."
+msgstr ""
+
+msgid "Authentication failed. Check your credentials."
+msgstr ""
+
+msgid "Authentication required."
+msgstr ""
+
+msgid "Authenticator app registered."
+msgstr ""
+
+msgid "Authenticator app removed."
+msgstr ""
+
+msgid "Authorization Error"
+msgstr ""
+
+msgid "Automatically refresh these permissions without user interaction"
+msgstr ""
+
+msgid "Back to sign in"
+msgstr ""
+
+msgid "Change password"
+msgstr ""
+
+msgid "Changing security settings requires a one-time code sent to your email."
+msgstr ""
+
+msgid "Check your email"
+msgstr ""
+
+msgid "Choose a new password"
+msgstr ""
+
+msgid "Code"
+msgstr ""
+
+msgid "Code revoked"
+msgstr ""
+
+msgid "Complete second factor"
+msgstr ""
+
+msgid "Complete second factor authentication first."
+msgstr ""
+
+msgid "Confirm"
+msgstr ""
+
+msgid "Confirm password"
+msgstr ""
+
+msgid "Confirm your identity"
+msgstr ""
+
+msgid "Conflict."
+msgstr ""
+
+msgid "Consent Request"
+msgstr ""
+
+msgid "Continue"
+msgstr ""
+
+msgid "Current password"
+msgstr ""
+
+msgid "Deny"
+msgstr ""
+
+msgid "Description"
+msgstr ""
+
+msgid "Device"
+msgstr ""
+
+msgid "Didn't ask to reset your password? Revoke the link so it can't be used."
+msgstr ""
+
+msgid "Didn't request this code? Revoke it so it can't be used."
+msgstr ""
+
+msgid "Do you want to sign out?"
+msgstr ""
+
+msgid "Done"
+msgstr ""
+
+msgid "Duo is unavailable."
+msgstr ""
+
+msgid "Elevated session required."
+msgstr ""
+
+msgid "Email me a code"
+msgstr ""
+
+msgid "Enroll a Duo device"
+msgstr ""
+
+msgid "Enter the code from your authenticator app"
+msgstr ""
+
+msgid "Enter your credentials."
+msgstr ""
+
+msgid "Enter your username."
+msgstr ""
+
+msgid "Error"
+msgstr ""
+
+msgid "Forbidden."
+msgstr ""
+
+#, python-format
+msgid "Hi %(name)s,"
+msgstr ""
+
+#, python-format
+msgid ""
+"Hi %(name)s, <strong>%(client)s</strong> is requesting access to your "
+"account."
+msgstr ""
+
+#, python-format
+msgid "Hi %(name)s, confirm it's you."
+msgstr ""
+
+msgid "IP"
+msgstr ""
+
+msgid "Identity verification"
+msgstr ""
+
+msgid "Identity verified."
+msgstr ""
+
+msgid "If the account exists, an email with a reset link has been sent."
+msgstr ""
+
+#, python-format
+msgid "If this wasn't you, <a href=\"%(url)s\">revoke the code</a>."
+msgstr ""
+
+#, python-format
+msgid "If this wasn't you, <a href=\"%(url)s\">revoke the link</a>."
+msgstr ""
+
+msgid "If this wasn't you, revoke the code:"
+msgstr ""
+
+msgid "If this wasn't you, revoke the link:"
+msgstr ""
+
+msgid "If you did not make this change, contact your administrator immediately."
+msgstr ""
+
+msgid "Insert or touch your security key, or use your device's passkey."
+msgstr ""
+
+msgid "Invalid or missing CSRF token. Reload the page and try again."
+msgstr ""
+
+msgid "Loading…"
+msgstr ""
+
+msgid "Method"
+msgstr ""
+
+msgid "Name (e.g. YubiKey)"
+msgstr ""
+
+msgid "New password"
+msgstr ""
+
+msgid "No Duo device enrolled."
+msgstr ""
+
+msgid "No TOTP registration in progress or it has expired."
+msgstr ""
+
+msgid "No WebAuthn ceremony in progress or it has expired."
+msgstr ""
+
+msgid "No WebAuthn credentials are registered for this user."
+msgstr ""
+
+msgid "No authenticator app registered."
+msgstr ""
+
+msgid "No security keys registered."
+msgstr ""
+
+msgid "Not found."
+msgstr ""
+
+msgid "Nothing to revoke"
+msgstr ""
+
+msgid "One-time password"
+msgstr ""
+
+msgid "Operation failed."
+msgstr ""
+
+msgid "Passkey sign-in failed."
+msgstr ""
+
+msgid "Password"
+msgstr ""
+
+msgid "Password Changed"
+msgstr ""
+
+msgid "Password Reset"
+msgstr ""
+
+msgid "Password change is disabled."
+msgstr ""
+
+msgid "Password changed"
+msgstr ""
+
+msgid "Password changed."
+msgstr ""
+
+msgid "Password is too weak."
+msgstr ""
+
+#, python-format
+msgid "Password must be at least %(count)s characters."
+msgstr ""
+
+#, python-format
+msgid "Password must be at most %(count)s characters."
+msgstr ""
+
+msgid "Password must contain a lowercase letter."
+msgstr ""
+
+msgid "Password must contain a number."
+msgstr ""
+
+msgid "Password must contain a special character."
+msgstr ""
+
+msgid "Password must contain an uppercase letter."
+msgstr ""
+
+msgid "Password must not be empty."
+msgstr ""
+
+msgid "Password reset is disabled."
+msgstr ""
+
+msgid "Passwords do not match."
+msgstr ""
+
+msgid "Preferred method"
+msgstr ""
+
+msgid "Preferred method saved."
+msgstr ""
+
+msgid "Push notification"
+msgstr ""
+
+msgid "Push sent. Approve it on your device…"
+msgstr ""
+
+msgid "QR code for your authenticator app"
+msgstr ""
+
+msgid "Redirecting"
+msgstr ""
+
+msgid "Register authenticator app"
+msgstr ""
+
+msgid "Register one"
+msgstr ""
+
+msgid "Remember me"
+msgstr ""
+
+msgid "Remember this consent"
+msgstr ""
+
+#, python-format
+msgid "Remember this consent for %(num)d day"
+msgid_plural "Remember this consent for %(num)d days"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "Remove"
+msgstr ""
+
+#, python-format
+msgid "Remove %(name)s?"
+msgstr ""
+
+msgid "Remove the authenticator app?"
+msgstr ""
+
+msgid "Replace authenticator app"
+msgstr ""
+
+msgid "Request failed."
+msgstr ""
+
+msgid "Reset link revoked"
+msgstr ""
+
+msgid "Reset password"
+msgstr ""
+
+msgid "Reset password?"
+msgstr ""
+
+msgid "Reset your password"
+msgstr ""
+
+msgid "Reset your password:"
+msgstr ""
+
+msgid ""
+"Return to the application and try again. If the problem persists, contact"
+" the administrator."
+msgstr ""
+
+msgid "Returning to the application…"
+msgstr ""
+
+msgid "Revoke code"
+msgstr ""
+
+msgid "Revoke link"
+msgstr ""
+
+msgid "Revoke one-time code"
+msgstr ""
+
+msgid "Revoke reset link"
+msgstr ""
+
+msgid "Second Factor Method Added"
+msgstr ""
+
+msgid "Second Factor Method Removed"
+msgstr ""
+
+msgid "Second factor"
+msgstr ""
+
+msgid "Secret:"
+msgstr ""
+
+msgid "Security key"
+msgstr ""
+
+msgid "Security key registered."
+msgstr ""
+
+msgid "Security key verification failed."
+msgstr ""
+
+msgid "Security keys & passkeys"
+msgstr ""
+
+msgid "Security settings"
+msgstr ""
+
+msgid "Send push"
+msgstr ""
+
+msgid "Send reset link"
+msgstr ""
+
+msgid "Service temporarily unavailable."
+msgstr ""
+
+msgid "Session store unavailable."
+msgstr ""
+
+msgid "Sign in"
+msgstr ""
+
+msgid "Sign in with a passkey"
+msgstr ""
+
+msgid "Sign out"
+msgstr ""
+
+msgid "Storage unavailable."
+msgstr ""
+
+msgid "TOTP is not configured for this user."
+msgstr ""
+
+msgid "The WebAuthn credential could not be verified."
+msgstr ""
+
+msgid "The application sent an invalid authorization request."
+msgstr ""
+
+#, python-format
+msgid "The code expires in %(lifespan)s."
+msgstr ""
+
+msgid "The code was already used, expired or revoked."
+msgstr ""
+
+msgid "The consent request does not exist or has expired."
+msgstr ""
+
+msgid "The link is invalid, expired or has already been used."
+msgstr ""
+
+msgid "The link was already used, expired or revoked."
+msgstr ""
+
+msgid "The one-time code can no longer be used."
+msgstr ""
+
+msgid "The password reset link can no longer be used."
+msgstr ""
+
+msgid "The push was denied."
+msgstr ""
+
+msgid "This consent request belongs to another user."
+msgstr ""
+
+msgid ""
+"This email was generated by Authelia (Python). If you did not expect it "
+"you can safely ignore it."
+msgstr ""
+
+msgid "This host is not covered by any configured session cookie domain."
+msgstr ""
+
+#, python-format
+msgid ""
+"This is a notification about an important event on your account: "
+"%(event)s."
+msgstr ""
+
+#, python-format
+msgid ""
+"This is a notification about an important event on your account: "
+"<strong>%(event)s</strong>."
+msgstr ""
+
+#, python-format
+msgid "This link expires in %(lifespan)s and can be used once."
+msgstr ""
+
+msgid "This second factor method is disabled."
+msgstr ""
+
+msgid "Time"
+msgstr ""
+
+msgid "Unable to send the email."
+msgstr ""
+
+msgid "Unable to update the password."
+msgstr ""
+
+msgid "Unknown Duo device or unsupported method."
+msgstr ""
+
+msgid "Unknown or disabled second factor method."
+msgstr ""
+
+msgid "Upstream service failed."
+msgstr ""
+
+msgid "Use OpenID to verify your identity"
+msgstr ""
+
+msgid "Use security key"
+msgstr ""
+
+#, python-format
+msgid "Use this one-time code to confirm your identity (requested from %(ip)s):"
+msgstr ""
+
+#, python-format
+msgid ""
+"Use this one-time code to confirm your identity (requested from "
+"<strong>%(ip)s</strong>):"
+msgstr ""
+
+msgid "Username"
+msgstr ""
+
+msgid "Verify"
+msgstr ""
+
+msgid "Verify your identity first (email code above)."
+msgstr ""
+
+msgid "Waiting for your passkey…"
+msgstr ""
+
+msgid "Waiting for your security key…"
+msgstr ""
+
+msgid "WebAuthn credential not found."
+msgstr ""
+
+#, python-format
+msgid "You are signed in as <strong>%(name)s</strong> (one factor)."
+msgstr ""
+
+#, python-format
+msgid "You are signed in as <strong>%(name)s</strong> (two factors)."
+msgstr ""
+
+msgid "You are signed out."
+msgstr ""
+
+msgid "You cannot reuse your current password."
+msgstr ""
+
+msgid "You have not registered a security key yet."
+msgstr ""
+
+msgid "You have not registered an authenticator app yet."
+msgstr ""
+
+msgid "Your password has been reset. You can now sign in."
+msgstr ""
+
+msgid "Your session is verified for sensitive changes."
+msgstr ""
+
+msgid "Your supplied password does not meet the password policy requirements."
+msgstr ""
+
+#, python-format
+msgid "last used %(date)s"
+msgstr ""
+
+msgid "never used"
+msgstr ""
+
+msgid "or"
+msgstr ""
+
+msgid "unknown"
+msgstr ""
+

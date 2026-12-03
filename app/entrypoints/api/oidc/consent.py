@@ -13,16 +13,24 @@ from app.entrypoints.api.oidc.dependencies import AuthorizeServiceDep, OIDCConfi
 from app.entrypoints.api.oidc.responses import deliver
 from app.entrypoints.api.session_cookie import portal_login_url
 from app.entrypoints.web.rendering import CSRFProtected, render
-from app.infrastructure.exceptions import ForbiddenError, NotFoundError
+from app.infrastructure.exceptions import (
+    AutheliaError,
+    ForbiddenError,
+    NotFoundError,
+)
+from app.infrastructure.i18n import N_
+from app.infrastructure.i18n import gettext as _
 
 router = APIRouter(include_in_schema=False)
 
 SCOPE_DESCRIPTIONS = {
-    "openid": "Use OpenID to verify your identity",
-    "offline_access": "Automatically refresh these permissions without user interaction",
-    "profile": "Access your display name and username",
-    "email": "Access your email addresses",
-    "groups": "Access your group membership",
+    "openid": N_("Use OpenID to verify your identity"),
+    "offline_access": N_(
+        "Automatically refresh these permissions without user interaction"
+    ),
+    "profile": N_("Access your display name and username"),
+    "email": N_("Access your email addresses"),
+    "groups": N_("Access your group membership"),
 }
 
 
@@ -30,7 +38,12 @@ def _error_page(request: Request, exc: Exception, status_code: int) -> Response:
     return render(
         request,
         "web/oidc_error.html",
-        {"oauth_error": "invalid_request", "oauth_error_description": str(exc)},
+        {
+            "oauth_error": "invalid_request",
+            "oauth_error_description": exc.localized()
+            if isinstance(exc, AutheliaError)
+            else str(exc),
+        },
         status_code=status_code,
     )
 
@@ -60,7 +73,7 @@ async def consent_page(
             "consent": view,
             "username": session.display_name or session.username,
             "scope_descriptions": {
-                **SCOPE_DESCRIPTIONS,
+                **{name: _(text) for name, text in SCOPE_DESCRIPTIONS.items()},
                 **{
                     name: scope.description
                     for name, scope in config.scopes.items()

@@ -10,12 +10,13 @@ from app.infrastructure.exceptions import (
     ServiceUnavailableError,
     ValidationError,
 )
+from app.infrastructure.i18n import N_
 
 logger = logging.getLogger(__name__)
 
 
 class SamePasswordError(ValidationError):
-    default_message = "You cannot reuse your current password."
+    default_message = N_("You cannot reuse your current password.")
 
 
 class UserService:
@@ -82,4 +83,4 @@ class UserService:
             await self._backend.update_password(username, new_password)
         except UserBackendError as exc:
             logger.error("password update failed for %s: %s", username, exc)
-            raise ServiceUnavailableError("Unable to update the password.") from exc
+            raise ServiceUnavailableError(N_("Unable to update the password.")) from exc
