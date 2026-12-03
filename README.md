@@ -263,6 +263,12 @@ docker compose -f e2e/docker-compose.yml down -v
 `e2e/traefik/dynamic.yml`, `e2e/nginx/nginx.conf`에 권장 프록시 설정을 두었다.
 
 CI(`.github/workflows/ci.yml`)는 lint, SQLite 테스트, MySQL 테스트, 리버스 프록시 통합 검증, Docker 빌드를 모두 실행한다.
+의존성 취약점 검사(`pip-audit`)도 함께 돌며, 새 권고가 나오면 잡을 수 있게 매주 월요일에도 실행한다.
+로컬에서는 다음으로 같은 검사를 한다. 의존성 업데이트 PR은 Dependabot(`.github/dependabot.yml`)이 매주 연다.
+
+```bash
+uv export --frozen --all-extras --no-emit-project -o /tmp/req.txt && uvx pip-audit -r /tmp/req.txt --disable-pip
+```
 
 ## 배포
 

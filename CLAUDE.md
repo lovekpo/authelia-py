@@ -27,6 +27,7 @@ uv run pytest tests/test_authz.py::test_basic_auth   # 단일 테스트
 docker compose -f docker-compose.test.yml up -d --wait   # MySQL 통합 테스트 (KST 시간대)
 MYSQL_TEST_URL=mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test uv run pytest
 e2e/run.sh                           # Traefik·NGINX 뒤 실제 스택 통합 검증 (KEEP=1이면 유지)
+uv export --frozen --all-extras --no-emit-project -o /tmp/req.txt && uvx pip-audit -r /tmp/req.txt --disable-pip   # 의존성 취약점 검사
 uv run ruff check .                  # 린트 (반드시 통과)
 uv run ruff format .                 # 포맷 (폭 88; E501만 100까지 허용)
 
