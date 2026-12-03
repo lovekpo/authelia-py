@@ -16,7 +16,7 @@ dependencies = [
     "aiomysql>=0.2",
     # PyMySQL 1.2.1+ removed converters.escape_bytes_prefixed, which aiomysql 0.3.2
     # still calls for every bytes parameter (LargeBinary columns) -> TypeError.
-    "pymysql>=1.1,<1.2.1",
+    "pymysql>=1.1,<1.2.5",
     "alembic>=1.14",
     "redis[hiredis]>=5.2",
     "httpx>=0.28",
