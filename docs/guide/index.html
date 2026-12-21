@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="">
+<main>
+  <div class="chapter-eyebrow">AUTHELIA-PY STUDY GUIDE</div>
+  <h1>authelia-py 학습 가이드</h1>
+  <p class="lead">
+    리버스 프록시 앞단의 SSO 포털이자 OpenID Connect 프로바이더인 authelia-py를, 코드와 표준 두 방향에서 함께 읽는다.
+    표준이 <em>왜</em> 지금 모양이 됐는지(역사와 사고), 이 코드가 그 표준을 <em>어떻게</em> 구현했는지(설계와 트레이드오프)를 나란히 놓는 것이 목표다.
+  </p>
+
+  <div class="objectives">
+    <h4>누구를 위한 문서인가</h4>
+    <ul>
+      <li>Python·웹 백엔드 경험은 충분하지만(asyncio, FastAPI, SQLAlchemy, Redis 등) 인증·인가 표준은 "써 본" 정도인 개발자</li>
+      <li>OAuth 2.0을 라이브러리 설정 수준이 아니라 RFC 문장 단위로 이해하고 싶은 사람</li>
+      <li>이 저장소를 유지보수하거나 기능을 덧붙여야 하는 사람 — 각 장은 실제 파일 경로(<span class="chip file">app/...</span>)를 가리킨다</li>
+    </ul>
+  </div>
+
+  <h2 id="map">전체 지도</h2>
+  <figure>
+    <svg viewBox="0 0 860 360" role="img" aria-label="학습 가이드 구성: 기초, 인증, 인가, OAuth/OIDC, 운영과 보안">
+      <rect class="zone" x="10" y="10" width="200" height="150" rx="10"/>
+      <text class="t-accent" x="24" y="36">Part I · 기초</text>
+      <rect class="box" x="24" y="52" width="172" height="40" rx="6"/><text class="t" x="36" y="77">01 SSO와 큰 그림</text>
+      <rect class="box" x="24" y="104" width="172" height="40" rx="6"/><text class="t" x="36" y="129">02 아키텍처·인프라</text>
+
+      <rect class="zone" x="230" y="10" width="200" height="200" rx="10"/>
+      <text class="t-accent" x="244" y="36">Part II · 인증 (누구인가)</text>
+      <rect class="box-green" x="244" y="52" width="172" height="40" rx="6"/><text class="t" x="256" y="77">03 비밀번호·1FA·규제</text>
+      <rect class="box-green" x="244" y="104" width="172" height="40" rx="6"/><text class="t" x="256" y="129">04 TOTP·WebAuthn·Duo</text>
+      <rect class="box-green" x="244" y="156" width="172" height="40" rx="6"/><text class="t" x="256" y="181">05 세션·쿠키·웹 보안</text>
+
+      <rect class="zone" x="450" y="10" width="200" height="100" rx="10"/>
+      <text class="t-accent" x="464" y="36">Part III · 인가 (무엇을)</text>
+      <rect class="box-amber" x="464" y="52" width="172" height="40" rx="6"/><text class="t" x="476" y="77">06 Forward-auth·규칙</text>
+
+      <rect class="zone" x="450" y="130" width="400" height="150" rx="10"/>
+      <text class="t-accent" x="464" y="156">Part IV · OAuth 2.0 / OpenID Connect (위임)</text>
+      <rect class="box-violet" x="464" y="172" width="180" height="40" rx="6"/><text class="t" x="476" y="197">07 OAuth의 역사·2.0</text>
+      <rect class="box-violet" x="656" y="172" width="180" height="40" rx="6"/><text class="t" x="668" y="197">08 OIDC · JOSE/JWT</text>
+      <rect class="box-violet" x="464" y="224" width="180" height="40" rx="6"/><text class="t" x="476" y="249">09 인가 엔드포인트</text>
+      <rect class="box-violet" x="656" y="224" width="180" height="40" rx="6"/><text class="t" x="668" y="249">10 토큰·리소스 엔드포인트</text>
+
+      <rect class="zone" x="10" y="230" width="420" height="110" rx="10"/>
+      <text class="t-accent" x="24" y="256">Part V · 운영과 보안</text>
+      <rect class="box-red" x="24" y="272" width="190" height="40" rx="6"/><text class="t" x="36" y="297">11 저장소·암호화·운영</text>
+      <rect class="box-red" x="226" y="272" width="190" height="40" rx="6"/><text class="t" x="238" y="297">12 위협 모델·표준 지도</text>
+
+      <path class="ln" d="M196 72 H244" marker-end="url(#arrow)"/>
+      <path class="ln" d="M416 72 H464" marker-end="url(#arrow)"/>
+      <path class="ln" d="M550 92 V172" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M330 196 V240 Q330 250 340 250 H464" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>인증(Authentication)이 "누구인가"를, 인가(Authorization)가 "무엇을 해도 되는가"를, OAuth/OIDC가 "그 사실을 다른 앱에 어떻게 위임·증명하는가"를 다룬다.</figcaption>
+  </figure>
+
+  <h2 id="chapters">챕터</h2>
+  <div class="cards">
+    <a class="card" href="01-overview.html"><span class="tag">CH 01</span><h4>SSO와 authelia-py의 큰 그림</h4><p>SSO가 풀려는 문제, Authelia의 출현 배경, 이 저장소가 Go 원본을 "기능 이식"한 방식, 요청 하나의 일생.</p></a>
+    <a class="card" href="02-architecture.html"><span class="tag">CH 02</span><h4>아키텍처와 인프라 계층</h4><p>3-layer 구조, 조립 루트와 DI, pydantic-settings 소스 우선순위, async DB/Redis, 예외 매핑, 계층 규칙을 강제하는 테스트.</p></a>
+    <a class="card" href="03-first-factor.html"><span class="tag">CH 03</span><h4>비밀번호·디렉터리·1차 인증과 규제</h4><p>crypt(3)에서 Argon2까지 해시의 역사, PHC 문자열, LDAP의 뿌리, 1FA 오케스트레이션, 브루트포스 규제와 타이밍 균일화.</p></a>
+    <a class="card" href="04-second-factor.html"><span class="tag">CH 04</span><h4>다중 인증: TOTP · WebAuthn · Duo</h4><p>HOTP/TOTP RFC, U2F→FIDO2→패스키의 계보, 재사용 방지, Duo Push, 이메일 OTC 세션 상승.</p></a>
+    <a class="card" href="05-session-web-security.html"><span class="tag">CH 05</span><h4>세션·쿠키·웹 보안</h4><p>쿠키 표준의 역사, SameSite와 <code>__Host-</code> 접두사, 세션 고정·CSRF·오픈 리다이렉트, 계정 선택기, 요청 수 제한.</p></a>
+    <a class="card" href="06-forward-auth.html"><span class="tag">CH 06</span><h4>Forward-auth와 접근 제어</h4><p>프록시 위임 인증 패턴, X-Forwarded-*와 RFC 7239, 신뢰 프록시, 규칙 엔진, Basic/Bearer 인증 전략.</p></a>
+    <a class="card" href="07-oauth2-history.html"><span class="tag">CH 07</span><h4>OAuth의 탄생과 OAuth 2.0</h4><p>비밀번호 공유 안티패턴에서 OAuth 1.0, WRAP, RFC 6749까지. 그랜트 타입과 역할, 보안 BCP, OAuth 2.1.</p></a>
+    <a class="card" href="08-oidc-jose.html"><span class="tag">CH 08</span><h4>OpenID Connect와 JOSE/JWT</h4><p>OpenID 1.0/2.0과 SAML, OIDC의 등장, JWS/JWK/JWT, ID 토큰, 디스커버리와 JWKS, 키 교체.</p></a>
+    <a class="card" href="09-oidc-authorize.html"><span class="tag">CH 09</span><h4>OIDC 구현 ①: 인가 엔드포인트</h4><p>authorize 요청 검증, PKCE, PAR, prompt/max_age와 서명된 <code>auth_after</code>, 동의, response_mode.</p></a>
+    <a class="card" href="10-oidc-token.html"><span class="tag">CH 10</span><h4>OIDC 구현 ②: 토큰과 리소스 엔드포인트</h4><p>클라이언트 인증(<code>private_key_jwt</code>), 코드 교환, refresh 회전, client_credentials, introspection, revocation, userinfo.</p></a>
+    <a class="card" href="11-storage-operations.html"><span class="tag">CH 11</span><h4>저장소·암호화·운영</h4><p>스키마와 Alembic, 저장 암호화(AES-GCM)와 키 교체, CLI, 로그 마스킹, 다국어, MySQL·e2e 테스트, 배포.</p></a>
+    <a class="card" href="12-threat-model.html"><span class="tag">CH 12</span><h4>위협 모델과 표준 지도</h4><p>공격자 관점에서 본 방어선 총정리, RFC 연표와 의존 관계, 용어집, 더 읽을거리.</p></a>
+  </div>
+
+  <h2 id="how">읽는 방법</h2>
+  <ul>
+    <li><strong>순서대로</strong> 읽으면 개념이 쌓이도록 구성했다. OAuth만 급하다면 01 → 05 → 07 → 08 → 09 → 10 순서도 괜찮다.</li>
+    <li>보라색 <span class="callout-title" style="display:inline;color:var(--violet)">역사</span> 상자는 표준의 배경 이야기, 회색 <span class="chip rfc">RFC</span> 표시는 근거 문서다.</li>
+    <li>파란 칩 <span class="chip file">app/domain/…</span>은 저장소 내 실제 경로다. 옆에 열어 두고 읽기를 권한다.</li>
+    <li>다이어그램은 inline SVG와 Mermaid(CDN)로 그린다. 오프라인이면 Mermaid 도식은 원문 텍스트로 보인다.</li>
+  </ul>
+
+  <div class="callout note">
+    <span class="callout-title">로컬에서 열기</span>
+    ES 모듈을 쓰므로 <code>file://</code>로 열면 일부 브라우저에서 스크립트가 막힐 수 있다. 저장소 루트에서
+    <code>python -m http.server -d docs/guide 8000</code> 후 <code>http://localhost:8000</code>으로 연다.
+  </div>
+</main>
+</body>
+</html>

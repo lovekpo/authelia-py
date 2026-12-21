@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>02. 아키텍처와 인프라 계층 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="02">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 02</div>
+  <h1>아키텍처와 인프라 계층</h1>
+  <p class="lead">
+    인증 서버의 코드는 "어디서 무엇을 믿는가"가 명확해야 한다. authelia-py는 entrypoints · domain · infrastructure의 3계층으로 그 경계를 긋고,
+    문서가 아니라 테스트로 경계를 강제한다. 이 장에서는 그 골격과, 골격을 받치는 설정·DB·Redis·예외·로그 인프라를 읽는다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>3계층 구조와 계층별 "알아도 되는 것 / 몰라야 하는 것"</li>
+      <li>스키마가 계층을 건너는 방식(RequestSchema → domain Schema ← ORM)</li>
+      <li>조립 루트(composition root)와 FastAPI <code>Depends</code>로 만든 수동 DI</li>
+      <li><code>create_app</code>·<code>lifespan</code>·미들웨어 순서, 기동 시 검증</li>
+      <li>pydantic-settings의 소스 우선순위(env &gt; SSM &gt; YAML &gt; .env)와 production 검증</li>
+      <li>async SQLAlchemy·Redis 풀 구성, 레포지토리의 트랜잭션 소유, 예외 → HTTP 매핑</li>
+      <li>AST로 계층 규칙을 강제하는 테스트, 테스트 전략 전반, gunicorn에서 proxy headers를 끈 이유</li>
+    </ul>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>왜 계층을 나누는가 — 짧은 역사</h2>
+  <p>
+    "프레임워크와 도메인 로직을 분리하라"는 조언은 오래됐다. Alistair Cockburn의 포트와 어댑터(헥사고날, 2005 무렵),
+    Jeffrey Palermo의 어니언 아키텍처, Robert C. Martin의 클린 아키텍처(2012)가 모두 같은 직관을 다른 그림으로 그렸다.
+    핵심은 <strong>의존성은 바깥에서 안쪽으로만 향한다</strong>는 것이다.
+  </p>
+  <p>
+    그러나 Python 백엔드에서 이 모델을 그대로 적용하면 인터페이스(포트)와 어댑터가 폭증해 코드보다 의식(ceremony)이 많아진다.
+    authelia-py가 따르는 <code>python-backend-architecture</code> 청사진은 실용적인 절충안이다. 엄격한 헥사고날 대신
+    <strong>피처 단위 3계층</strong>을 쓰고, 꼭 필요한 곳(예: 사용자 백엔드 파일/LDAP)에만 <code>Protocol</code>을 둔다.
+  </p>
+
+  <div class="timeline">
+    <div class="ev"><span class="when">2003 / 2010</span> · <span class="what">WSGI (PEP 333 → PEP 3333)</span>
+      <div class="desc">Python 웹 서버와 앱 사이의 동기 호출 규약. 요청 하나 = 스레드/프로세스 하나.</div></div>
+    <div class="ev"><span class="when">2011</span> · <span class="what">The Twelve-Factor App</span>
+      <div class="desc">Heroku 엔지니어들이 정리한 SaaS 운영 원칙. "설정은 환경 변수에", "프로세스는 무상태로", "백킹 서비스는 부착 리소스로" — authelia-py의 설정·세션 설계가 이 원칙을 따른다.</div></div>
+    <div class="ev"><span class="when">2016 ~ 2019</span> · <span class="what">ASGI</span>
+      <div class="desc">Django Channels에서 출발한 비동기 서버-앱 규약. WebSocket·장기 연결과 <code>async/await</code>를 일급으로 다룬다. Starlette·FastAPI(2018)가 그 위에 섰다.</div></div>
+    <div class="ev major"><span class="when">2021 / 2023</span> · <span class="what">SQLAlchemy 1.4 asyncio → 2.0</span>
+      <div class="desc">ORM에 <code>AsyncSession</code>이 들어오고 2.0에서 <code>select()</code> 중심 API로 통합됐다. authelia-py의 모든 레포지토리는 2.0 스타일이다.</div></div>
+    <div class="ev major"><span class="when">2023</span> · <span class="what">Pydantic v2 / pydantic-settings 분리</span>
+      <div class="desc">검증 코어가 Rust(pydantic-core)로 재작성되고, <code>BaseSettings</code>는 별도 패키지가 됐다. 사용자 정의 설정 소스(<code>settings_customise_sources</code>)가 SSM 소스 구현의 기반이다.</div></div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>3계층과 의존 방향</h2>
+
+  <figure>
+    <svg viewBox="0 0 860 420" role="img" aria-label="entrypoints, domain, infrastructure 3계층과 의존 방향">
+      <rect class="box-accent" x="20" y="20" width="820" height="100" rx="10"/>
+      <text class="t-b" x="40" y="48">entrypoints — 바깥 세계와의 접점</text>
+      <text class="t" x="40" y="74">api/v1 (JSON) · api/oidc · web (Jinja2) · cli (typer) · gunicorn_conf</text>
+      <text class="t-s" x="40" y="98">HTTP·폼·CLI 인자를 파싱하고, 서비스 호출 결과를 *ResponseSchema / HTML / 리다이렉트로 바꾼다.</text>
+
+      <rect class="box-green" x="20" y="160" width="820" height="120" rx="10"/>
+      <text class="t-b" x="40" y="188">domain/&lt;feature&gt; — 업무 규칙</text>
+      <rect class="box" x="40" y="205" width="230" height="58" rx="6"/><text class="t-b" x="56" y="228">services</text><text class="t-s" x="56" y="248">규칙·흐름. 스키마만 안다</text>
+      <rect class="box" x="300" y="205" width="230" height="58" rx="6"/><text class="t-b" x="316" y="228">repositories</text><text class="t-s" x="316" y="248">DB/Redis/LDAP/HTTP 접근, 트랜잭션</text>
+      <rect class="box" x="560" y="205" width="260" height="58" rx="6"/><text class="t-b" x="576" y="228">schemas · repositories/models</text><text class="t-s" x="576" y="248">pydantic 스키마 · ORM 모델</text>
+      <path class="ln" d="M270 234 H298" marker-end="url(#arrow)"/>
+
+      <rect class="box-amber" x="20" y="320" width="820" height="80" rx="10"/>
+      <text class="t-b" x="40" y="348">infrastructure — 공용 기술 기반</text>
+      <text class="t" x="40" y="374">config · database · redis · exceptions · crypto · log · i18n · templating · clock · orm_registry</text>
+
+      <path class="ln-accent" d="M430 120 V158" marker-end="url(#arrow-accent)"/>
+      <path class="ln-accent" d="M430 280 V318" marker-end="url(#arrow-accent)"/>
+      <path class="ln-accent dash" d="M800 120 Q850 220 800 318" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="742" y="226">직접 사용 OK</text>
+    </svg>
+    <figcaption>그림 2-1. 의존은 위에서 아래로만. domain은 fastapi/starlette/entrypoints를 import하지 않는다.</figcaption>
+  </figure>
+
+  <table>
+    <thead><tr><th>계층</th><th>알아도 되는 것</th><th>몰라야 하는 것</th><th>강제 수단</th></tr></thead>
+    <tbody>
+      <tr><td>entrypoints (일반)</td><td>FastAPI, 요청/응답 스키마, 서비스, 도메인 예외</td><td><code>sqlalchemy</code>, ORM 모델</td><td><code>test_endpoints_do_not_touch_the_database</code></td></tr>
+      <tr><td>조립 루트</td><td>위 + <code>sqlalchemy.ext.asyncio.AsyncSession</code>, Redis 클라이언트</td><td>ORM 모델, 쿼리 API</td><td><code>test_composition_roots_use_only_sqlalchemy_asyncio</code></td></tr>
+      <tr><td>domain/services</td><td>도메인 스키마, 레포지토리, infrastructure(config, exceptions, clock…)</td><td><code>sqlalchemy</code>, ORM 모델, FastAPI</td><td><code>test_services_see_only_schemas</code>, <code>test_domain_is_framework_free</code></td></tr>
+      <tr><td>domain/repositories</td><td>ORM 모델, <code>AsyncSession</code>, <code>SQLAlchemyError</code></td><td>FastAPI, entrypoints</td><td><code>test_domain_is_framework_free</code></td></tr>
+      <tr><td>ORM 모델</td><td>—</td><td>repositories 밖에서 import되면 안 됨</td><td><code>test_orm_models_stay_in_repositories</code></td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout tip">
+    <span class="callout-title">이 분리가 인증 서버에서 특히 값진 이유</span>
+    인증 판단 로직(규제, 세션 수준, 규칙 엔진)은 HTTP 없이 단위 테스트할 수 있어야 한다. 같은 <code>CredentialService</code>가
+    포털 로그인(<code>/login</code>), JSON API(<code>/api/v1/firstfactor</code>), forward-auth의 Basic 헤더(<code>auth_type="basic"</code>) 세 곳에서 재사용된다.
+    로직이 엔드포인트에 있었다면 세 군데에 서로 미묘하게 다른 규제 구현이 생겼을 것이고, 그 차이가 곧 우회 경로가 된다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>스키마가 계층을 건너는 방식</h2>
+  <p>
+    계층 사이를 오가는 데이터는 모두 pydantic 모델이며 이름으로 역할을 구분한다. 서비스는 ORM 객체를 절대 보지 않는다.
+    레포지토리가 ORM 행을 <code>model_validate</code>로 도메인 스키마로 바꿔 돌려준다(<code>ConfigDict(from_attributes=True)</code>).
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 260" role="img" aria-label="요청 스키마, 도메인 스키마, ORM 모델 변환 흐름">
+      <rect class="box-accent" x="20" y="40" width="180" height="70" rx="8"/>
+      <text class="t-b" x="34" y="66">*RequestSchema</text><text class="t-s" x="34" y="88">FirstFactorRequestSchema</text>
+      <rect class="box-green" x="250" y="40" width="160" height="70" rx="8"/>
+      <text class="t-b" x="264" y="66">Service</text><text class="t-s" x="264" y="88">FirstFactorService</text>
+      <rect class="box-green" x="460" y="40" width="160" height="70" rx="8"/>
+      <text class="t-b" x="474" y="66">Repository</text><text class="t-s" x="474" y="88">AuthenticationLogRepo</text>
+      <rect class="box-amber" x="670" y="40" width="170" height="70" rx="8"/>
+      <text class="t-b" x="684" y="66">ORM 모델</text><text class="t-s" x="684" y="88">AuthenticationLog</text>
+
+      <path class="ln-accent" d="M200 75 H248" marker-end="url(#arrow-accent)"/>
+      <path class="ln-accent" d="M410 75 H458" marker-end="url(#arrow-accent)"/>
+      <path class="ln-accent" d="M620 75 H668" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="204" y="66">필드</text>
+      <text class="t-s" x="414" y="66">Schema</text>
+      <text class="t-s" x="624" y="66">ORM</text>
+
+      <rect class="box-accent" x="20" y="170" width="180" height="60" rx="8"/>
+      <text class="t-b" x="34" y="196">*ResponseSchema</text><text class="t-s" x="34" y="216">RedirectResponseSchema</text>
+      <path class="ln-green" d="M330 110 V200 H202" marker-end="url(#arrow-green)"/>
+      <path class="ln-green" d="M755 110 V140 H545 V110" marker-end="url(#arrow-green)"/>
+      <text class="t-s" x="566" y="160">model_validate(row) → domain Schema</text>
+      <text class="t-s" x="220" y="190">UserSessionSchema 등 도메인 스키마</text>
+    </svg>
+    <figcaption>그림 2-2. 입력은 요청 스키마로 검증되어 들어오고, ORM은 레포지토리 안에서만 존재한다.</figcaption>
+  </figure>
+
+  <p>요청 스키마는 길이 상한을 반드시 가진다. 인증 서버에서 무제한 입력은 그 자체로 DoS 벡터다(예: 1MB짜리 비밀번호를 argon2에 넣게 만들기).</p>
+  <pre data-file="app/entrypoints/api/v1/schemas/requests.py"><code class="language-python">class FirstFactorRequestSchema(BaseModel):
+    username: str = Field(min_length=1, max_length=256)
+    password: str = Field(min_length=1, max_length=1024)
+    keep_me_logged_in: bool = False
+    target_url: str | None = Field(default=None, max_length=4096)
+    request_method: str | None = Field(default=None, max_length=10)</code></pre>
+
+  <p>도메인 스키마는 ORM 행에서 직접 만들 수 있게 <code>from_attributes</code>를 켠다.</p>
+  <pre data-file="app/domain/regulation/schemas/regulation.py"><code class="language-python">class AuthenticationAttemptSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    time: datetime
+    successful: bool
+    username: str
+    auth_type: str
+    remote_ip: str | None = None
+    request_uri: str | None = None
+    request_method: str | None = None</code></pre>
+
+  <!-- ===================================================================== -->
+  <h2>조립 루트와 의존성 주입</h2>
+  <p>
+    DI 컨테이너 라이브러리(dependency-injector 등)는 쓰지 않는다. 대신 <span class="chip file">app/entrypoints/api/dependencies.py</span> 한 파일이
+    "인프라 클라이언트 → 레포지토리 → 서비스"를 손으로 조립하고, FastAPI의 <code>Depends</code>가 요청마다 그 그래프를 풀어 준다.
+    모듈 docstring이 원칙을 요약한다:
+  </p>
+  <pre data-file="app/entrypoints/api/dependencies.py"><code class="language-python">"""FastAPI composition root: infrastructure clients → repositories → services.
+
+Only this module (and ``main.py`` / CLI entrypoints) touches DB sessions and Redis
+clients. Endpoints receive services through the ``*ServiceDep`` aliases.
+"""
+DBSession = Annotated[AsyncSession, Depends(get_db_session)]
+RedisClient = Annotated[Redis, Depends(get_redis)]
+
+def get_regulation_service(session: DBSession) -&gt; RegulationService:
+    return RegulationService(
+        AuthenticationLogRepository(session),
+        settings.regulation,
+        BanRepository(session),
+    )
+
+RegulationServiceDep = Annotated[RegulationService, Depends(get_regulation_service)]
+
+def get_credential_service(
+    users: UserServiceDep, regulation: RegulationServiceDep
+) -&gt; CredentialService:
+    return CredentialService(users, regulation)
+
+def get_first_factor_service(
+    credentials: CredentialServiceDep, sessions: SessionServiceDep
+) -&gt; FirstFactorService:
+    return FirstFactorService(credentials, sessions)</code></pre>
+
+  <p>로그인 엔드포인트 하나가 요구하는 의존성 그래프를 펼치면 다음과 같다.</p>
+  <figure>
+    <pre class="mermaid">
+flowchart TB
+  EP["POST /api/v1/firstfactor"]
+  FFS["FirstFactorService"]
+  CS["CredentialService"]
+  SS["SessionService"]
+  US["UserService"]
+  RS["RegulationService"]
+  UB["UserBackend - File 또는 LDAP"]
+  PP["PasswordPolicyService"]
+  ALR["AuthenticationLogRepository"]
+  BR["BanRepository"]
+  SR["SessionRepository"]
+  COOKIE["SessionCookie - Host로 고른 쿠키 도메인"]
+  DB[("AsyncSession - 요청당 1개")]
+  RD[("Redis 클라이언트 - 공유 풀")]
+  EP --&gt; FFS
+  FFS --&gt; CS
+  FFS --&gt; SS
+  CS --&gt; US
+  CS --&gt; RS
+  US --&gt; UB
+  US --&gt; PP
+  RS --&gt; ALR
+  RS --&gt; BR
+  ALR --&gt; DB
+  BR --&gt; DB
+  SS --&gt; SR
+  SS --&gt; COOKIE
+  SR --&gt; RD
+    </pre>
+    <figcaption>그림 2-3. FastAPI는 같은 요청 안에서 같은 의존성(예: AsyncSession)을 한 번만 만들고 공유한다(dependency cache).</figcaption>
+  </figure>
+
+  <div class="callout note">
+    <span class="callout-title">요청 단위 vs 프로세스 단위</span>
+    <code>AsyncSession</code>과 서비스 객체는 요청마다 새로 만든다. 반면 설정에서 파생된 무거운 객체는 <code>@lru_cache(maxsize=1)</code>로 프로세스 단위 싱글턴이다:
+    <code>get_cookie_resolver()</code>, <code>get_authorizer()</code>(접근 규칙 컴파일 결과), <code>_trusted_proxy_networks()</code>.
+    정규식·네트워크 목록을 요청마다 다시 파싱하지 않기 위해서다. 테스트에서 설정을 바꿀 땐 <code>cache_clear()</code>가 필요하다는 점도 기억해 두자.
+  </div>
+
+  <h3>인증 수준을 의존성으로 표현하기</h3>
+  <p>
+    이 코드베이스의 우아한 부분 중 하나는 "이 엔드포인트는 1FA 이상 / 2FA 이상 / 세션 상승 필요"를 <code>Annotated</code> 타입 별칭으로 표현한 것이다.
+    엔드포인트 시그니처만 봐도 보안 요구 수준이 보이고, 빠뜨리면 타입이 달라 바로 드러난다.
+  </p>
+  <pre data-file="app/entrypoints/api/dependencies.py"><code class="language-python">def require_one_factor(session: CurrentSession) -&gt; UserSessionSchema:
+    if session.level &lt; AuthenticationLevel.ONE_FACTOR:
+        raise UnauthorizedError
+    return session
+
+OneFactorSession = Annotated[UserSessionSchema, Depends(require_one_factor)]
+TwoFactorSession = Annotated[UserSessionSchema, Depends(require_two_factor)]
+
+def require_elevated(
+    session: OneFactorSession, elevation: ElevationServiceDep
+) -&gt; UserSessionSchema:
+    elevation.require(session)
+    return session
+
+ElevatedSession = Annotated[UserSessionSchema, Depends(require_elevated)]</code></pre>
+
+  <figure>
+    <svg viewBox="0 0 860 170" role="img" aria-label="세션 의존성 체인">
+      <rect class="box" x="20" y="50" width="170" height="60" rx="8"/><text class="t-b" x="36" y="76">CurrentSession</text><text class="t-s" x="36" y="96">없으면 익명 세션</text>
+      <rect class="box-green" x="240" y="50" width="170" height="60" rx="8"/><text class="t-b" x="256" y="76">OneFactorSession</text><text class="t-s" x="256" y="96">level ≥ 1, 아니면 401</text>
+      <rect class="box-green" x="460" y="10" width="170" height="60" rx="8"/><text class="t-b" x="476" y="36">TwoFactorSession</text><text class="t-s" x="476" y="56">level ≥ 2, 아니면 401</text>
+      <rect class="box-amber" x="460" y="100" width="170" height="60" rx="8"/><text class="t-b" x="476" y="126">ElevatedSession</text><text class="t-s" x="476" y="146">이메일 OTC 상승, 아니면 403</text>
+      <path class="ln" d="M190 80 H238" marker-end="url(#arrow)"/>
+      <path class="ln" d="M190 70 Q215 40 458 40" marker-end="url(#arrow)"/>
+      <path class="ln" d="M410 90 L458 125" marker-end="url(#arrow)"/>
+      <text class="t-s" x="660" y="40">예: OIDC 동의, 일부 조회</text>
+      <text class="t-s" x="660" y="130">예: 2FA 장치 등록·삭제,</text>
+      <text class="t-s" x="660" y="148">비밀번호 변경</text>
+    </svg>
+    <figcaption>그림 2-4. 인증 수준 요구를 의존성 체인으로. 하위 의존성이 실패하면 상위는 실행되지 않는다.</figcaption>
+  </figure>
+
+  <p>
+    <code>CurrentSession</code>을 만드는 <code>load_active_session</code>은 단순 조회가 아니다. 세션을 읽고, <code>refresh_interval</code>이 지났으면
+    사용자 백엔드에서 정보를 다시 읽어(그룹 변경·계정 비활성 반영) 사라진 사용자면 익명으로 떨어뜨리고, 활동 시각을 갱신한다.
+    "세션이 살아 있는 동안 퇴사 처리된 사용자"를 최대 <code>refresh_interval</code>(기본 5분) 안에 걸러내는 장치다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>앱 조립: create_app과 lifespan</h2>
+  <pre data-file="app/main.py"><code class="language-python">@asynccontextmanager
+async def lifespan(app: FastAPI) -&gt; AsyncGenerator[None]:
+    await verify_storage_encryption_key()
+    if not settings.notifier.disable_startup_check:
+        try:
+            await build_notifier().check()
+        except Exception:
+            # A broken notifier only affects password reset / elevation; keep serving.
+            logger.error("notifier startup check failed", exc_info=True)
+    try:
+        yield
+    finally:
+        await engine.dispose()
+        await redis_pool.aclose()
+
+
+def create_app() -&gt; FastAPI:
+    configure_logging(settings.log)
+    log_config_sources()
+    _init_sentry()
+    # ...
+    app = FastAPI(
+        title="authelia-py",
+        lifespan=lifespan,
+        docs_url="/api/docs" if settings.app_env != "production" else None,
+        openapi_url="/api/openapi.json" if settings.app_env != "production" else None,
+        redoc_url=None,
+    )
+    register_exception_handlers(app)
+    app.add_middleware(JSONOnlyMiddleware)
+    app.add_middleware(RateLimitMiddleware)
+    app.add_middleware(LocaleMiddleware)  # outermost: every handler sees the locale
+    app.include_router(health_router)
+    app.include_router(v1_router, prefix="/api/v1")
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    # HTML portal last: API routes keep priority.
+    app.include_router(oidc_router)
+    app.include_router(web_router)
+    return app</code></pre>
+
+  <h3>기동 시 검증: 무엇은 죽이고 무엇은 살리는가</h3>
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant G as gunicorn 워커
+  participant M as app.main
+  participant C as config.Settings
+  participant E as EncryptionService
+  participant D as MySQL
+  participant N as Notifier
+  G-&gt;&gt;M: import app.main
+  M-&gt;&gt;C: Settings() - env, SSM, YAML, .env 병합 및 검증
+  Note over C: 검증 실패 시 import 단계에서 예외, 워커 기동 실패
+  M-&gt;&gt;M: create_app - 로깅, 설정 출처 로그, Sentry, 라우터
+  G-&gt;&gt;M: lifespan 시작
+  M-&gt;&gt;E: verify_storage_encryption_key
+  E-&gt;&gt;D: encryption_checks 검증값 복호화
+  alt 키 불일치
+    E--&gt;&gt;M: EncryptionKeyMismatchError
+    M--&gt;&gt;G: 기동 거부 (critical 로그)
+  else DB 접속 불가 또는 미마이그레이션
+    E--&gt;&gt;M: StorageError
+    M-&gt;&gt;M: error 로그만 남기고 계속 - 헬스체크가 503
+  end
+  M-&gt;&gt;N: notifier.check (SMTP 연결 등)
+  Note over N: 실패해도 계속 - 재설정·상승 메일만 영향
+  M--&gt;&gt;G: ready
+    </pre>
+    <figcaption>그림 2-5. "잘못된 키로 기동"은 데이터 손상으로 이어지므로 거부하고, "잠깐의 DB 장애"는 헬스체크에 맡긴다.</figcaption>
+  </figure>
+  <p>
+    이 구분은 의도적이다. 잘못된 <code>STORAGE_ENCRYPTION_KEY</code>로 기동하면 TOTP 비밀을 읽지 못해 모든 사용자의 2FA가 깨지고,
+    그 상태에서 새 비밀을 새 키로 쓰면 키가 섞인 DB가 된다. 반면 DB가 잠시 안 붙는 것은 일시적 상황이라 프로세스를 죽이면 재시작 루프만 돈다.
+    이 키 검증의 상세는 11장에서 다룬다.
+  </p>
+
+  <h3>미들웨어 순서</h3>
+  <p>
+    Starlette의 <code>add_middleware</code>는 나중에 추가한 것이 바깥쪽이 된다. 그래서 코드 순서와 실행 순서가 반대다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 260" role="img" aria-label="미들웨어 양파 구조">
+      <rect class="box-violet" x="20" y="20" width="820" height="220" rx="14"/>
+      <text class="t-b" x="40" y="46">LocaleMiddleware (가장 바깥)</text>
+      <text class="t-s" x="320" y="46">쿠키 authelia_lang → Accept-Language로 언어 결정. 429 응답 문구도 번역되려면 바깥이어야 한다.</text>
+      <rect class="box-red" x="60" y="62" width="740" height="160" rx="12"/>
+      <text class="t-b" x="80" y="88">RateLimitMiddleware</text>
+      <text class="t-s" x="300" y="88">순수 ASGI. 라우팅 전에 경로→버킷 매핑, Redis 고정 창, 초과 시 429</text>
+      <rect class="box-amber" x="100" y="104" width="660" height="100" rx="10"/>
+      <text class="t-b" x="120" y="130">JSONOnlyMiddleware</text>
+      <text class="t-s" x="300" y="130">/api/v1 상태 변경 요청은 Content-Type: application/json 필수(415)</text>
+      <rect class="box" x="140" y="146" width="580" height="44" rx="8"/>
+      <text class="t-b" x="160" y="174">ExceptionMiddleware → 라우터 (health → /api/v1 → /static → oidc → web)</text>
+    </svg>
+    <figcaption>그림 2-6. 요청은 바깥에서 안으로, 응답은 안에서 바깥으로. JSON 강제(CSRF 방어선)는 5장에서 다룬다.</figcaption>
+  </figure>
+  <p>
+    라우터 순서도 의미가 있다. HTML 포털(<code>web_router</code>)의 <code>/</code>나 포괄적인 경로가 API를 가리지 않도록 가장 마지막에 넣는다.
+    또 production에서는 Swagger(<code>/api/docs</code>)와 OpenAPI 스키마를 끈다. 인증 서버의 내부 API 표면을 공개적으로 문서화할 이유가 없다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>설정: 하나의 진실 공급원</h2>
+  <p>
+    <span class="chip file">app/infrastructure/config.py</span>는 이 저장소에서 가장 큰 파일(약 1,170줄)이다. 모든 설정 가능한 값이 이 한 곳에 pydantic 모델로 선언되어 있고,
+    모듈 끝의 <code>settings = Settings()</code>가 import 시점에 모든 소스를 읽고 검증한다.
+  </p>
+
+  <h3>소스 우선순위</h3>
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="설정 소스 우선순위">
+      <text class="t-accent" x="20" y="26">먼저 값이 있는 소스가 이긴다 (위가 우선)</text>
+      <rect class="box-accent" x="20" y="40" width="300" height="38" rx="6"/><text class="t-b" x="36" y="64">① init kwargs</text>
+      <text class="t-s" x="340" y="64">테스트에서 Settings(...)로 직접 줄 때</text>
+      <rect class="box-accent" x="20" y="86" width="300" height="38" rx="6"/><text class="t-b" x="36" y="110">② 환경 변수</text>
+      <text class="t-s" x="340" y="110">MYSQL_URL, SESSION__INACTIVITY=10m (중첩은 __)</text>
+      <rect class="box-violet" x="20" y="132" width="300" height="38" rx="6"/><text class="t-b" x="36" y="156">③ AWS SSM Parameter Store</text>
+      <text class="t-s" x="340" y="156">SSM_PARAMETER_PATH 하위 SecureString (boto3 있을 때만)</text>
+      <rect class="box-green" x="20" y="178" width="300" height="38" rx="6"/><text class="t-b" x="36" y="202">④ YAML (CONFIG_FILE)</text>
+      <text class="t-s" x="340" y="202">기능 설정: access_control, session.cookies, OIDC 클라이언트…</text>
+      <rect class="box" x="20" y="224" width="300" height="38" rx="6"/><text class="t-b" x="36" y="248">⑤ .env 파일</text>
+      <text class="t-s" x="340" y="248">로컬 개발 편의</text>
+      <rect class="box" x="20" y="270" width="300" height="38" rx="6"/><text class="t-b" x="36" y="294">⑥ secrets dir / 기본값</text>
+      <text class="t-s" x="340" y="294">필드 선언의 default</text>
+      <path class="ln-accent" d="M830 50 V300" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="740" y="320">우선순위 낮아짐</text>
+    </svg>
+    <figcaption>그림 2-7. <code>settings_customise_sources</code>가 반환하는 튜플 순서가 곧 우선순위다.</figcaption>
+  </figure>
+
+  <pre data-file="app/infrastructure/config.py"><code class="language-python">@classmethod
+def settings_customise_sources(
+    cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings,
+) -&gt; tuple[PydanticBaseSettingsSource, ...]:
+    env_file = getattr(dotenv_settings, "env_file", None)
+    sources = (
+        init_settings,
+        env_settings,
+        SsmParameterStoreSource(settings_cls, env_file=env_file),
+        YamlConfigSettingsSource(settings_cls, yaml_file=config_file_path()),
+        dotenv_settings,
+        file_secret_settings,
+    )
+    _capture_field_sources(settings_cls, sources)
+    return sources</code></pre>
+
+  <p>설계 포인트 몇 가지:</p>
+  <ul>
+    <li><strong>인프라 값은 평평하게, 기능 값은 중첩으로.</strong> <code>MYSQL_URL</code>, <code>REDIS_URL</code>, <code>STORAGE_ENCRYPTION_KEY</code>, <code>OIDC_HMAC_SECRET</code>은
+      최상위 필드라 환경 변수·SSM 하나로 환경별 주입이 쉽다. 접근 규칙·쿠키·OIDC 클라이언트는 구조가 깊어 YAML이 자연스럽다.</li>
+    <li><strong>SSM 소스는 <code>EnvSettingsSource</code>를 상속</strong>해 "환경 변수처럼 보이는 키-값 묶음"으로 SSM 파라미터를 끼워 넣는다. 파라미터 이름의 마지막 경로 조각이 필드명이 된다.
+      boto3가 없거나 권한이 없으면 조용히 건너뛰고(경고 로그), 파일·기본값으로 폴백한다.</li>
+    <li><strong>설정 출처 로그.</strong> <code>_capture_field_sources</code>가 필드마다 어느 소스에서 왔는지 기록했다가, 로깅이 설정된 후 <code>log_config_sources()</code>가
+      <code>[config] mysql_url ← SsmParameterStoreSource</code>처럼 출력한다. 값이 아니라 출처만 찍어 비밀이 로그에 남지 않는다. "왜 운영에서 이 값이지?" 디버깅에 결정적이다.</li>
+    <li><strong><code>extra="forbid"</code> 섹션.</strong> 모든 하위 섹션은 <code>_Section</code>(<code>extra="forbid"</code>)을 상속한다. YAML 오타(<code>inactivty:</code>)가 조용히 무시되는 대신 기동 실패가 된다. 보안 설정에서 오타 무시는 곧 보안 구멍이다.</li>
+  </ul>
+
+  <h3>기간(Duration) 파싱</h3>
+  <p>
+    Authelia 사용자에게 익숙한 <code>1h30m</code>, <code>5 minutes</code>, <code>2d</code>, <code>1M</code>(월) 표기를 받기 위해 <code>BeforeValidator</code>로 파서를 붙인 타입 별칭을 쓴다.
+    대문자 <code>M</code>(월)과 소문자 <code>m</code>(분)을 구분하기 위해 소문자화 전에 <code>M</code>을 <code>mo</code>로 바꾸는 디테일에 주목하자.
+  </p>
+  <pre data-file="app/infrastructure/config.py"><code class="language-python">def parse_duration(value: Any) -&gt; Any:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return timedelta(seconds=value)
+    # ...
+    # Authelia uses a capital "M" for months; normalise it before lower-casing.
+    text = re.sub(r"(\d)\s*M\b", r"\1mo", value.strip()).lower()
+    if text.isdigit():
+        return timedelta(seconds=int(text))
+    if text.startswith("p"):  # ISO-8601 → let pydantic handle it
+        return value
+    # ...
+
+type Duration = Annotated[timedelta, BeforeValidator(parse_duration)]</code></pre>
+
+  <h3>교차 필드 검증과 production 가드</h3>
+  <p>
+    개별 필드 검증만으로는 "OIDC를 켰으면 HMAC 비밀이 있어야 한다" 같은 규칙을 표현할 수 없다. <code>Settings._validate_cross_fields</code>(<code>model_validator(mode="after")</code>)가 이것을 맡는다.
+  </p>
+  <table>
+    <thead><tr><th>조건</th><th>검증</th><th>왜</th></tr></thead>
+    <tbody>
+      <tr><td>항상</td><td><code>storage_encryption_key</code> ≥ 20자, <code>oidc_hmac_secret</code> ≥ 32자(OIDC 사용 시)</td><td>짧은 키는 사실상 비밀이 아니다</td></tr>
+      <tr><td>항상</td><td>접근 규칙의 <code>networks</code>가 이름 있는 네트워크이거나 유효한 CIDR</td><td>오타 난 네트워크 이름이 "아무것도 매칭 안 함"으로 무시되면 규칙이 의도와 다르게 동작</td></tr>
+      <tr><td><code>APP_ENV=production</code></td><td><code>STORAGE_ENCRYPTION_KEY</code>, <code>session.cookies</code>, (OIDC면) <code>OIDC_HMAC_SECRET</code>·<code>jwks</code> 필수</td><td>개발 기본값으로 운영 기동 방지</td></tr>
+      <tr><td><code>APP_ENV=production</code></td><td>포털 URL은 <code>https://</code>, <code>redis_url</code>이 <code>memory://</code> 금지</td><td>평문 쿠키 전송·프로세스 로컬 세션 방지</td></tr>
+      <tr><td>Redis</td><td>Sentinel 노드·마스터 이름은 함께, <code>redis_tls_*</code>는 <code>rediss://</code>일 때만, 인증서·키는 쌍으로</td><td>반쯤 설정된 TLS가 평문으로 폴백하는 사고 방지</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout tip">
+    <span class="callout-title">설정 확인 명령</span>
+    <code>uv run authelia-py validate-config</code>는 실제 기동 없이 같은 검증을 돌리고, OIDC 키별 서명/공개 역할까지 보여 준다. CI에서 설정 PR마다 돌리기 좋다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>데이터베이스: async SQLAlchemy와 트랜잭션 소유권</h2>
+  <pre data-file="app/infrastructure/database.py"><code class="language-python">def _engine_options(url: str) -&gt; dict:
+    options: dict = {
+        "pool_pre_ping": True,
+        # Retire pooled connections before MySQL's `wait_timeout` closes them.
+        "pool_recycle": 3600,
+        "echo": settings.sqlalchemy_echo,
+        # Never log bound values (password hashes, token signatures …).
+        "hide_parameters": True,
+    }
+    if not url.startswith("sqlite"):
+        options["pool_size"] = settings.db_pool_size
+        options["max_overflow"] = settings.db_max_overflow
+    return options
+
+engine = create_async_engine(settings.mysql_url, **_engine_options(settings.mysql_url))
+AsyncSessionFactory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+async def get_db_session() -&gt; AsyncGenerator[AsyncSession]:
+    """FastAPI dependency: one session per request."""
+    async with AsyncSessionFactory() as session:
+        yield session
+
+# BIGINT primary keys on MySQL; SQLite only auto-increments INTEGER PRIMARY KEY.
+BigIntPK = BigInteger().with_variant(Integer(), "sqlite")</code></pre>
+
+  <ul>
+    <li><code>hide_parameters=True</code>: SQL 에러 메시지에 바인딩 값이 실리지 않는다. 인증 서버의 바인딩 값은 해시·토큰 digest다.</li>
+    <li><code>pool_pre_ping</code> + <code>pool_recycle=3600</code>: MySQL <code>wait_timeout</code>으로 끊긴 커넥션을 요청 중에 만나지 않게 한다.</li>
+    <li><code>expire_on_commit=False</code>: async에서는 커밋 후 속성 접근이 암묵적 I/O(lazy load)를 일으키면 <code>MissingGreenlet</code> 오류가 난다. 커밋 후에도 객체를 읽을 수 있게 만료를 끈다.</li>
+  </ul>
+
+  <h3>레포지토리가 트랜잭션을 소유한다</h3>
+  <p>
+    흔한 패턴(Unit of Work를 서비스나 미들웨어가 감싸는 방식)과 달리, 여기서는 레포지토리 메서드가 직접 <code>commit</code>/<code>rollback</code>하고
+    <code>SQLAlchemyError</code>를 도메인 예외 <code>StorageError</code>로 변환한다. 그래서 서비스와 엔드포인트는 <code>AsyncSession</code>도 <code>SQLAlchemyError</code>도 모른다.
+  </p>
+  <pre data-file="app/domain/regulation/repositories/authentication_log_repository.py"><code class="language-python">async def append(self, attempt: AuthenticationAttemptSchema, banned: bool = False) -&gt; None:
+    self._session.add(AuthenticationLog(**attempt.model_dump(), banned=banned))
+    try:
+        await self._session.commit()
+    except SQLAlchemyError as exc:
+        await self._session.rollback()
+        raise StorageError(str(exc)) from exc</code></pre>
+
+  <div class="compare">
+    <div class="good">
+      <h4>이 방식의 장점</h4>
+      <p>트랜잭션 경계가 코드에 명시적으로 보인다. 인증 로그처럼 "요청이 실패해도 기록은 남아야 하는" 쓰기가 다른 작업의 롤백에 휩쓸리지 않는다.
+      서비스 테스트에서 DB 예외 종류를 흉내 낼 필요가 없다.</p>
+    </div>
+    <div class="bad">
+      <h4>트레이드오프</h4>
+      <p>여러 레포지토리에 걸친 원자적 쓰기가 필요하면 한 레포지토리 메서드 안에 묶어야 한다(예: OIDC 토큰 회전). 서비스가 "이 두 쓰기를 한 트랜잭션으로"라고 선언할 수 없다는 점은 의식적으로 받아들인 제약이다.</p>
+    </div>
+  </div>
+
+  <h3>시각(clock)과 시간대</h3>
+  <p>
+    DB에는 항상 <strong>naive UTC</strong>를 넣는다(<code>clock.utcnow()</code>). <code>server_default=func.now()</code>만 쓰면 MySQL 서버의 시간대(예: KST)를 따라가므로,
+    모델은 <code>default=utcnow</code>(갱신은 <code>onupdate=utcnow</code>)를 함께 둔다. MySQL DATETIME은 초 단위로 반올림해 저장하므로 "이 시각 이후" 비교는 같은 초를 배제하는 <code>&gt;</code>로 쓴다 —
+    3장의 규제 리셋 쿼리에서 실제로 이 규칙을 볼 수 있다.
+  </p>
+  <pre data-file="app/infrastructure/clock.py"><code class="language-python">def utcnow() -&gt; datetime:
+    """Naive UTC "now" — the representation stored in DATETIME columns."""
+    return datetime.now(UTC).replace(tzinfo=None)</code></pre>
+
+  <h3>ORM 모델 자동 등록</h3>
+  <p>
+    Alembic autogenerate와 테스트의 <code>create_all</code>은 <code>Base.metadata</code>에 모든 모델이 등록되어 있어야 동작한다.
+    <span class="chip file">app/infrastructure/orm_registry.py</span>는 <code>domain/*/repositories/models/*.py</code>를 <code>pkgutil</code>로 훑어 import한다. 새 피처는 모델 파일만 추가하면 된다(Alembic 리비전은 필수).
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>Redis: 단일·TLS·Sentinel·memory</h2>
+  <p>
+    Redis는 세션, WebAuthn 챌린지, 요청 수 카운터를 담는다. <span class="chip file">app/infrastructure/redis.py</span>의 <code>build_pool</code>은 URL과 설정으로 네 가지 풀 중 하나를 만든다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 230" role="img" aria-label="Redis 풀 선택 분기">
+      <rect class="box" x="20" y="90" width="160" height="50" rx="8"/><text class="t-b" x="36" y="120">build_pool()</text>
+      <rect class="box-amber" x="250" y="10" width="270" height="44" rx="6"/><text class="t" x="264" y="37">memory:// → fakeredis 풀 (개발)</text>
+      <rect class="box-green" x="250" y="66" width="270" height="44" rx="6"/><text class="t" x="264" y="93">sentinel_nodes → SentinelConnectionPool</text>
+      <rect class="box-green" x="250" y="122" width="270" height="44" rx="6"/><text class="t" x="264" y="149">rediss:// → TLS 풀 (CA, mTLS)</text>
+      <rect class="box-green" x="250" y="178" width="270" height="44" rx="6"/><text class="t" x="264" y="205">redis:// · unix:// → 단일 서버</text>
+      <path class="ln" d="M180 108 L248 32" marker-end="url(#arrow)"/>
+      <path class="ln" d="M180 112 L248 88" marker-end="url(#arrow)"/>
+      <path class="ln" d="M180 118 L248 144" marker-end="url(#arrow)"/>
+      <path class="ln" d="M180 122 L248 200" marker-end="url(#arrow)"/>
+      <text class="t-s" x="550" y="80">공통: decode_responses, max_connections,</text>
+      <text class="t-s" x="550" y="98">health_check_interval=30s,</text>
+      <text class="t-s" x="550" y="116">socket_connect_timeout / socket_timeout</text>
+      <text class="t-s" x="550" y="150">Sentinel+TLS면 Sentinel 노드 연결에도 TLS</text>
+    </svg>
+    <figcaption>그림 2-8. 분기 순서가 곧 우선순위다. memory가 가장 먼저 걸러진다.</figcaption>
+  </figure>
+  <pre data-file="app/infrastructure/redis.py"><code class="language-python">def _socket_kwargs(config: Settings) -&gt; dict[str, Any]:
+    # redis-py defaults to no timeout: a hung (not dead) Redis would block requests
+    # forever and fill the pool. Bound every call.
+    return {
+        "socket_connect_timeout": config.redis_connect_timeout,
+        "socket_timeout": config.redis_socket_timeout,
+    }</code></pre>
+  <p>
+    이 주석은 운영에서 배운 교훈이다. "죽은" Redis는 연결 거부로 빨리 실패하지만, "멈춘" Redis(네트워크 블랙홀, GC 정지)는 타임아웃이 없으면 요청을 영원히 붙잡고 풀을 고갈시킨다.
+    <code>health_check_interval</code>은 Sentinel 페일오버로 강등된 마스터에 붙어 있는 유휴 커넥션을 재사용 전에 PING으로 걸러낸다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>예외 계층과 HTTP 매핑</h2>
+  <p>
+    도메인과 인프라 코드는 HTTP를 모른 채 평범한 예외를 던지고, <code>register_exception_handlers</code>가 <code>/api/v1</code> 표면에서 이를 JSON 응답으로 바꾼다.
+    forward-auth·OAuth·HTML 페이지처럼 자체 응답 규격이 있는 곳은 엔드포인트에서 직접 잡아 변환한다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="예외 클래스 계층과 상태 코드">
+      <rect class="box-accent" x="330" y="10" width="200" height="40" rx="6"/><text class="t-b" x="370" y="36">AutheliaError</text>
+      <path class="ln" d="M430 50 V70"/>
+      <path class="ln" d="M80 70 H780"/>
+      <path class="ln" d="M80 70 V90"/><path class="ln" d="M230 70 V90"/><path class="ln" d="M380 70 V90"/><path class="ln" d="M530 70 V90"/><path class="ln" d="M680 70 V90"/><path class="ln" d="M780 70 V90"/>
+      <rect class="box" x="10" y="90" width="140" height="40" rx="6"/><text class="t-s" x="22" y="115">NotFoundError</text>
+      <rect class="box" x="160" y="90" width="140" height="40" rx="6"/><text class="t-s" x="172" y="115">ConflictError</text>
+      <rect class="box" x="310" y="90" width="140" height="40" rx="6"/><text class="t-s" x="322" y="115">ValidationError</text>
+      <rect class="box" x="460" y="90" width="140" height="40" rx="6"/><text class="t-s" x="472" y="115">UnauthorizedError</text>
+      <rect class="box" x="610" y="90" width="140" height="40" rx="6"/><text class="t-s" x="622" y="115">ForbiddenError</text>
+      <rect class="box-green" x="760" y="90" width="90" height="40" rx="6"/><text class="t-s" x="768" y="108">AuthN</text><text class="t-s" x="768" y="124">Failed</text>
+      <text class="t-m" x="64" y="152">404</text><text class="t-m" x="214" y="152">409</text><text class="t-m" x="364" y="152">400</text><text class="t-m" x="514" y="152">401</text><text class="t-m" x="664" y="152">403</text><text class="t-m" x="790" y="152">401</text>
+      <path class="ln" d="M680 130 V170"/>
+      <rect class="box" x="600" y="170" width="160" height="34" rx="6"/><text class="t-s" x="610" y="192">ElevationRequiredError</text>
+      <text class="t-m" x="664" y="222">403</text>
+      <rect class="box-red" x="10" y="230" width="160" height="40" rx="6"/><text class="t-s" x="22" y="255">StorageError</text><text class="t-m" x="180" y="255">503 (fail-closed)</text>
+      <rect class="box" x="300" y="230" width="190" height="40" rx="6"/><text class="t-s" x="312" y="255">ServiceUnavailableError</text><text class="t-m" x="500" y="255">503</text>
+      <rect class="box" x="560" y="230" width="190" height="40" rx="6"/><text class="t-s" x="572" y="255">ExternalServiceError</text><text class="t-m" x="760" y="255">502</text>
+      <text class="t-s" x="10" y="290">(아래 줄도 AutheliaError의 하위 클래스. AuthenticationFailedError의 reason은 로그에만 남는다.)</text>
+    </svg>
+    <figcaption>그림 2-9. 예외 클래스 → 상태 코드. 422(요청 검증)는 입력값을 되돌려주지 않도록 별도 처리한다.</figcaption>
+  </figure>
+
+  <p>세 가지 디테일이 보안에 직접 관련된다.</p>
+  <ol>
+    <li><strong>인증 실패 사유는 응답에 없다.</strong> <code>AuthenticationFailedError(reason)</code>의 <code>reason</code>(미존재/불일치/차단/비활성)은 로그로만 가고, 응답은 항상 같은 일반 메시지다. 사용자 열거(enumeration) 방지다(3장).</li>
+    <li><strong>StorageError는 원인 로그도 조심한다.</strong> <code>str(StatementError)</code>는 SQL 문을 포함하므로 드라이버 원본 오류(<code>cause.orig</code>)만 남긴다.</li>
+    <li><strong>422는 입력을 에코하지 않는다.</strong> FastAPI 기본 422 응답은 실패한 입력값을 <code>input</code> 필드로 돌려준다 — 비밀번호 포함. 이를 <code>loc/msg/type</code>만 남기도록 재정의했다.</li>
+  </ol>
+  <pre data-file="app/infrastructure/exceptions.py"><code class="language-python">@app.exception_handler(RequestValidationError)
+async def _request_validation(request: Request, exc: RequestValidationError) -&gt; JSONResponse:
+    # FastAPI's default 422 echoes the input back — passwords included. Strip it.
+    errors = [
+        {"loc": list(err.get("loc", ())), "msg": err.get("msg", ""), "type": err.get("type")}
+        for err in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": errors})</code></pre>
+
+  <p>
+    메시지는 <code>N_("...")</code>로 표시된 영어 gettext id다. <code>str(exc)</code>는 로그용 영어로 남고, 응답 시점에 <code>exc.localized()</code>가 요청 로캘로 번역한다.
+    로그 언어와 사용자 언어를 분리하는 깔끔한 방법이다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>로깅</h2>
+  <p>
+    <span class="chip file">app/infrastructure/log.py</span>는 text/JSON 포맷, stdout/파일 출력을 지원하고, uvicorn·gunicorn 로거를 루트 핸들러로 합쳐 모든 줄이 같은 포맷이 되게 한다(JSON 로그 파이프라인에서 중요).
+    파일은 <code>WatchedFileHandler</code>라 logrotate가 파일을 옮기면 재시작 없이 새 파일을 연다.
+  </p>
+  <p>
+    가장 중요한 것은 접근 로그 마스킹이다. 비밀번호 재설정 링크의 <code>token</code>, OAuth <code>code</code>, <code>client_secret</code> 등이 쿼리 문자열로 들어오는 경우가 있고,
+    접근 로그는 보통 보안 등급이 낮은 시스템(로그 수집기)으로 흘러간다.
+  </p>
+  <pre data-file="app/infrastructure/log.py"><code class="language-python">_SENSITIVE_QUERY = re.compile(
+    r"([?&amp;](?:token|id|code|access_token|refresh_token|id_token|client_secret"
+    r"|client_assertion|request_uri|password)=)[^&amp;\s\"]*",
+    re.IGNORECASE,
+)
+
+class RedactQueryFilter(logging.Filter):
+    """Replaces credential-bearing query values in access log lines."""
+    def filter(self, record: logging.LogRecord) -&gt; bool:
+        message = record.getMessage()
+        redacted = _SENSITIVE_QUERY.sub(r"\1[REDACTED]", message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        return True</code></pre>
+  <div class="callout warn">
+    <span class="callout-title">새 엔드포인트를 만들 때</span>
+    자격 증명을 쿼리로 받는 엔드포인트를 추가하면 <code>_SENSITIVE_QUERY</code>에 파라미터 이름을 반드시 추가한다(CLAUDE.md 규약). 이 필터는 허용 목록이 아니라 차단 목록이라 빠뜨리면 그대로 새어 나간다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>계층 규칙을 테스트로 강제하기</h2>
+  <p>
+    아키텍처 문서는 시간이 지나면 거짓말이 된다. <span class="chip file">tests/test_architecture.py</span>는 모든 소스 파일을 <code>ast.parse</code>하여 import 문을 모으고,
+    금지된 의존을 찾으면 실패한다. 실행 없이 정적으로 검사하므로 빠르고, 조건부 import나 지연 import도 잡는다.
+  </p>
+  <pre data-file="tests/test_architecture.py"><code class="language-python">def imported(path: Path) -&gt; set[str]:
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            names |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names |= {node.module, *(f"{node.module}.{a.name}" for a in node.names)}
+    return names
+
+def offenders(files: Iterable[Path], *forbidden: str) -&gt; list[str]:
+    files = list(files)
+    assert files  # an empty glob must not pass silently
+    return [
+        f"{p.relative_to(ROOT)}: {n}"
+        for p in files
+        for n in imported(p)
+        if any(n == f or n.startswith(f + ".") or f in n for f in forbidden)
+    ]
+
+def test_domain_is_framework_free() -&gt; None:
+    assert offenders(APP.joinpath("domain").rglob("*.py"),
+                     "fastapi", "starlette", "app.entrypoints") == []
+
+def test_services_see_only_schemas() -&gt; None:
+    files = APP.joinpath("domain").glob("*/services/**/*.py")
+    assert offenders(files, "sqlalchemy", ".repositories.models") == []</code></pre>
+  <p>
+    <code>assert files</code> 한 줄이 눈여겨볼 만하다. 디렉터리 구조를 바꿔 glob이 아무것도 못 찾으면, 검사 대상이 0개라 테스트가 "통과"해 버린다. 빈 집합에 대한 검사는 실패로 만든다.
+  </p>
+  <p>
+    같은 정신으로 다른 "규약 테스트"들도 있다: 모든 DB 시각 컬럼이 <code>default=utcnow</code>를 갖는지(<span class="chip file">tests/test_models.py</span>),
+    모든 <code>LargeBinary</code> 컬럼이 암호화 레지스트리에 등록됐는지(<span class="chip file">tests/test_encryption.py</span>), 번역 누락·placeholder 불일치(<span class="chip file">tests/test_i18n.py</span>).
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>테스트 전략</h2>
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="테스트 피라미드">
+      <polygon class="box-red" points="430,20 520,100 340,100"/>
+      <text class="t-b" x="400" y="80">e2e</text>
+      <polygon class="box-amber" points="340,108 520,108 600,180 260,180"/>
+      <text class="t-b" x="360" y="150">MySQL 통합</text>
+      <polygon class="box-green" points="260,188 600,188 700,280 160,280"/>
+      <text class="t-b" x="330" y="240">pytest (SQLite + fakeredis)</text>
+      <text class="t-s" x="560" y="56">e2e/run.sh — 실제 Traefik·NGINX·MySQL·Redis</text>
+      <text class="t-s" x="560" y="72">프록시가 붙이고 지우는 헤더까지 검증</text>
+      <text class="t-s" x="620" y="140">MYSQL_TEST_URL — 드라이버·시간대(KST)</text>
+      <text class="t-s" x="620" y="156">collation·DDL 차이</text>
+      <text class="t-s" x="710" y="230">빠른 기본 스위트</text>
+      <text class="t-s" x="710" y="246">ASGI 인프로세스 호출</text>
+    </svg>
+    <figcaption>그림 2-10. 아래로 갈수록 빠르고 많다. 위로 갈수록 실제 환경의 차이를 잡는다.</figcaption>
+  </figure>
+
+  <h3>기본 스위트: conftest가 하는 일</h3>
+  <p>
+    <code>settings</code>는 import 시점에 만들어지므로 테스트 환경 변수는 앱 import <em>전에</em> 설정해야 한다. conftest 맨 위가 그 일을 한다.
+  </p>
+  <pre data-file="tests/conftest.py"><code class="language-python"># Must be set before the app (and its module-level `settings`) is imported.
+os.environ["CONFIG_FILE"] = str(_ROOT / "tests" / "config.test.yml")
+TEST_DB_URL = os.environ.get("MYSQL_TEST_URL") or "sqlite+aiosqlite:///:memory:"
+os.environ["MYSQL_URL"] = TEST_DB_URL
+os.environ["REDIS_URL"] = "memory://"
+os.environ["STORAGE_ENCRYPTION_KEY"] = "test-storage-encryption-key-0123456789"
+os.environ["OIDC_HMAC_SECRET"] = "test-oidc-hmac-secret-0123456789abcdef"
+os.environ.pop("SSM_PARAMETER_PATH", None)
+# ...
+@pytest.fixture(autouse=True)
+def _no_failure_padding(monkeypatch: pytest.MonkeyPatch) -&gt; None:
+    """Skip the anti-timing delay on failed logins to keep the suite fast."""
+    monkeypatch.setattr(first_factor_module, "_MIN_FAILURE_SECONDS", 0.0)
+    monkeypatch.setattr(first_factor_module, "_JITTER_SECONDS", 0.0)
+    # ...
+    monkeypatch.setattr(password_reset_module, "BACKGROUND_DELIVERY", False)</code></pre>
+  <ul>
+    <li><strong>테스트마다 사용자 DB 복사본</strong>: 비밀번호 변경 테스트가 파일을 다시 쓰므로 <code>tmp_path</code>에 복사해 격리한다.</li>
+    <li><strong>지연 패딩 0, 메일 인라인 발송</strong>: 운영에서는 타이밍 공격 방어용 지연과 백그라운드 발송이 필요하지만, 테스트에선 속도와 결정성을 위해 끈다.</li>
+    <li><strong>요청 수 제한 카운터 초기화</strong>: 카운터는 공유 <code>memory://</code> 풀에 있으므로 테스트마다 <code>flushdb</code>.</li>
+    <li><strong><span class="chip file">tests/sqlite_compat.py</span></strong>: MySQL 전용 SQL이 필요해지면 SQLite 번역은 여기에만 둔다. 앱 코드에 dialect 분기를 넣지 않는 것이 규칙이다(현재는 외래 키 PRAGMA만).</li>
+  </ul>
+
+  <h3>MySQL 통합 테스트와 e2e</h3>
+  <p>
+    SQLite로는 보이지 않는 문제들이 있다. aiomysql과 PyMySQL 버전 조합 버그(<code>pyproject.toml</code>에 <code>pymysql&lt;1.2.1</code> 고정 사유가 주석으로 남아 있다),
+    MySQL 서버 시간대(KST)로 인한 시각 어긋남, DATETIME 초 반올림, collation에 따른 대소문자 비교 등이다. 그래서 <code>docker-compose.test.yml</code>로 KST 시간대 MySQL을 띄워 같은 스위트를 돌린다.
+  </p>
+  <p>
+    e2e(<code>e2e/run.sh</code>)는 한 걸음 더 나간다. ASGI 인프로세스 테스트는 실제 프록시가 덧붙이거나 지우는 헤더(포트가 붙은 Host, 위조된 X-Forwarded-For 제거 등)를 재현하지 못한다.
+    프록시·리다이렉트·쿠키·forward-auth 관련 변경은 반드시 e2e로도 확인하는 것이 규칙이다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>gunicorn 설정과 proxy headers를 끈 이유</h2>
+  <p>
+    컨테이너에서는 gunicorn이 uvicorn 워커를 관리한다. 그런데 워커 클래스를 굳이 상속해 <code>proxy_headers</code>를 끈다.
+  </p>
+  <pre data-file="app/entrypoints/gunicorn_conf.py"><code class="language-python">class AutheliaUvicornWorker(UvicornWorker):
+    CONFIG_KWARGS: dict[str, Any] = {
+        **UvicornWorker.CONFIG_KWARGS,
+        "proxy_headers": False,
+    }</code></pre>
+  <p>
+    uvicorn의 proxy headers 기능은 <code>--forwarded-allow-ips</code>의 피어에서 온 <code>X-Forwarded-For</code>를 읽어 <code>request.client</code>를 바꿔 준다.
+    흔히 <code>'*'</code>로 설정하는데, 그러면 아무 클라이언트나 보낸 헤더를 믿게 되고, 버전에 따라 가장 왼쪽(클라이언트가 조작 가능한) 값을 택할 수 있다.
+    인증 서버에서 클라이언트 IP는 <strong>규제(IP 모드 ban), 요청 수 제한, 접근 규칙의 networks 조건</strong>에 쓰이므로 IP 위조는 세 방어선을 한꺼번에 무력화한다.
+  </p>
+  <p>그래서 앱이 직접, 신뢰 프록시 목록과 대조해 <strong>오른쪽에서부터</strong> 읽는다.</p>
+  <pre data-file="app/entrypoints/api/dependencies.py"><code class="language-python">def client_ip(request: Request) -&gt; str | None:
+    """The real client IP.
+
+    ``X-Forwarded-For`` is read only when the socket peer is a trusted proxy, and then
+    from the right: the first hop that is *not* a trusted proxy is the client. Entries a
+    caller prepends sit further left and are ignored.
+    """
+    peer = request.client.host if request.client else None
+    if not _is_trusted(peer):
+        return peer
+    hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+    for hop in reversed(hops):
+        if not _is_trusted(hop):
+            return hop
+    return hops[0] if hops else peer</code></pre>
+
+  <figure>
+    <svg viewBox="0 0 860 220" role="img" aria-label="X-Forwarded-For 오른쪽부터 읽기">
+      <text class="t-b" x="20" y="30">X-Forwarded-For: 1.2.3.4, 203.0.113.7, 10.0.0.5</text>
+      <text class="t-s" x="20" y="50">(공격자가 1.2.3.4를 미리 넣어 보냄 → 실제 클라이언트 203.0.113.7 → 내부 프록시 10.0.0.5 → authelia-py)</text>
+      <rect class="box-red" x="20" y="80" width="200" height="50" rx="8"/><text class="t-b" x="36" y="104">1.2.3.4</text><text class="t-s" x="36" y="122">클라이언트가 조작한 값</text>
+      <rect class="box-green" x="250" y="80" width="220" height="50" rx="8"/><text class="t-b" x="266" y="104">203.0.113.7</text><text class="t-s" x="266" y="122">첫 번째 비신뢰 hop = 클라이언트</text>
+      <rect class="box" x="500" y="80" width="200" height="50" rx="8"/><text class="t-b" x="516" y="104">10.0.0.5</text><text class="t-s" x="516" y="122">trusted_proxies 대역</text>
+      <rect class="box-accent" x="730" y="80" width="110" height="50" rx="8"/><text class="t-b" x="746" y="110">peer</text>
+      <path class="ln-accent" d="M840 160 H40" marker-end="url(#arrow-accent)"/>
+      <text class="t-accent" x="330" y="182">오른쪽(가까운 hop)부터 읽어 처음 만나는 비신뢰 IP에서 멈춘다</text>
+      <path class="ln-red dash" d="M120 130 V150"/><text class="t-s" x="20" y="210">왼쪽 값은 아무리 조작해도 무시된다. uvicorn '*' 설정의 가장 왼쪽 선택과 정반대.</text>
+    </svg>
+    <figcaption>그림 2-11. 신뢰 프록시 기반 클라이언트 IP 결정. 6장에서 X-Forwarded-Host/Proto와 함께 다시 다룬다.</figcaption>
+  </figure>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>entrypoints → domain → infrastructure 단방향 의존. 서비스는 스키마만, 레포지토리만 ORM과 <code>AsyncSession</code>을 안다. AST 테스트가 이를 강제한다.</li>
+      <li><code>dependencies.py</code>가 수동 DI 조립 루트다. 인증 수준(1FA/2FA/상승)은 <code>Annotated</code> 의존성 타입으로 시그니처에 드러난다.</li>
+      <li>설정은 env &gt; SSM &gt; YAML &gt; .env &gt; 기본값. <code>extra="forbid"</code>, 교차 검증, production 가드로 "잘못된 설정으로 조용히 기동"을 막는다.</li>
+      <li>레포지토리가 트랜잭션을 소유하고 DB 오류를 <code>StorageError</code>(503, fail-closed)로 바꾼다. DB 시각은 naive UTC.</li>
+      <li>예외 응답은 인증 실패 사유·SQL·입력값을 노출하지 않는다. 접근 로그는 자격 증명 쿼리 값을 가린다.</li>
+      <li>클라이언트 IP는 앱이 신뢰 프록시 목록으로 오른쪽부터 판단한다. 그래서 uvicorn proxy headers를 끈다.</li>
+    </ul>
+  </div>
+
+  <h3>스스로 점검</h3>
+  <details class="qa"><summary>서비스에서 DB 유니크 제약 위반(IntegrityError)을 처리하고 싶다면 어디서 해야 하나?</summary>
+    <p>레포지토리에서 <code>IntegrityError</code>를 잡아 도메인 예외(<code>ConflictError</code> 등)로 바꿔 던져야 한다. 서비스가 <code>sqlalchemy.exc</code>를 import하면 <code>test_services_see_only_schemas</code>가 실패한다.</p></details>
+  <details class="qa"><summary>YAML에 <code>session: { inactivty: 10m }</code>(오타)를 넣으면 어떻게 되나?</summary>
+    <p><code>SessionConfig</code>가 <code>extra="forbid"</code>이므로 검증 오류로 기동이 실패한다. 오타가 조용히 무시되어 기본값(5분)으로 도는 것보다 안전하다.</p></details>
+  <details class="qa"><summary><code>STORAGE_ENCRYPTION_KEY</code>가 틀린 경우와 DB가 내려간 경우의 기동 동작 차이는?</summary>
+    <p>키 불일치는 <code>EncryptionKeyMismatchError</code>로 기동을 거부한다(데이터 손상 방지). DB 접속 불가는 <code>StorageError</code>로 로그만 남기고 기동하며, 헬스체크가 503을 내 트래픽을 받지 않는다.</p></details>
+</main>
+</body>
+</html>

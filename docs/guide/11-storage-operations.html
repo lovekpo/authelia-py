@@ -1,0 +1,986 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11. 저장소·암호화·운영 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="11">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 11</div>
+  <h1>저장소·암호화·운영</h1>
+  <p class="lead">
+    인증 서버는 다른 서비스보다 "데이터가 곧 비밀"인 정도가 훨씬 높다. 이 장은 authelia-py가 MySQL과 Redis에 무엇을, 어떤 형태로
+    저장하는지, 비밀을 어떻게 해시·HMAC·암호화 중 하나로 골라 담는지, 저장 암호화 키를 어떻게 지키고 교체하는지를 본다.
+    이어서 설정·CLI·로그·다국어·테스트·배포까지, 코드를 "돌리는" 쪽의 설계를 한 번에 정리한다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>전체 테이블 지도와 피처별 소유권, 각 행이 언제 생기고 언제 지워지는지</li>
+      <li>MySQL <code>DATETIME</code>·시간대·초 반올림이 만드는 함정과 이를 테스트로 막는 방법</li>
+      <li>비밀을 DB에 두는 세 가지 방식(해시 / digest / 가역 암호화)의 선택 기준</li>
+      <li>AES-GCM 저장 암호화의 바이트 구조, 기동 시 키 검증, 무결성 있는 키 교체 절차</li>
+      <li>Redis 키 스킴, Sentinel·TLS, 설정 소스 우선순위와 운영 모드 부팅 거부 조건</li>
+      <li>CLI·정리 워커·로그 마스킹·다국어·테스트 피라미드·컨테이너 배포 구성</li>
+    </ul>
+  </div>
+
+  <h2 id="data-map">데이터 지도: 무엇이 어디에 사는가</h2>
+  <p>
+    authelia-py의 상태는 세 곳에 나뉜다. <strong>MySQL</strong>(또는 개발용 SQLite)은 오래 살아야 하고 감사 대상인 데이터,
+    <strong>Redis</strong>는 휘발돼도 되는(되어야 하는) 세션과 카운터, <strong>설정 파일</strong>은 사용자 DB(파일 백엔드일 때)·접근 규칙·OIDC 클라이언트처럼
+    운영자가 선언하는 데이터다. 이 경계가 중요한 이유는 장애 모드가 다르기 때문이다. Redis가 날아가면 모두가 다시 로그인하면 그만이지만,
+    MySQL의 TOTP 비밀이 날아가면 모든 사용자가 2FA를 다시 등록해야 하고, 설정이 틀리면 부팅 자체가 거부된다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="상태 저장소 세 곳: MySQL, Redis, 설정 파일">
+      <rect class="box-accent" x="330" y="20" width="200" height="56" rx="8"/>
+      <text class="t-b" x="372" y="44">authelia-py 워커</text>
+      <text class="t-s" x="352" y="64">gunicorn × N (무상태)</text>
+
+      <rect class="zone" x="20" y="120" width="260" height="190" rx="10"/>
+      <text class="t-accent" x="36" y="146">MySQL · 영속 + 감사</text>
+      <text class="t" x="36" y="176">· 인증 로그 / 차단</text>
+      <text class="t" x="36" y="200">· TOTP 비밀(암호화)</text>
+      <text class="t" x="36" y="224">· WebAuthn 자격 증명</text>
+      <text class="t" x="36" y="248">· OAuth2 토큰 digest·동의</text>
+      <text class="t" x="36" y="272">· 재설정 링크·OTC digest</text>
+      <text class="t-s" x="36" y="296">유실 = 사용자 재등록</text>
+
+      <rect class="zone" x="300" y="120" width="260" height="190" rx="10"/>
+      <text class="t-accent" x="316" y="146">Redis · 휘발</text>
+      <text class="t" x="316" y="176">· 세션(JSON, TTL)</text>
+      <text class="t" x="316" y="200">· 사용자별 세션 집합</text>
+      <text class="t" x="316" y="224">· WebAuthn 챌린지(세션 내)</text>
+      <text class="t" x="316" y="248">· 요청 수 제한 카운터</text>
+      <text class="t-s" x="316" y="296">유실 = 전원 재로그인</text>
+
+      <rect class="zone" x="580" y="120" width="260" height="190" rx="10"/>
+      <text class="t-accent" x="596" y="146">설정 · 선언</text>
+      <text class="t" x="596" y="176">· config.yml (규칙·클라이언트)</text>
+      <text class="t" x="596" y="200">· users_database.yml</text>
+      <text class="t" x="596" y="224">· env / SSM (비밀·URL)</text>
+      <text class="t" x="596" y="248">· OIDC 서명 키(PEM)</text>
+      <text class="t-s" x="596" y="296">오류 = 부팅 거부</text>
+
+      <path class="ln" d="M380 76 L150 120" marker-end="url(#arrow)"/>
+      <path class="ln" d="M430 76 L430 120" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M710 120 L490 76" marker-end="url(#arrow)"/>
+      <text class="t-m" x="200" y="96">SQLAlchemy async</text>
+      <text class="t-m" x="438" y="104">redis.asyncio</text>
+      <text class="t-m" x="620" y="96">기동 시 로드</text>
+    </svg>
+    <figcaption>워커는 무상태다. 세션이 Redis에 있으므로 워커 수를 늘려도 로그인 상태가 공유된다(운영에서 <code>memory://</code>가 거부되는 이유).</figcaption>
+  </figure>
+
+  <h3 id="er">ER 다이어그램</h3>
+  <p>
+    모든 ORM 모델은 <span class="chip file">app/domain/&lt;feature&gt;/repositories/models/</span>에 있고,
+    <span class="chip file">app/infrastructure/orm_registry.py</span>가 자동으로 import해 <code>Base.metadata</code>에 등록한다.
+    눈에 띄는 점은 <strong>외래 키가 거의 없다</strong>는 것이다. 사용자는 DB가 아니라 파일/LDAP 백엔드에 있으므로 <code>username</code>은
+    "외부 시스템의 식별자"를 그대로 적어 두는 문자열일 뿐, 참조할 <code>users</code> 테이블이 없다. 피처 간 결합도 DB 수준에서 만들지 않는다.
+  </p>
+
+  <figure>
+<pre class="mermaid">
+erDiagram
+  authentication_logs {
+    bigint id PK
+    datetime time
+    bool successful
+    bool banned
+    string username
+    string auth_type
+    string remote_ip
+    string request_uri
+  }
+  regulation_bans {
+    bigint id PK
+    string kind "user or ip"
+    string subject
+    datetime expires_at
+    datetime revoked_at
+  }
+  regulation_resets {
+    string kind PK
+    string subject PK
+    datetime reset_at
+  }
+  user_preferences {
+    string username PK
+    string second_factor_method
+  }
+  identity_verifications {
+    bigint id PK
+    string public_id UK
+    string token_digest UK
+    string username
+    string action
+    datetime expires_at
+    datetime consumed_at
+    datetime revoked_at
+  }
+  one_time_codes {
+    bigint id PK
+    string public_id UK
+    string code_digest
+    string intent
+    int attempts
+    datetime expires_at
+  }
+  totp_configurations {
+    bigint id PK
+    string username UK
+    string algorithm
+    int digits
+    int period
+    blob secret "AES-GCM"
+  }
+  totp_history {
+    bigint id PK
+    string username
+    bigint step
+  }
+  webauthn_credentials {
+    bigint id PK
+    string username
+    string rp_id
+    string credential_id UK
+    blob public_key
+    bigint sign_count
+    bool backup_state
+  }
+  webauthn_users {
+    bigint id PK
+    string rp_id
+    string username
+    string user_handle UK
+  }
+  duo_devices {
+    string username PK
+    string device
+    string method
+  }
+  oauth2_tokens {
+    bigint id PK
+    string signature UK "HMAC digest"
+    string kind
+    string grant_id
+    string client_id
+    json scopes
+    datetime expires_at
+    datetime used_at
+    datetime revoked_at
+  }
+  oauth2_consent_sessions {
+    bigint id PK
+    string challenge_id UK
+    string client_id
+    string username
+    json granted_scopes
+    bool granted
+  }
+  oauth2_consent_preconfigurations {
+    bigint id PK
+    string username
+    string client_id
+    json scopes
+    datetime expires_at
+  }
+  user_opaque_identifiers {
+    bigint id PK
+    string sector
+    string username
+    string identifier UK
+  }
+  encryption_checks {
+    string name PK
+    blob value
+  }
+  totp_configurations ||..o{ totp_history : "username (논리)"
+  webauthn_users ||..o{ webauthn_credentials : "rp_id+username (논리)"
+  oauth2_tokens }o..o{ oauth2_tokens : "grant_id 로 묶임"
+  regulation_bans }o..|| regulation_resets : "kind+subject (논리)"
+</pre>
+    <figcaption>점선 관계는 FK가 아닌 "같은 값으로 묶이는" 논리 관계다. <code>oauth2_tokens</code>는 한 테이블에 code·access·refresh·par·assertion을 <code>kind</code>로 구분해 담는다.</figcaption>
+  </figure>
+
+  <h3 id="ownership">테이블별 소유 피처와 수명</h3>
+  <p>
+    피처별 레포지토리가 자기 테이블만 만진다는 원칙(<span class="chip file">tests/test_architecture.py</span>)이 있지만,
+    딱 하나 예외가 있다. 저장 암호화 키 교체는 <em>모든</em> 암호화 컬럼을 한 트랜잭션에서 다시 써야 하므로
+    <span class="chip file">app/domain/encryption/repositories/encryption_repository.py</span>가 피처 경계를 넘어 다른 모델을 읽는다. 이것은 뒤에서 다룬다.
+  </p>
+  <table>
+    <thead><tr><th>테이블</th><th>소유 피처</th><th>생성 시점</th><th>정리(삭제) 주체</th></tr></thead>
+    <tbody>
+      <tr><td><code>authentication_logs</code></td><td>regulation</td><td>모든 1FA/2FA 시도</td><td><code>storage cleanup</code> — 기본 30일 보존</td></tr>
+      <tr><td><code>regulation_bans</code>, <code>regulation_resets</code></td><td>regulation</td><td>관리자 CLI (<code>storage bans add/revoke</code>)</td><td>수동(감사 이력으로 남김)</td></tr>
+      <tr><td><code>identity_verifications</code></td><td>identity</td><td>비밀번호 재설정 요청</td><td>cleanup — 만료분</td></tr>
+      <tr><td><code>one_time_codes</code></td><td>identity</td><td>세션 상승(elevation) 요청</td><td>cleanup — 만료분</td></tr>
+      <tr><td><code>totp_configurations</code></td><td>totp</td><td>TOTP 등록</td><td>사용자/관리자 삭제</td></tr>
+      <tr><td><code>totp_history</code></td><td>totp</td><td>TOTP 성공(사용한 time-step)</td><td>cleanup — 하루 지난 것</td></tr>
+      <tr><td><code>webauthn_*</code></td><td>webauthn</td><td>등록 ceremony</td><td>사용자/관리자 삭제</td></tr>
+      <tr><td><code>duo_devices</code>, <code>user_preferences</code></td><td>duo / preference</td><td>선택 시 upsert</td><td>덮어쓰기</td></tr>
+      <tr><td><code>oauth2_*</code></td><td>oidc</td><td>인가·토큰 발급·동의</td><td>cleanup — <code>expires_at</code> 지난 것</td></tr>
+      <tr><td><code>user_opaque_identifiers</code></td><td>oidc</td><td>섹터별 첫 <code>sub</code> 발급</td><td>영구(바뀌면 RP가 사용자를 잃는다)</td></tr>
+      <tr><td><code>encryption_checks</code></td><td>encryption</td><td>첫 기동 / 키 교체</td><td>영구</td></tr>
+    </tbody>
+  </table>
+
+  <p>정리 워커는 <span class="chip file">app/entrypoints/cli/cleanup.py</span>에 있다. 핵심은 "작업마다 세션 하나, 실패해도 다른 작업은 계속"이다.</p>
+<pre data-file="app/entrypoints/cli/cleanup.py"><code class="language-python">        jobs.extend(_oidc_jobs(now))
+        for name, job in jobs:
+            # One session per unit of work; a failing job does not stop the others.
+            try:
+                async with AsyncSessionFactory() as session:
+                    results[name] = await job(session)
+            except Exception as exc:
+                logger.exception("cleanup job %s failed", name)
+                failures.append((name, exc))
+    finally:
+        await engine.dispose()
+    if failures:
+        name, exc = failures[0]
+        raise RuntimeError(
+            f"{len(failures)} cleanup job(s) failed (e.g. {name}: {exc!r})"
+        )</code></pre>
+  <p>
+    실패를 모았다가 마지막에 예외로 올리는 이유는 cron/스케줄러가 종료 코드로 실패를 감지하게 하기 위해서다. 한 테이블 정리가 락 타임아웃으로 실패했다고
+    나머지 정리까지 건너뛰면 테이블이 계속 자라고, 조용히 성공 코드로 끝나면 아무도 모른다. 두 가지를 동시에 피하는 패턴이다.
+  </p>
+  <div class="callout tip">
+    <span class="callout-title">왜 앱 안에서 주기 작업을 돌리지 않나</span>
+    gunicorn 워커가 N개면 앱 내부 스케줄러도 N개가 돈다. 리더 선출을 만들거나 Redis 락을 걸어야 하는데, 정리는 몇 분 늦어도 문제가 없다.
+    그래서 "별도 잡(cron, k8s CronJob, ECS 스케줄 태스크)이 CLI를 한 번 실행"하는 가장 단순한 모델을 택했다. 마이그레이션도 같은 이유로 별도 잡이다.
+  </div>
+
+  <h2 id="schema-evolution">스키마 진화: Alembic</h2>
+  <p>
+    리비전은 4개이며 선형이다. 브랜치가 없는 이유는 단순히 한 사람이 순서대로 만들었기 때문이지만, 운영 측면에서도 선형 체인을 유지하는 편이 좋다.
+    두 브랜치가 각자 <code>head</code>를 만들면 <code>alembic upgrade head</code>가 "multiple heads"로 실패하고 merge 리비전이 필요해진다.
+  </p>
+  <figure>
+<pre class="mermaid">
+flowchart LR
+  base(("base")) --> A["b88907066503&lt;br/&gt;initial schema"]
+  A --> B["cc4157c378b7&lt;br/&gt;authentication_logs&lt;br/&gt;remote_ip 인덱스"]
+  B --> C["a58a2c01df66&lt;br/&gt;encryption_checks"]
+  C --> D["a6d81ccbefe9&lt;br/&gt;regulation_bans / resets"]
+  D --> H(("head"))
+</pre>
+    <figcaption>리비전 체인. 각 리비전은 기능 커밋(IP 기반 규제 → 저장 암호화 키 검증 → 관리자 차단)과 1:1로 대응한다.</figcaption>
+  </figure>
+  <p>새 모델을 추가하는 흐름은 다음과 같다.</p>
+<pre><code class="language-bash"># 1) 모델 작성: app/domain/&lt;feature&gt;/repositories/models/xxx.py  (orm_registry가 자동 import)
+# 2) MySQL이 없으면 임시 SQLite로 autogenerate
+MYSQL_URL=sqlite+aiosqlite:///./_x.db uv run authelia-py storage migrate
+MYSQL_URL=sqlite+aiosqlite:///./_x.db uv run alembic revision --autogenerate -m "add xxx"
+# 3) 생성된 파일을 반드시 읽고 고친다 (아래 주의점)
+# 4) MySQL 통합 테스트로 DDL 확인
+docker compose -f docker-compose.test.yml up -d --wait
+MYSQL_TEST_URL=mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test uv run pytest</code></pre>
+  <div class="callout warn">
+    <span class="callout-title">autogenerate를 믿지 말아야 하는 지점</span>
+    <ul>
+      <li><strong>SQLite에서 생성하면 타입이 SQLite 관점이다.</strong> <code>BigIntPK</code>는 <code>BigInteger().with_variant(Integer(), "sqlite")</code>라서 생성 결과에 variant가 보존되는지 확인해야 한다(SQLite는 <code>INTEGER PRIMARY KEY</code>만 자동 증가).</li>
+      <li><strong>컬럼 이름 변경은 감지하지 못한다.</strong> drop + add로 나와 데이터가 사라진다. <code>op.alter_column(..., new_column_name=...)</code>로 직접 고친다.</li>
+      <li><strong>서버 기본값·인덱스 이름</strong>은 DB마다 표현이 달라 불필요한 diff가 생길 수 있다.</li>
+      <li><strong>다운그레이드</strong>는 운영에서 되돌릴 수 없는 작업으로 취급한다(데이터 손실). 이 저장소의 운영 규칙도 롤백 대신 "앞으로 고치는 리비전"을 쓴다.</li>
+    </ul>
+  </div>
+
+  <h2 id="time">시간이라는 함정: naive UTC와 MySQL DATETIME</h2>
+  <p>
+    인증 서버에서 시각은 보안 결정에 직접 쓰인다. "이 코드는 만료됐는가", "최근 <code>find_time</code> 안의 실패가 몇 번인가", "이 refresh 토큰은 이미 쓰였는가".
+    여기서 시간대나 정밀도가 어긋나면 기능 버그가 아니라 보안 버그가 된다. authelia-py는 세 가지 규칙을 둔다.
+  </p>
+
+  <h3 id="rule-utc">규칙 1. 앱이 naive UTC를 넣는다</h3>
+<pre data-file="app/infrastructure/clock.py"><code class="language-python">def utcnow() -&gt; datetime:
+    """Naive UTC "now" — the representation stored in DATETIME columns."""
+    return datetime.now(UTC).replace(tzinfo=None)</code></pre>
+  <p>
+    MySQL <code>DATETIME</code>은 시간대 정보가 없다(<code>TIMESTAMP</code>는 세션 시간대로 변환되지만 2038년 문제가 있다).
+    aware datetime을 그대로 넣으면 드라이버마다 처리(변환/버림/오류)가 달라지므로, 경계에서 "naive지만 의미는 UTC"로 통일한다.
+    파이썬 쪽 비교도 전부 naive UTC끼리 하므로 <code>TypeError: can't compare offset-naive and offset-aware</code>가 생길 여지가 없다.
+  </p>
+
+  <h3 id="rule-default">규칙 2. <code>server_default=func.now()</code>만 쓰지 않는다</h3>
+  <p>
+    관리형 MySQL은 서버 시간대가 KST인 경우가 흔하다. <code>NOW()</code>는 서버/세션 시간대를 따르므로 <code>server_default</code>만 두면 그 컬럼만 9시간 어긋난다.
+    그래서 <code>default=utcnow</code>(파이썬 측)를 반드시 함께 둔다. <code>server_default</code>는 raw SQL로 행을 넣을 때의 안전망일 뿐이다.
+  </p>
+<pre data-file="app/domain/totp/repositories/models/totp.py"><code class="language-python">    # AES-GCM ciphertext of the base32 secret (app.infrastructure.crypto).
+    secret: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, server_default=func.now()
+    )</code></pre>
+  <p>이 규칙은 사람이 기억하는 대신 테스트가 강제한다.</p>
+<pre data-file="tests/test_models.py"><code class="language-python">def test_timestamps_are_set_by_the_app_in_utc() -&gt; None:
+    # MySQL's NOW() follows the server/session time zone (often KST on managed MySQL)
+    # while the app stores naive UTC (clock.utcnow): a server-side default alone would
+    # put those columns hours off. Keep server_default only as a fallback for raw SQL.
+    offenders = [
+        f"{table.name}.{column.name}"
+        for table in Base.metadata.sorted_tables
+        for column in table.columns
+        if isinstance(column.type, DateTime)
+        and (
+            (column.server_default is not None and column.default is None)
+            or (column.server_onupdate is not None and column.onupdate is None)
+        )
+    ]
+    assert offenders == []</code></pre>
+
+  <h3 id="rule-rounding">규칙 3. 초 반올림을 고려해 <code>&gt;</code>로 비교한다</h3>
+  <p>
+    <code>DATETIME</code>(정밀도 0)은 마이크로초를 <strong>버리지 않고 반올림</strong>한다. <code>12:00:00.7</code>은 <code>12:00:01</code>로 저장된다.
+    "관리자가 차단을 해제한 시각(<code>reset_at</code>) 이후의 실패만 센다"를 <code>&gt;=</code>로 쓰면, 같은 초 안에 일어난 해제 직전의 실패가 반올림으로
+    해제 시각과 같아져 다시 카운트될 수 있다. 그래서 "이 시각 이후"는 같은 초를 배제하는 <code>&gt;</code>로 쓰고, 테스트에서 만료 시각을 <code>now</code>에 딱 붙여 잡지 않는다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 200" role="img" aria-label="DATETIME 반올림으로 순서가 뒤집히는 예">
+      <path class="ln" d="M40 100 H820" marker-end="url(#arrow)"/>
+      <text class="t-m" x="40" y="130">12:00:00</text>
+      <text class="t-m" x="420" y="130">12:00:01</text>
+      <path class="ln" d="M70 92 V108"/><path class="ln" d="M450 92 V108"/>
+
+      <circle cx="210" cy="100" r="7" style="fill:var(--red)"/>
+      <text class="t-s" x="150" y="76">실패 12:00:00.4</text>
+      <circle cx="320" cy="100" r="7" style="fill:var(--green)"/>
+      <text class="t-s" x="272" y="56">reset 12:00:00.7</text>
+
+      <path class="ln-red dash" d="M210 108 Q140 160 76 110" marker-end="url(#arrow-red)"/>
+      <text class="t-s" x="80" y="176">저장: 12:00:00</text>
+      <path class="ln-green dash" d="M320 108 Q390 160 446 110" marker-end="url(#arrow-green)"/>
+      <text class="t-s" x="380" y="176">저장: 12:00:01</text>
+
+      <rect class="box-amber" x="560" y="30" width="270" height="60" rx="8"/>
+      <text class="t" x="574" y="56">이번엔 순서 유지, 하지만 0.4→0,</text>
+      <text class="t" x="574" y="78">0.6→1 처럼 경계가 흔들린다</text>
+      <text class="t-s" x="560" y="150">"after" 비교는 같은 초를 배제하는 &gt; 로,</text>
+      <text class="t-s" x="560" y="170">테스트 만료 시각은 now ± 수 초 이상 떨어뜨린다</text>
+    </svg>
+    <figcaption>밀리초 단위로는 "해제 이전"이었던 이벤트가 저장 후에는 해제와 같은 초가 되거나, 반대로 다음 초로 밀릴 수 있다.</figcaption>
+  </figure>
+
+  <div class="callout std">
+    <span class="callout-title">SQLite는 이 문제를 보여주지 않는다</span>
+    SQLite는 datetime을 문자열로 저장해 마이크로초까지 보존하고, 시간대 개념도 없다. 그래서 단위 테스트(SQLite)는 반올림·시간대·collation·DDL 차이를 절대 잡지 못한다.
+    이 저장소가 CI에 <code>sqlite</code>/<code>mysql</code> 매트릭스를 두고, MySQL 컨테이너를 KST로 띄우는 이유다(<span class="chip file">docker-compose.test.yml</span>).
+    반대로 MySQL 전용 SQL이 필요하면 앱에 dialect 분기를 넣지 않고 <span class="chip file">tests/sqlite_compat.py</span>에서 SQLite를 "가르친다". 현재는 외래 키 PRAGMA만 켠다.
+  </div>
+
+  <h2 id="secrets-at-rest">비밀을 DB에 두는 세 가지 방식</h2>
+  <p>
+    이 프로젝트를 읽을 때 가장 먼저 잡아야 할 감각은 "이 값은 나중에 <em>원문이 다시 필요한가</em>?"이다. 답에 따라 저장 방식이 갈린다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="해시, HMAC digest, 가역 암호화 비교">
+      <rect class="box-green" x="20" y="20" width="260" height="260" rx="10"/>
+      <text class="t-b" x="36" y="48">① 느린 해시 (KDF)</text>
+      <text class="t-m" x="36" y="74">argon2id / bcrypt / scrypt</text>
+      <text class="t" x="36" y="106">대상: 사용자 비밀번호</text>
+      <text class="t" x="36" y="130">원문 필요? 아니오 — 비교만</text>
+      <text class="t" x="36" y="154">엔트로피: 낮음(사람이 고름)</text>
+      <text class="t" x="36" y="178">핵심: 일부러 느리게,</text>
+      <text class="t" x="36" y="200">salt로 사전계산 무력화</text>
+      <text class="t-s" x="36" y="236">저장 위치: users_database.yml</text>
+      <text class="t-s" x="36" y="256">(또는 LDAP 서버)</text>
+
+      <rect class="box-accent" x="300" y="20" width="260" height="260" rx="10"/>
+      <text class="t-b" x="316" y="48">② 빠른 digest</text>
+      <text class="t-m" x="316" y="74">SHA-256 / HMAC-SHA256</text>
+      <text class="t" x="316" y="106">대상: 토큰·링크·코드</text>
+      <text class="t" x="316" y="130">원문 필요? 아니오 — 조회 키</text>
+      <text class="t" x="316" y="154">엔트로피: 높음(서버 생성)</text>
+      <text class="t" x="316" y="178">핵심: DB 유출 시에도</text>
+      <text class="t" x="316" y="200">bearer 값을 되살릴 수 없음</text>
+      <text class="t-s" x="316" y="236">oauth2_tokens.signature</text>
+      <text class="t-s" x="316" y="256">identity_verifications.token_digest</text>
+
+      <rect class="box-violet" x="580" y="20" width="260" height="260" rx="10"/>
+      <text class="t-b" x="596" y="48">③ 가역 암호화 (AEAD)</text>
+      <text class="t-m" x="596" y="74">AES-256-GCM</text>
+      <text class="t" x="596" y="106">대상: TOTP 공유 비밀</text>
+      <text class="t" x="596" y="130">원문 필요? 예 — HMAC 계산</text>
+      <text class="t" x="596" y="154">엔트로피: 높음</text>
+      <text class="t" x="596" y="178">핵심: 키를 DB 밖에 두어</text>
+      <text class="t" x="596" y="200">DB 덤프만으로는 못 읽게</text>
+      <text class="t-s" x="596" y="236">totp_configurations.secret</text>
+      <text class="t-s" x="596" y="256">키: STORAGE_ENCRYPTION_KEY</text>
+    </svg>
+    <figcaption>원문이 필요 없으면 되돌릴 수 없게(①②), 필요하면 키를 분리해 암호화(③). 엔트로피가 낮을수록 느린 함수가 필요하다.</figcaption>
+  </figure>
+
+  <h3 id="digest">digest: 왜 어떤 것은 HMAC이고 어떤 것은 맨 SHA-256인가</h3>
+<pre data-file="app/infrastructure/crypto.py"><code class="language-python">def token_digest(token: str, secret: str | None = None) -&gt; str:
+    """Stable lookup key for a bearer secret: stored instead of the secret itself.
+
+    With ``secret`` an HMAC-SHA256 is used (OIDC tokens), otherwise plain SHA-256
+    (high-entropy random tokens make a keyless digest safe for lookups).
+    """
+    if secret:
+        return hmac.new(secret.encode(), token.encode(), hashlib.sha256).hexdigest()
+    return hashlib.sha256(token.encode()).hexdigest()</code></pre>
+  <p>
+    비밀번호 재설정 토큰은 <code>secrets.token_urlsafe(32)</code>(256비트)라서 SHA-256 역상 공격이 불가능하다. salt도 키도 필요 없다.
+    OIDC 쪽은 <code>OIDC_HMAC_SECRET</code>을 키로 HMAC을 쓴다. 이렇게 하면 DB만 유출된 공격자는 "어떤 토큰 문자열이 이 signature를 만드는지"를 검증할 수조차 없다.
+    또한 같은 HMAC 비밀로 <code>auth_after</code> 서명, PAR <code>request_uri</code>, 클라이언트 assertion <code>jti</code> 기록 키까지 만든다 —
+    접두사(<code>"auth_after:…"</code>, <code>"assertion:…"</code>)로 도메인을 분리해 한 용도의 값이 다른 용도로 재사용되지 않게 한다.
+  </p>
+  <div class="callout warn">
+    <span class="callout-title">엔트로피가 낮은 값은 예외적으로 다룬다</span>
+    세션 상승용 이메일 일회용 코드(OTC)는 사람이 입력하는 짧은 코드라(<code>random_code</code>, 혼동 문자 제외 32자 알파벳) 맨 SHA-256 digest는
+    DB가 유출되면 오프라인 대입으로 풀린다. 대신 짧은 만료, 시도 횟수 카운터(<code>attempts</code>), 세션·사용자 결합으로 위험을 제한한다.
+    "digest는 원문 엔트로피가 충분할 때만 안전하다"는 원칙을 기억해 두면, 새 기능에서 어떤 저장 방식을 쓸지 판단하기 쉽다.
+  </div>
+
+  <h2 id="aes-gcm">저장 암호화: AES-256-GCM</h2>
+  <div class="callout history">
+    <span class="callout-title">역사: 왜 GCM인가</span>
+    2000년대 초까지 "암호화 + 무결성"은 CBC + HMAC처럼 두 프리미티브를 개발자가 조합해야 했고, 조합 순서(Encrypt-then-MAC vs MAC-then-Encrypt)를 틀린 구현이
+    패딩 오라클 공격 등으로 반복해서 깨졌다. 그 반성으로 암호화와 인증을 한 번에 제공하는 AEAD(Authenticated Encryption with Associated Data) 모드가 표준화됐다.
+    GCM(Galois/Counter Mode)은 McGrew와 Viega가 제안했고 NIST SP 800-38D(2007)로 표준화되었으며, TLS 1.2의 주력 암호 스위트를 거쳐 TLS 1.3에서는 AEAD만 허용되기에 이른다.
+    파이썬에서는 <code>cryptography</code> 패키지의 <code>AESGCM</code>이 사실상 표준 구현이다.
+  </div>
+
+  <p>구현은 놀랄 만큼 짧다.</p>
+<pre data-file="app/infrastructure/crypto.py"><code class="language-python">_NONCE_SIZE = 12
+
+def _derive_key(secret: str) -&gt; bytes:
+    return hashlib.sha256(secret.encode()).digest()
+
+def encrypt_with(secret: str, plaintext: bytes) -&gt; bytes:
+    nonce = os.urandom(_NONCE_SIZE)
+    return nonce + AESGCM(_derive_key(secret)).encrypt(nonce, plaintext, None)
+
+def decrypt_with(secret: str, ciphertext: bytes) -&gt; bytes:
+    nonce, body = ciphertext[:_NONCE_SIZE], ciphertext[_NONCE_SIZE:]
+    try:
+        return AESGCM(_derive_key(secret)).decrypt(nonce, body, None)
+    except (InvalidTag, ValueError) as exc:
+        raise DecryptionError("unable to decrypt stored value") from exc</code></pre>
+
+  <figure>
+    <svg viewBox="0 0 860 280" role="img" aria-label="AES-GCM 키 파생과 저장 바이트 레이아웃">
+      <rect class="box-amber" x="20" y="20" width="230" height="50" rx="8"/>
+      <text class="t-m" x="34" y="50">STORAGE_ENCRYPTION_KEY</text>
+      <path class="ln" d="M250 45 H300" marker-end="url(#arrow)"/>
+      <rect class="box" x="300" y="20" width="130" height="50" rx="8"/>
+      <text class="t-b" x="326" y="50">SHA-256</text>
+      <path class="ln" d="M430 45 H480" marker-end="url(#arrow)"/>
+      <rect class="box-violet" x="480" y="20" width="180" height="50" rx="8"/>
+      <text class="t" x="496" y="50">AES-256 키 (32B)</text>
+
+      <rect class="box" x="20" y="110" width="140" height="50" rx="8"/>
+      <text class="t" x="34" y="140">os.urandom(12)</text>
+      <rect class="box" x="300" y="110" width="130" height="50" rx="8"/>
+      <text class="t" x="318" y="140">평문 비밀</text>
+      <rect class="box-accent" x="480" y="100" width="180" height="70" rx="8"/>
+      <text class="t-b" x="512" y="130">AESGCM.encrypt</text>
+      <text class="t-s" x="506" y="152">aad = None</text>
+      <path class="ln" d="M570 70 V100" marker-end="url(#arrow)"/>
+      <path class="ln" d="M430 135 H480" marker-end="url(#arrow)"/>
+      <path class="ln" d="M160 135 Q240 180 480 150" marker-end="url(#arrow)"/>
+
+      <text class="t-b" x="20" y="214">DB에 저장되는 바이트 (LargeBinary)</text>
+      <rect class="box-amber" x="20" y="226" width="150" height="40" rx="4"/>
+      <text class="t-m" x="40" y="251">nonce 12B</text>
+      <rect class="box-violet" x="170" y="226" width="440" height="40" rx="4"/>
+      <text class="t-m" x="320" y="251">ciphertext (평문 길이)</text>
+      <rect class="box-green" x="610" y="226" width="160" height="40" rx="4"/>
+      <text class="t-m" x="630" y="251">GCM tag 16B</text>
+      <path class="ln dash" d="M570 170 V226" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>nonce를 매번 무작위로 만들어 암호문 앞에 붙인다. 태그 검증이 실패하면 <code>InvalidTag</code> → <code>DecryptionError</code>.</figcaption>
+  </figure>
+
+  <h3 id="aes-choices">설계 선택과 그 한계</h3>
+  <table>
+    <thead><tr><th>선택</th><th>이유</th><th>트레이드오프 / 개선 여지</th></tr></thead>
+    <tbody>
+      <tr><td>96비트 무작위 nonce</td><td>GCM 권장 길이. 상태(카운터)를 공유할 필요가 없어 다중 워커에 안전</td><td>같은 키로 대략 2<sup>32</sup>개 이상 암호화하면 nonce 충돌 확률이 무시 못할 수준이 된다는 NIST 권고가 있지만, TOTP 비밀 수는 사용자 수 수준이라 무관하다</td></tr>
+      <tr><td>키 파생 = SHA-256 한 번</td><td>운영자가 준 임의 길이 문자열을 32바이트 키로 맞추기 위함. 최소 20자를 설정 검증에서 강제</td><td>비밀이 사람이 고른 짧은 문자열이라면 SHA-256은 늘림(stretching)이 없다. 고엔트로피 랜덤 키(<code>authelia-py crypto rand</code>)를 쓰는 것이 전제다. HKDF로 용도별 키를 분리하는 것도 가능한 개선</td></tr>
+      <tr><td>AAD 없음</td><td>단순함</td><td>암호문을 다른 행(예: 다른 사용자의 <code>secret</code>)에 복사해 붙이는 "잘라 붙이기" 공격을 막으려면 <code>table.column:username</code>을 AAD로 묶는 방법이 있다. DB 쓰기 권한이 있는 공격자 모델에서만 의미가 있다</td></tr>
+      <tr><td>암호화 대상은 TOTP 비밀뿐</td><td>WebAuthn은 <em>공개</em>키만 저장하므로 비밀이 아니다. 토큰·코드는 digest만 저장</td><td>새 비밀 컬럼은 레지스트리에 등록하지 않으면 테스트가 실패한다(다음 절)</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="registry">암호화 컬럼 레지스트리 <code>ENCRYPTED_COLUMNS</code></h3>
+<pre data-file="app/domain/encryption/repositories/encryption_repository.py"><code class="language-python">"""Every encrypted column in the database, read and rewritten as one unit.
+
+Re-encryption must cover all encrypted data in a single transaction, so this repository
+reaches across features: ``ENCRYPTED_COLUMNS`` is the registry of encrypted columns
+(add new ones here — ``tests/test_encryption.py`` checks it against the models).
+"""
+# ...
+ENCRYPTED_COLUMNS = [(TOTPConfiguration, "secret")]</code></pre>
+  <p>
+    레지스트리의 진짜 가치는 테스트에 있다. <span class="chip file">tests/test_encryption.py</span>의
+    <code>test_registry_covers_every_binary_column</code>은 모든 <code>LargeBinary</code> 컬럼을 훑어, 명시적 예외
+    (<code>encryption_checks.value</code>, <code>webauthn_credentials.public_key</code>)가 아닌 것은 반드시 레지스트리에 있어야 한다고 단언한다.
+    누군가 새 비밀 컬럼을 추가하고 레지스트리를 잊으면, 키 교체 때 그 컬럼만 옛 키로 남아 다음 기동에서 복호화가 깨진다. 그 사고를 PR 단계에서 막는 장치다.
+  </p>
+
+  <h2 id="key-lifecycle">키 수명주기: 기동 시 검증과 교체</h2>
+  <h3 id="ensure-key">기동 시 검증 — "조용히 깨지는 것"보다 "시작하지 않는 것"</h3>
+  <p>
+    키가 틀린 채로 서버가 뜨면 무엇이 일어날까? 기존 사용자의 TOTP 로그인이 전부 실패하고(복호화 불가), 더 나쁘게는 새로 등록한 TOTP 비밀이
+    <em>새 키로</em> 저장되어 DB 안에 두 키로 암호화된 데이터가 섞인다. 그러면 어느 키로 되돌려도 누군가는 깨진다.
+    그래서 <code>encryption_checks</code>에 알려진 평문(<code>b"authelia-py storage encryption check"</code>)을 현재 키로 암호화해 두고,
+    기동할 때마다 복호화가 되는지 확인한다.
+  </p>
+  <figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant L as lifespan (app/main.py)
+  participant S as EncryptionService
+  participant R as EncryptionRepository
+  participant DB as MySQL
+  L->>S: ensure_key(storage_secret())
+  S->>R: get_check("storage_encryption_key")
+  R->>DB: SELECT encryption_checks
+  alt 검증값 있음
+    S->>S: decrypt_with(key, stored)
+    alt 복호화 실패
+      S--xL: EncryptionKeyMismatchError
+      Note over L: CRITICAL 로그 후 기동 중단
+    else 성공
+      S-->>L: OK
+    end
+  else 첫 기동 - 검증값 없음
+    S->>R: encrypted_values()
+    S->>S: 모든 암호화 컬럼이 이 키로 풀리는지 확인
+    alt 하나라도 실패
+      S--xL: EncryptionKeyMismatchError
+    else 전부 성공
+      S->>R: save_check(encrypt_with(key, CHECK_PLAINTEXT))
+      S-->>L: OK
+    end
+  end
+</pre>
+    <figcaption>첫 기동에서도 "이미 저장된 데이터가 이 키로 풀리는가"를 먼저 본다. 검증값 테이블이 나중에 추가된 기존 DB를 위한 배려다.</figcaption>
+  </figure>
+  <p>
+    한 가지 의도적 비대칭이 있다. DB에 <em>닿지 못하면</em>(<code>StorageError</code>) 기동을 막지 않고 에러 로그만 남긴다
+    (<span class="chip file">app/main.py</span> <code>verify_storage_encryption_key</code>). 마이그레이션 전이거나 DB가 잠깐 늦게 뜨는 상황에서 앱이 크래시 루프에 빠지지 않게 하고,
+    헬스 체크가 DB 상태를 보고하게 한다. 반면 "닿았는데 키가 다르다"는 확정적 오류이므로 즉시 중단한다.
+  </p>
+
+  <h3 id="change-key">키 교체 — 모두 아니면 전무</h3>
+<pre data-file="app/domain/encryption/services/encryption_service.py"><code class="language-python">    async def change_key(self, old_key: str, new_key: str) -&gt; dict[str, int]:
+        """Re-encrypt every encrypted value with ``new_key`` in one transaction."""
+        if len(new_key) &lt; MIN_KEY_LENGTH:
+            raise InvalidEncryptionKeyError(...)
+        if new_key == old_key:
+            raise InvalidEncryptionKeyError("the new key equals the current key")
+        report = await self.check(old_key)
+        if not report.valid:
+            raise EncryptionKeyMismatchError(...)   # 일부라도 못 풀면 교체 거부
+        counts = await self._repo.rewrite_all(
+            lambda value: encrypt_with(new_key, decrypt_with(old_key, value)),
+            CHECK_NAME,
+            encrypt_with(new_key, CHECK_PLAINTEXT),
+            utcnow(),
+        )</code></pre>
+  <figure>
+<pre class="mermaid">
+sequenceDiagram
+  actor Op as 운영자
+  participant App as authelia-py 인스턴스들
+  participant CLI as storage encryption change-key
+  participant DB as MySQL
+  Op->>App: 1. 모든 인스턴스 중지
+  Op->>CLI: 2. 실행 - 현재 키는 env, 새 키는 프롬프트
+  CLI->>DB: check(old_key) - 모든 값이 풀리는지
+  alt 풀리지 않는 값 존재
+    CLI-->>Op: refused - 교체 거부
+  else 전부 정상
+    CLI->>DB: BEGIN
+    loop ENCRYPTED_COLUMNS 의 모든 행
+      CLI->>DB: UPDATE secret = enc(new, dec(old, secret))
+    end
+    CLI->>DB: UPSERT encryption_checks = enc(new, CHECK)
+    CLI->>DB: COMMIT
+    CLI-->>Op: 컬럼별 재암호화 건수
+  end
+  Op->>App: 3. STORAGE_ENCRYPTION_KEY 를 새 키로 바꿔 기동
+  App->>DB: ensure_key(new) OK
+</pre>
+    <figcaption>재암호화와 검증값 갱신이 한 트랜잭션이다. 중간에 실패하면 전부 롤백되어 DB에 두 키가 섞이는 상태가 생기지 않는다.</figcaption>
+  </figure>
+  <div class="callout note">
+    <span class="callout-title">키를 바꾸면 계정 선택기 목록도 비워진다</span>
+    계정 선택기 쿠키(<code>__Host-authelia_accounts</code>)는 <code>"account-chooser:" + STORAGE_ENCRYPTION_KEY</code>를 비밀로 암호화된다
+    (<span class="chip file">app/domain/session/services/account_chooser.py</span>). 같은 루트 비밀에서 용도 접두사로 분리한 것이다.
+    키가 바뀌면 브라우저의 기존 목록은 복호화되지 않아 버려진다. 세션 자체는 Redis에 있으니 유지되고, 다시 로그인하면 목록이 채워진다.
+  </div>
+
+  <h2 id="redis">Redis: 세션과 카운터</h2>
+  <figure>
+    <svg viewBox="0 0 860 260" role="img" aria-label="Redis 키 스킴">
+      <text class="t-b" x="20" y="30">키 스킴 (prefix = session.key_prefix, 기본 authelia)</text>
+      <rect class="box-accent" x="20" y="48" width="820" height="44" rx="6"/>
+      <text class="t-m" x="36" y="75">{prefix}:session:{sha256(session_id)}       → JSON UserSessionSchema, TTL = 비활성/만료</text>
+      <rect class="box-accent" x="20" y="102" width="820" height="44" rx="6"/>
+      <text class="t-m" x="36" y="129">{prefix}:user-sessions:{username}           → SET(세션 키)  "모든 기기 로그아웃"용</text>
+      <rect class="box-amber" x="20" y="156" width="820" height="44" rx="6"/>
+      <text class="t-m" x="36" y="183">{prefix}:ratelimit:{endpoint}:{bucket}:{period}:{client}  → INT, SET NX PX 로 창 TTL</text>
+      <text class="t-s" x="20" y="232">세션 ID 원문은 쿠키에만 있다. Redis 덤프·MONITOR 로그를 본 사람도 그 키로 쿠키를 만들 수 없다(digest가 키).</text>
+    </svg>
+    <figcaption>세션 키를 digest로 두는 것은 DB 토큰을 digest로 두는 것과 같은 원리다. WebAuthn 챌린지는 별도 키가 아니라 세션의 <code>pending</code> 안에 산다.</figcaption>
+  </figure>
+  <p>
+    요청 수 제한 카운터는 고정 창이다. <code>SET key 0 NX PX=창</code> → <code>INCR</code> → <code>PTTL</code>을 한 파이프라인으로 보낸다.
+    <code>NX</code> 덕분에 창의 TTL은 첫 요청에서만 정해지고 이후 요청이 창을 연장하지 못한다. Redis가 죽으면 요청 수 제한은 <strong>허용(fail-open)</strong>한다.
+    로그인 브루트포스는 DB 기반 규제(3장)가 별도로 막기 때문에, Redis 장애가 곧 전체 서비스 장애가 되는 것을 피하는 쪽을 택했다.
+    반면 세션은 Redis 없이 판단할 방법이 없으므로 세션 저장소 장애는 오류로 드러난다.
+  </p>
+
+  <h3 id="redis-ha">연결 구성: 단일 · TLS · Sentinel</h3>
+<pre data-file="app/infrastructure/redis.py"><code class="language-python">def build_pool(config: Settings) -&gt; ConnectionPool:
+    if config.redis_url.startswith("memory://"):
+        return _memory_pool()
+    common: dict[str, Any] = {
+        "decode_responses": True,
+        "max_connections": config.redis_max_connections,
+        "health_check_interval": REDIS_HEALTH_CHECK_INTERVAL_SECONDS,
+        **_socket_kwargs(config),
+    }
+    if config.redis_sentinel_nodes:
+        return _sentinel_pool(config, common)
+    tls = _tls_kwargs(config) if _uses_tls(config) else {}
+    return ConnectionPool.from_url(config.redis_url, **common, **tls)</code></pre>
+  <ul>
+    <li><strong>타임아웃을 반드시 건다.</strong> redis-py 기본은 무제한이라 "죽지는 않았지만 멈춘" Redis가 요청을 영원히 붙잡고 풀을 고갈시킨다. 연결 2초·소켓 3초가 기본값이다.</li>
+    <li><strong><code>health_check_interval=30</code></strong>: 30초 이상 놀던 연결은 재사용 전에 PING한다. Sentinel 페일오버로 강등된 옛 마스터에 붙어 있던 연결을 요청 실패 전에 발견한다.</li>
+    <li><strong>Sentinel</strong>에서 <code>REDIS_URL</code>은 스킴(TLS 여부)·인증 정보·DB 번호만 제공하고 호스트는 Sentinel이 알려준 마스터로 대체된다. 복제본 읽기 분산은 지원하지 않는다(항상 마스터).</li>
+    <li><strong><code>memory://</code></strong>는 fakeredis로 프로세스 내부에 서버를 띄운다. 워커 간 공유가 안 되므로 운영 모드에서 설정 검증이 거부한다.</li>
+  </ul>
+
+  <h2 id="config">설정: 소스 우선순위와 운영 모드 가드</h2>
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="설정 소스 우선순위">
+      <text class="t-b" x="20" y="28">먼저 값을 준 소스가 이긴다 (위가 우선)</text>
+      <rect class="box-red" x="60" y="44" width="560" height="36" rx="6"/><text class="t" x="76" y="68">1. init kwargs (테스트에서 Settings(...) 직접 생성)</text>
+      <rect class="box-amber" x="80" y="86" width="560" height="36" rx="6"/><text class="t" x="96" y="110">2. 환경 변수  — SESSION__INACTIVITY=10m 처럼 __ 로 중첩</text>
+      <rect class="box-violet" x="100" y="128" width="560" height="36" rx="6"/><text class="t" x="116" y="152">3. AWS SSM Parameter Store (SSM_PARAMETER_PATH, 선택)</text>
+      <rect class="box-accent" x="120" y="170" width="560" height="36" rx="6"/><text class="t" x="136" y="194">4. YAML 파일 (CONFIG_FILE, 기본 config.yml)</text>
+      <rect class="box" x="140" y="212" width="560" height="36" rx="6"/><text class="t" x="156" y="236">5. .env 파일</text>
+      <rect class="box" x="160" y="254" width="560" height="36" rx="6"/><text class="t" x="176" y="278">6. 필드 기본값</text>
+      <text class="t-s" x="700" y="68">비밀·인프라</text>
+      <text class="t-s" x="700" y="110">값은 위쪽</text>
+      <text class="t-s" x="720" y="194">기능 설정은</text>
+      <text class="t-s" x="720" y="214">YAML</text>
+    </svg>
+    <figcaption><span class="chip file">app/infrastructure/config.py</span> <code>settings_customise_sources</code>가 이 순서를 정의한다.</figcaption>
+  </figure>
+  <div class="callout history">
+    <span class="callout-title">배경: Twelve-Factor와 비밀 관리</span>
+    "설정은 환경 변수에"라는 관례는 Heroku 쪽 엔지니어들이 정리한 Twelve-Factor App(2011년 무렵)의 3번 원칙에서 널리 퍼졌다. 하지만 접근 규칙이나 OIDC 클라이언트 목록처럼
+    깊게 중첩된 구조를 env로 표현하는 것은 고통스럽다. 그래서 이 프로젝트는 두 층으로 나눴다. 평평한 인프라 값(URL·비밀)은 env/SSM에서,
+    선언적 기능 설정은 Authelia의 <code>configuration.yml</code>과 닮은 YAML에서 읽고, 필요하면 <code>__</code> 구분자로 env가 YAML을 덮는다.
+  </div>
+  <p>
+    SSM 소스는 boto3가 없거나 자격 증명이 없으면 조용히 건너뛰고, 그 사실을 로그 레코드로 모아 두었다가 로깅이 설정된 뒤 재생한다
+    (설정 로딩은 로깅 설정보다 먼저 일어나므로 그 시점에는 찍을 곳이 없다). <code>@lru_cache</code>로 한 번만 조회한다.
+  </p>
+  <h3 id="production-guard">운영 모드(<code>APP_ENV=production</code>) 부팅 거부 조건</h3>
+  <table>
+    <thead><tr><th>조건</th><th>거부 이유</th></tr></thead>
+    <tbody>
+      <tr><td><code>STORAGE_ENCRYPTION_KEY</code> 없음</td><td>개발용 고정 키(<code>insecure-development-encryption-key</code>)로 폴백되는 것을 막는다</td></tr>
+      <tr><td>OIDC 사용 중인데 <code>OIDC_HMAC_SECRET</code> 없음</td><td>토큰 digest·<code>auth_after</code> 서명 키가 없다</td></tr>
+      <tr><td>OIDC 사용 중인데 <code>jwks</code> 없음</td><td>개발 모드는 기동마다 임시 RSA 키를 만든다 → 재시작마다 모든 토큰 무효</td></tr>
+      <tr><td><code>session.cookies</code> 비어 있음</td><td>포털·issuer가 어느 도메인에서 응답할지 모른다</td></tr>
+      <tr><td><code>authelia_url</code>이 <code>http://</code></td><td>세션 쿠키가 평문으로 흐른다. <code>__Host-</code> 쿠키도 못 쓴다</td></tr>
+      <tr><td><code>REDIS_URL=memory://</code></td><td>워커 간 세션 공유 불가</td></tr>
+    </tbody>
+  </table>
+  <p>
+    운영 여부와 무관한 검증도 있다. 저장 키는 최소 20자, HMAC 비밀은 최소 32자, Sentinel 노드와 마스터 이름은 함께, <code>redis_tls_*</code>는 <code>rediss://</code>와 함께.
+    <code>redis_tls_skip_verify</code>는 운영에서도 막지는 않지만 경고를 남긴다. "틀린 설정으로 뜨느니 뜨지 않는다"가 이 프로젝트 설정 계층의 일관된 태도이며,
+    <code>authelia-py validate-config</code>로 배포 전에 같은 검증을 돌릴 수 있다.
+  </p>
+
+  <h2 id="cli">CLI: 운영자의 작업대</h2>
+  <p>
+    CLI는 <span class="chip file">app/entrypoints/cli/main.py</span>의 typer 앱이며, 웹 엔드포인트와 마찬가지로 "조립 루트" 역할을 한다.
+    레포지토리·서비스를 직접 엮고(<code>_run_with_session</code>), 도메인 서비스를 그대로 재사용한다. 예컨대 <code>access-control check-policy</code>는
+    forward-auth와 똑같은 <code>Authorizer</code>에 <code>explain()</code>을 물어, 어떤 규칙이 왜 매칭되었는지를 보여 준다.
+  </p>
+  <figure>
+<pre class="mermaid">
+flowchart LR
+  root["authelia-py"] --> serve["serve&lt;br/&gt;개발 서버"]
+  root --> vc["validate-config"]
+  root --> crypto["crypto"]
+  crypto --> ch["hash&lt;br/&gt;argon2 bcrypt pbkdf2&lt;br/&gt;scrypt sha2crypt"]
+  crypto --> cr["rand"]
+  crypto --> rsa["rsa&lt;br/&gt;OIDC 서명키 PEM"]
+  root --> ac["access-control"]
+  ac --> cp["check-policy&lt;br/&gt;규칙 매칭 설명"]
+  root --> st["storage"]
+  st --> mig["migrate&lt;br/&gt;alembic upgrade"]
+  st --> cln["cleanup&lt;br/&gt;만료 데이터 삭제"]
+  st --> enc["encryption"]
+  enc --> ec["check"]
+  enc --> eck["change-key"]
+  st --> bans["bans"]
+  bans --> bl["list / add / revoke"]
+  st --> usr["user"]
+  usr --> totp["totp&lt;br/&gt;list delete export"]
+  usr --> wa["webauthn&lt;br/&gt;list delete export"]
+</pre>
+    <figcaption>CLI 명령 트리. 각 잎은 도메인 서비스 한두 개를 호출하는 얇은 래퍼다.</figcaption>
+  </figure>
+  <p>운영 관점에서 기억할 만한 세부 사항:</p>
+  <ul>
+    <li><code>storage encryption change-key</code>의 새 키는 옵션으로도 줄 수 있지만 <strong>프롬프트를 권장</strong>한다. 셸 히스토리와 프로세스 목록에 남지 않는다.</li>
+    <li><code>storage user totp export</code>는 TOTP 비밀을 평문으로 내보내므로 파일을 기존 파일 덮어쓰기 없이(이미 있으면 거부) 비공개 권한으로 쓰고, "암호화해서 보관 후 삭제하라"는 경고를 출력한다.</li>
+    <li><code>crypto rsa</code>는 2048~8192비트만 허용(기본 4096). OIDC 서명 키 교체 절차는 8장·10장을 참고한다.</li>
+    <li>CLI의 무거운 import(DB 드라이버 등)는 함수 안에서 지연 import한다. <code>authelia-py --help</code>가 빨라야 하고, 관계없는 명령이 DB 드라이버에 의존하지 않게 하기 위해서다.</li>
+  </ul>
+
+  <h2 id="logging">로그·관측성</h2>
+  <p>
+    <span class="chip file">app/infrastructure/log.py</span>는 text/JSON 두 형식과 stdout/파일 출력을 지원하고, uvicorn·gunicorn 로거를 루트 핸들러로 합쳐
+    모든 줄이 같은 형식이 되게 한다(JSON 로그 파이프라인에 중요). 파일 로그는 <code>WatchedFileHandler</code>라서 logrotate가 파일을 옮기면 재시작 없이 다시 연다.
+  </p>
+  <h3 id="redaction">접근 로그의 자격 증명 가리기</h3>
+  <p>
+    접근 로그는 요청 줄 전체를 남긴다. 그런데 이메일로 보낸 재설정 링크(<code>?token=…</code>), OAuth 인가 코드(<code>?code=…</code>), PAR의 <code>request_uri</code> 등은
+    쿼리 문자열에 자격 증명을 담는다. 로그 수집 시스템은 보통 애플리케이션 DB보다 훨씬 넓은 사람에게 열려 있으므로, 이 값들이 로그에 남으면 사실상 유출이다.
+  </p>
+<pre data-file="app/infrastructure/log.py"><code class="language-python">_SENSITIVE_QUERY = re.compile(
+    r"([?&amp;](?:token|id|code|access_token|refresh_token|id_token|client_secret"
+    r"|client_assertion|request_uri|password)=)[^&amp;\s\"]*",
+    re.IGNORECASE,
+)
+
+class RedactQueryFilter(logging.Filter):
+    """Replaces credential-bearing query values in access log lines."""
+
+    def filter(self, record: logging.LogRecord) -&gt; bool:
+        message = record.getMessage()
+        redacted = _SENSITIVE_QUERY.sub(r"\1[REDACTED]", message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        return True</code></pre>
+  <figure>
+    <svg viewBox="0 0 860 170" role="img" aria-label="접근 로그 마스킹 전후">
+      <rect class="box-red" x="20" y="20" width="820" height="44" rx="6"/>
+      <text class="t-m" x="34" y="47">GET /reset-password/finish?token=Qm9n...x7Y HTTP/1.1 200</text>
+      <path class="ln" d="M430 64 V96" marker-end="url(#arrow)"/>
+      <text class="t-s" x="440" y="86">RedactQueryFilter (uvicorn.access, gunicorn.access)</text>
+      <rect class="box-green" x="20" y="100" width="820" height="44" rx="6"/>
+      <text class="t-m" x="34" y="127">GET /reset-password/finish?token=[REDACTED] HTTP/1.1 200</text>
+    </svg>
+    <figcaption>새 엔드포인트가 자격 증명을 쿼리로 받으면 <code>_SENSITIVE_QUERY</code>에 파라미터 이름을 추가해야 한다. e2e 테스트 <code>test_access_log_hides_emailed_tokens</code>가 실제 프록시 뒤에서 이를 검증한다.</figcaption>
+  </figure>
+  <p>
+    같은 사고방식이 DB 계층에도 있다. 엔진 옵션 <code>hide_parameters=True</code>(<span class="chip file">app/infrastructure/database.py</span>)는 SQLAlchemy 예외 메시지와 echo 로그에
+    바인드 값(비밀번호 해시, 토큰 signature 등)이 찍히지 않게 한다. Sentry는 <code>SENTRY_DSN</code>이 있고 <code>sentry</code> extra가 설치된 경우에만 초기화되며,
+    없으면 경고만 남긴다. Prometheus 메트릭은 아직 구현되지 않았다(README "원본과의 차이").
+  </p>
+
+  <h2 id="i18n">다국어: gettext 파이프라인</h2>
+  <div class="callout history">
+    <span class="callout-title">역사: gettext</span>
+    gettext는 1990년대 초 Sun/Uniforum 계열의 메시지 카탈로그 API에서 출발해 GNU gettext(1990년대 중반)로 정착한 방식이다.
+    핵심 아이디어는 "원문(대개 영어) 자체를 메시지 ID로 쓴다"는 것이다. 번역이 없으면 원문이 그대로 나오므로 번역 누락이 장애가 되지 않는다.
+    파이썬 표준 라이브러리 <code>gettext</code>와 Babel, Jinja2의 i18n 확장이 모두 이 모델을 따른다.
+  </div>
+  <figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph src["소스"]
+    py["Python&lt;br/&gt;N_ 또는 gettext"]
+    tpl["Jinja2 템플릿&lt;br/&gt;_ 호출"]
+    js["portal.js&lt;br/&gt;t 호출"]
+  end
+  src -- "pybabel extract" --> pot["messages.pot"]
+  pot -- "pybabel update" --> po["ko/LC_MESSAGES/messages.po"]
+  po -- "기동 시 read_po + write_mo(메모리)" --> tr["Translations 캐시"]
+  req["요청"] --> mw["LocaleMiddleware&lt;br/&gt;쿠키 authelia_lang, 없으면 Accept-Language"]
+  mw --> cv["ContextVar locale"]
+  cv --> tr
+  tr --> out["페이지 · JSON detail · 메일"]
+  po -. "tests/test_i18n.py&lt;br/&gt;누락 · placeholder 불일치" .-> ci["CI"]
+</pre>
+    <figcaption>.mo 파일을 커밋하지 않고 기동 시 .po를 메모리에서 컴파일한다. 두 파일이 어긋날 일이 없다.</figcaption>
+  </figure>
+  <p>설계 포인트:</p>
+  <ul>
+    <li><strong>ContextVar로 요청 로캘을 전달</strong>한다. 함수 시그니처에 <code>locale</code>을 끌고 다닐 필요가 없고, 백그라운드 태스크(비밀번호 재설정 메일)는 컨텍스트를 복사하므로 <em>요청한 브라우저의 언어</em>로 메일이 나간다.</li>
+    <li><strong><code>N_()</code>는 아무것도 하지 않는 표시 함수</strong>다. 예외 클래스 속성처럼 모듈 import 시점에 평가되는 문자열은 그때 번역하면 안 되므로(요청 로캘을 모른다) 추출만 되게 표시하고, 응답 시점에 <code>exc.localized()</code>가 번역한다.</li>
+    <li><strong>로그와 OAuth <code>error_description</code>은 영어 그대로</strong>다. 로그는 운영자가 검색·집계하는 대상이라 언어가 섞이면 안 되고, <code>error_description</code>은 RP 개발자를 위한 디버깅 정보다 <span class="chip rfc">RFC 6749 §5.2</span>. 최종 사용자에게 보여 줄 문장이 아니다.</li>
+    <li><code>LocaleMiddleware</code>는 가장 바깥 미들웨어다. 요청 수 제한의 429 응답이나 JSON-only 415 응답도 로캘을 알아야 하기 때문이다.</li>
+    <li>언어 쿠키는 호스트 전용이다. 형제 서브도메인이 상위 도메인 쿠키로 덮어쓸 수 있지만, 할 수 있는 최악이 "지원하는 다른 언어로 바꾸기"라서 허용한다(i18n.py 주석).</li>
+  </ul>
+
+  <h2 id="testing">테스트 피라미드</h2>
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="테스트 피라미드">
+      <polygon points="430,20 560,110 300,110" class="box-red"/>
+      <text class="t-b" x="398" y="80">e2e</text>
+      <text class="t-s" x="380" y="100">Traefik · NGINX</text>
+      <polygon points="300,116 560,116 640,200 220,200" class="box-amber"/>
+      <text class="t-b" x="362" y="152">MySQL 통합</text>
+      <text class="t-s" x="330" y="178">MYSQL_TEST_URL · KST 서버</text>
+      <polygon points="220,206 640,206 720,300 140,300" class="box-green"/>
+      <text class="t-b" x="320" y="244">단위 + ASGI (SQLite · fakeredis)</text>
+      <text class="t-s" x="300" y="272">httpx ASGITransport · 아키텍처 규칙 · i18n</text>
+
+      <text class="t-s" x="600" y="50">실제 프록시만 재현하는 것:</text>
+      <text class="t-s" x="600" y="68">포트 붙은 Host, 위조 XFF 제거,</text>
+      <text class="t-s" x="600" y="86">워커 간 세션 공유, 접근 로그</text>
+      <text class="t-s" x="660" y="150">드라이버·시간대·collation·</text>
+      <text class="t-s" x="660" y="168">DDL·DATETIME 반올림</text>
+      <text class="t-s" x="20" y="250">빠르고 많다 ·</text>
+      <text class="t-s" x="20" y="268">conftest가 rate limit 초기화,</text>
+      <text class="t-s" x="20" y="286">메일 인라인·패딩 0</text>
+    </svg>
+    <figcaption>위로 갈수록 느리고 적지만, 아래층이 원리적으로 볼 수 없는 버그를 잡는다.</figcaption>
+  </figure>
+  <h3 id="test-layers">층별로 무엇을 잡는가</h3>
+  <ul>
+    <li><strong>단위 + ASGI</strong>: in-memory SQLite + fakeredis로 앱 전체를 httpx로 호출한다. conftest가 시간 패딩(타이밍 균일화 지연)을 0으로, 비밀번호 재설정 메일을 인라인 발송으로 바꿔 테스트를 빠르고 결정적으로 만든다.</li>
+    <li><strong>아키텍처 테스트</strong> <span class="chip file">tests/test_architecture.py</span>: 도메인이 프레임워크(FastAPI)를 모르는지, 서비스가 스키마만 보는지, 엔드포인트가 DB를 직접 만지지 않는지, ORM 모델이 repositories 밖에 없는지를 import 분석으로 강제한다(2장).</li>
+    <li><strong>규약 테스트</strong>: <code>test_models.py</code>(시각 기본값), <code>test_encryption.py</code>(레지스트리), <code>test_i18n.py</code>(번역 누락). 사람의 기억에 맡기면 반드시 깨지는 규칙을 코드화한 것이다.</li>
+    <li><strong>MySQL 통합</strong>: 같은 테스트 스위트를 <code>MYSQL_TEST_URL</code>로 다시 돌린다. 컨테이너 시간대를 KST로 두어 시간대 버그를 의도적으로 드러낸다.</li>
+    <li><strong>e2e</strong> <span class="chip file">e2e/run.sh</span>: 자체 서명 인증서를 만들고 docker compose로 Traefik·NGINX·authelia-py를 띄워 실제 브라우저 흐름에 가까운 시나리오를 httpx로 돈다. 위조 <code>Remote-User</code> 헤더가 제거되는지, 위조 XFF가 네트워크 규칙에 닿지 않는지, 두 프록시가 같은 세션을 공유하는지 등은 ASGI 테스트로는 원리적으로 확인할 수 없다.</li>
+  </ul>
+  <h3 id="ci">CI와 공급망</h3>
+  <p>
+    <span class="chip file">.github/workflows/ci.yml</span>은 네 잡을 돈다: <code>sqlite</code>/<code>mysql</code> 매트릭스 테스트(lint는 sqlite 쪽에서만), pip-audit 의존성 감사,
+    Docker 빌드, e2e. 감사는 <code>uv export --frozen --all-extras</code>로 해시 고정된 requirements를 뽑아 <code>pip-audit --disable-pip</code>로 검사한다.
+    설치나 해석 없이 "잠긴 버전 그대로"를 본다는 점이 중요하고, 코드 변경이 없어도 새 취약점 공지가 나오므로 주 1회 스케줄로도 돈다.
+    Dependabot(<span class="chip file">.github/dependabot.yml</span>)은 uv·GitHub Actions·Docker 베이스 이미지를 주 단위로 갱신 제안한다.
+  </p>
+
+  <h2 id="deploy">배포 토폴로지</h2>
+  <figure>
+    <svg viewBox="0 0 860 360" role="img" aria-label="운영 배포 토폴로지">
+      <rect class="box" x="20" y="150" width="110" height="50" rx="8"/>
+      <text class="t-b" x="44" y="180">브라우저</text>
+      <rect class="box-accent" x="180" y="140" width="150" height="70" rx="8"/>
+      <text class="t-b" x="196" y="168">리버스 프록시</text>
+      <text class="t-s" x="196" y="190">Traefik / NGINX</text>
+      <path class="ln" d="M130 175 H180" marker-end="url(#arrow)"/>
+
+      <rect class="zone" x="370" y="30" width="250" height="300" rx="10"/>
+      <text class="t-accent" x="386" y="56">authelia-py 컨테이너 × M</text>
+      <rect class="box-violet" x="386" y="72" width="218" height="60" rx="8"/>
+      <text class="t-b" x="400" y="98">gunicorn master</text>
+      <text class="t-s" x="400" y="118">로그 설정 · 워커 관리</text>
+      <rect class="box-violet" x="386" y="148" width="100" height="56" rx="8"/>
+      <text class="t-s" x="396" y="172">Uvicorn</text>
+      <text class="t-s" x="396" y="190">worker</text>
+      <rect class="box-violet" x="504" y="148" width="100" height="56" rx="8"/>
+      <text class="t-s" x="514" y="172">Uvicorn</text>
+      <text class="t-s" x="514" y="190">worker</text>
+      <text class="t-s" x="386" y="232">proxy_headers=False</text>
+      <text class="t-s" x="386" y="252">비루트 사용자 · /config 볼륨</text>
+      <text class="t-s" x="386" y="272">HEALTHCHECK curl /api/health</text>
+
+      <path class="ln" d="M330 175 H370" marker-end="url(#arrow)"/>
+      <text class="t-m" x="290" y="232">forward-auth</text>
+      <path class="ln dash" d="M255 210 Q255 240 370 240"/>
+
+      <rect class="box-green" x="680" y="40" width="160" height="56" rx="8"/>
+      <text class="t-b" x="700" y="74">MySQL</text>
+      <rect class="box-amber" x="680" y="120" width="160" height="56" rx="8"/>
+      <text class="t-b" x="700" y="148">Redis</text>
+      <text class="t-s" x="700" y="166">Sentinel / TLS</text>
+      <rect class="box" x="680" y="200" width="160" height="56" rx="8"/>
+      <text class="t-b" x="700" y="226">SMTP</text>
+      <text class="t-s" x="700" y="244">메일 발송</text>
+      <rect class="box" x="680" y="280" width="160" height="56" rx="8"/>
+      <text class="t-b" x="700" y="306">LDAP / Duo</text>
+      <text class="t-s" x="700" y="324">선택</text>
+      <path class="ln" d="M620 100 L680 68" marker-end="url(#arrow)"/>
+      <path class="ln" d="M620 150 L680 148" marker-end="url(#arrow)"/>
+      <path class="ln" d="M620 200 L680 228" marker-end="url(#arrow)"/>
+      <path class="ln" d="M620 250 L680 306" marker-end="url(#arrow)"/>
+
+      <rect class="box-red" x="20" y="260" width="300" height="80" rx="8"/>
+      <text class="t-b" x="36" y="286">별도 잡</text>
+      <text class="t-m" x="36" y="308">storage migrate   (배포 전 1회)</text>
+      <text class="t-m" x="36" y="328">storage cleanup   (cron)</text>
+    </svg>
+    <figcaption>워커는 무상태, 상태는 MySQL·Redis에. 마이그레이션과 정리는 웹 프로세스와 분리된 일회성 잡이다.</figcaption>
+  </figure>
+  <p>
+    Dockerfile은 uv 공식 이미지로 의존성을 먼저 설치해(<code>uv.lock</code>이 바뀌지 않으면 캐시) 소스를 나중에 복사하는 2단 빌드이고,
+    런타임 이미지는 비루트 <code>authelia</code> 사용자로 돈다. 헬스체크에 curl을 쓰는 이유는 파이썬 인터프리터를 30초마다 띄우지 않기 위해서다.
+  </p>
+  <div class="callout danger">
+    <span class="callout-title">가장 흔한 배포 실수: 프록시 헤더 신뢰</span>
+    <span class="chip file">app/entrypoints/gunicorn_conf.py</span>는 uvicorn 워커의 <code>proxy_headers</code>를 끈 서브클래스를 쓴다.
+    uvicorn에 <code>--forwarded-allow-ips='*'</code>를 주면 클라이언트가 보낸 <code>X-Forwarded-For</code>의 가장 왼쪽 값을 IP로 믿게 되어, 규제·요청 수 제한·네트워크 규칙을
+    헤더 하나로 우회할 수 있다. 클라이언트 IP 판단은 앱이 <code>server.trusted_proxies</code> 기준으로 직접 한다(6장).
+  </div>
+
+  <h3 id="checklist">운영 체크리스트</h3>
+  <table>
+    <thead><tr><th>항목</th><th>확인 방법</th></tr></thead>
+    <tbody>
+      <tr><td>설정이 유효한가</td><td><code>authelia-py validate-config</code> (OIDC 키별 서명/공개 역할까지 출력)</td></tr>
+      <tr><td><code>APP_ENV=production</code></td><td>부팅 가드가 켜져 있어야 위 표의 실수를 막는다</td></tr>
+      <tr><td>저장 키·HMAC 비밀이 고엔트로피인가</td><td><code>authelia-py crypto rand --length 64</code>로 생성, SSM SecureString 등에 보관</td></tr>
+      <tr><td>저장 키가 DB와 맞는가</td><td><code>authelia-py storage encryption check</code></td></tr>
+      <tr><td>마이그레이션</td><td>배포 파이프라인에서 <code>storage migrate</code>를 웹보다 먼저</td></tr>
+      <tr><td>정리 잡</td><td><code>storage cleanup</code>을 하루 1회 이상, 종료 코드 모니터링</td></tr>
+      <tr><td>신뢰 프록시 대역</td><td><code>server.trusted_proxies</code>가 실제 프록시 대역만 포함하는가</td></tr>
+      <tr><td>Redis HA</td><td>Sentinel 사용 시 노드 3개 이상, TLS면 CA 지정(<code>skip_verify</code> 금지)</td></tr>
+      <tr><td>로그</td><td>JSON 형식, 접근 로그에 <code>[REDACTED]</code>가 보이는지 샘플 확인</td></tr>
+      <tr><td>OIDC 서명 키 교체 계획</td><td>공개(<code>signing: false</code>) → 전환 → 퇴역 순서(8장)</td></tr>
+      <tr><td>의존성</td><td>CI의 pip-audit 결과, Dependabot PR 처리</td></tr>
+    </tbody>
+  </table>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>상태는 MySQL(영속·감사) / Redis(휘발) / 설정(선언)으로 나뉘고, 장애 시 결과가 다르다. 워커는 무상태다.</li>
+      <li>DB 시각은 앱이 naive UTC로 넣고, <code>server_default</code>만 쓰지 않으며, "이후" 비교는 <code>&gt;</code>로 한다. 이 규칙들은 테스트가 강제한다.</li>
+      <li>비밀은 "원문이 다시 필요한가 / 엔트로피가 높은가"로 저장 방식을 고른다: 비밀번호는 느린 해시, 토큰·코드는 digest(OIDC는 HMAC), TOTP 비밀은 AES-GCM.</li>
+      <li>저장 키는 기동 시 검증값으로 확인하고, 교체는 모든 암호화 컬럼과 검증값을 한 트랜잭션으로 다시 쓴다. 새 암호화 컬럼은 <code>ENCRYPTED_COLUMNS</code>에 등록한다.</li>
+      <li>설정은 env &gt; SSM &gt; YAML &gt; .env &gt; 기본값, 운영 모드는 위험한 기본값으로의 폴백을 부팅 단계에서 거부한다.</li>
+      <li>접근 로그는 자격 증명 쿼리를 가리고, 다국어는 ContextVar로 요청 로캘을 전달하되 로그·OAuth 오류 설명은 영어로 둔다.</li>
+      <li>테스트는 단위/ASGI → MySQL → e2e 순으로, 아래층이 원리적으로 못 보는 버그를 위층이 잡는다.</li>
+    </ul>
+  </div>
+
+  <h3 id="qa">스스로 점검</h3>
+  <details class="qa">
+    <summary>Q1. 비밀번호 재설정 토큰은 맨 SHA-256인데 OIDC 토큰은 HMAC이다. 재설정 토큰도 HMAC으로 바꿔야 할까?</summary>
+    <p>필수는 아니다. 재설정 토큰은 256비트 무작위 값이라 digest만으로 역상을 구할 수 없다. HMAC의 추가 이점은 "DB만 가진 공격자가 후보 토큰을 검증조차 할 수 없게" 하는 것인데,
+    256비트 공간에서는 후보를 만들 방법 자체가 없다. 반대로 엔트로피가 낮은 OTC에는 HMAC(또는 느린 해시)이 실질적 차이를 만든다.</p>
+  </details>
+  <details class="qa">
+    <summary>Q2. 키 교체 중 CLI 프로세스가 죽으면 DB는 어떤 상태인가?</summary>
+    <p>재암호화와 검증값 갱신이 하나의 트랜잭션이라 커밋 전에 죽으면 전부 롤백되어 옛 키 상태 그대로다. 옛 키로 다시 기동하면 된다. 그래서 인스턴스를 먼저 내리는 것이 중요하다 —
+    교체 도중 실행 중인 인스턴스가 옛 키로 새 TOTP 비밀을 쓰면, 커밋 직후 그 행만 옛 키로 남는다.</p>
+  </details>
+  <details class="qa">
+    <summary>Q3. 첫 기동에서 검증값이 없을 때 바로 기록하지 않고 기존 데이터를 먼저 확인하는 이유는?</summary>
+    <p><code>encryption_checks</code>는 나중에 추가된 테이블이다. 이미 TOTP 비밀이 저장된 DB를 틀린 키로 처음 띄웠는데 검증값을 바로 기록하면, 틀린 키가 "정답"으로 굳어 버린다.
+    기존 데이터가 이 키로 모두 풀리는지 확인한 뒤에만 기록해야 한다.</p>
+  </details>
+  <details class="qa">
+    <summary>Q4. Redis 장애 시 요청 수 제한은 열리는데 세션은 왜 같은 방식으로 열 수 없나?</summary>
+    <p>요청 수 제한은 보조 방어선이라 꺼져도 규제(DB)가 로그인 대입을 막는다. 세션은 "이 쿠키가 누구인가"의 유일한 근거라, 열면 곧 인증 우회다. 보안 결정에 필수인 저장소는 fail-closed, 보조 장치는 fail-open이 원칙이다.</p>
+  </details>
+</main>
+</body>
+</html>

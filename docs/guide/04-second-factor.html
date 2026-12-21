@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>04. 다중 인증: TOTP · WebAuthn · Duo — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="04">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 04</div>
+  <h1>다중 인증: TOTP · WebAuthn · Duo</h1>
+  <p class="lead">
+    비밀번호는 복제할 수 있는 비밀이다. 다중 인증(MFA)의 역사는 "복제하기 어려운 무언가"를 인증에 끼워 넣으려는 시도의 역사이고,
+    그 끝에서 업계는 <em>복제 불가능성</em>만으로는 부족하며 <em>어디에 제출되는지</em>(origin)까지 묶어야 피싱을 막는다는 결론에 도달했다.
+    이 장은 OTP에서 패스키까지의 계보를 따라가며, authelia-py가 각 방식을 어떻게 구현했는지와 재사용·재생·세션 상승 같은 주변 장치를 읽는다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>인증 요소(지식·소유·생체)와 NIST SP 800-63B의 인증 보증 수준(AAL)이 무엇을 구분하는가</li>
+      <li>HOTP/TOTP 알고리즘을 바이트 단위로 — HMAC, dynamic truncation, 시간 창과 skew</li>
+      <li>authelia-py가 TOTP 코드의 재사용(replay)을 DB 유니크 제약으로 막는 방법과 비밀을 암호화해 저장하는 이유</li>
+      <li>OTP가 피싱에 무력한 이유, 그리고 U2F → FIDO2/WebAuthn → 패스키로 이어진 해법</li>
+      <li>WebAuthn 등록(attestation)·인증(assertion) 세리머니와 origin/RP ID 바인딩, sign count, user handle</li>
+      <li>패스키 로그인(discoverable credential)이 1차 인증이자 2차 인증이 되는 조건</li>
+      <li>Duo Push 연동 흐름, 선호 2FA 결정 규칙, 이메일 OTC 기반 세션 상승(elevation)과 관리 CLI</li>
+    </ul>
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="factors">인증 요소와 보증 수준</h2>
+
+  <p>
+    보안 교과서의 고전적 분류는 세 가지다. <strong>아는 것</strong>(something you know: 비밀번호, PIN),
+    <strong>가진 것</strong>(something you have: 휴대폰, 보안 키, 스마트카드), <strong>자신인 것</strong>(something you are: 지문, 얼굴).
+    "다중" 인증이란 서로 <em>다른 범주</em>의 요소를 둘 이상 결합한다는 뜻이다. 비밀번호 두 개는 MFA가 아니다 — 둘 다 같은 경로(피싱, 키로거, 유출 DB)로 동시에 털린다.
+    요소를 섞는 이유는 공격자가 <em>서로 다른 종류의 공격</em>을 동시에 성공시켜야 하도록 만드는 데 있다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="인증 요소 세 범주와 AAL 단계">
+      <rect class="box-accent" x="20" y="20" width="250" height="120" rx="10"/>
+      <text class="t-b" x="40" y="50">아는 것 (Knowledge)</text>
+      <text class="t-s" x="40" y="76">비밀번호 · PIN · 보안 질문</text>
+      <text class="t-s" x="40" y="98">위협: 피싱, 재사용, 유출 DB,</text>
+      <text class="t-s" x="40" y="118">크리덴셜 스터핑</text>
+
+      <rect class="box-green" x="305" y="20" width="250" height="120" rx="10"/>
+      <text class="t-b" x="325" y="50">가진 것 (Possession)</text>
+      <text class="t-s" x="325" y="76">OTP 앱 · 보안 키 · 푸시 기기</text>
+      <text class="t-s" x="325" y="98">위협: 기기 탈취, SIM 스와핑,</text>
+      <text class="t-s" x="325" y="118">(OTP는) 실시간 피싱 중계</text>
+
+      <rect class="box-violet" x="590" y="20" width="250" height="120" rx="10"/>
+      <text class="t-b" x="610" y="50">자신인 것 (Inherence)</text>
+      <text class="t-s" x="610" y="76">지문 · 얼굴 (기기 안에서만 검증)</text>
+      <text class="t-s" x="610" y="98">서버로 생체정보를 보내지 않고</text>
+      <text class="t-s" x="610" y="118">기기 잠금 해제(UV)로만 쓴다</text>
+
+      <text class="t-accent" x="20" y="182">NIST SP 800-63B 인증 보증 수준 (AAL)</text>
+      <rect class="box" x="20" y="200" width="250" height="110" rx="10"/>
+      <text class="t-b" x="40" y="228">AAL1</text>
+      <text class="t-s" x="40" y="252">단일 요소도 허용</text>
+      <text class="t-s" x="40" y="274">예: 비밀번호만</text>
+      <text class="t-m" x="40" y="296">authelia: one_factor</text>
+
+      <rect class="box-amber" x="305" y="200" width="250" height="110" rx="10"/>
+      <text class="t-b" x="325" y="228">AAL2</text>
+      <text class="t-s" x="325" y="252">서로 다른 두 요소</text>
+      <text class="t-s" x="325" y="274">예: 비밀번호 + TOTP</text>
+      <text class="t-m" x="325" y="296">authelia: two_factor</text>
+
+      <rect class="box-red" x="590" y="200" width="250" height="110" rx="10"/>
+      <text class="t-b" x="610" y="228">AAL3</text>
+      <text class="t-s" x="610" y="252">하드웨어 기반 + 검증자 사칭 저항</text>
+      <text class="t-s" x="610" y="274">예: 보안 키(UV 포함)</text>
+      <text class="t-m" x="610" y="296">피싱 저항성이 핵심 조건</text>
+
+      <path class="ln" d="M270 255 H305" marker-end="url(#arrow)"/>
+      <path class="ln" d="M555 255 H590" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>요소의 범주와 보증 수준. authelia-py의 정책 이름 <code>one_factor</code>/<code>two_factor</code>는 대략 AAL1/AAL2에 대응한다.</figcaption>
+  </figure>
+
+  <div class="callout std">
+    <span class="callout-title">표준 — NIST SP 800-63B</span>
+    미국 NIST의 디지털 신원 지침 중 인증 편이다. 2017년판(SP 800-63-3 계열)은 "주기적 비밀번호 강제 변경 금지",
+    "복잡도 규칙보다 유출 목록 대조" 같은 권고로 유명해졌고, SMS OTP를 "제한적(restricted)" 인증 수단으로 분류했다.
+    AAL3는 "verifier impersonation resistance"(검증자 사칭 저항), 즉 피싱 저항성을 요구한다 — 이 장 후반부 WebAuthn이 바로 그 조건을 만족시키는 기술이다.
+  </div>
+
+  <p>
+    authelia-py 세션은 이 개념을 <code>AuthenticationLevel</code> 정수 열거형(0/1/2)과 RFC 8176의 <code>amr</code>(Authentication Methods References) 목록 두 축으로 기록한다.
+    레벨은 접근 제어 판정에(6장), <code>amr</code>은 OIDC ID 토큰과 Bearer 인가의 "MFA였는가" 판정에 쓰인다(10장).
+  </p>
+
+<pre data-file="app/domain/session/schemas/session.py"><code class="language-python">class AuthenticationLevel(IntEnum):
+    NOT_AUTHENTICATED = 0
+    ONE_FACTOR = 1
+    TWO_FACTOR = 2
+
+class UserSessionSchema(BaseModel):
+    # ...
+    level: AuthenticationLevel = AuthenticationLevel.NOT_AUTHENTICATED
+    # Authentication methods references (RFC 8176): "pwd", "otp", "hwk", "mfa", ...
+    amr: list[str] = []
+    first_factor_at: datetime | None = None
+    second_factor_at: datetime | None = None
+    # ...
+    pending: dict[str, Any] = Field(default_factory=dict)</code></pre>
+
+  <p>
+    <code>pending</code> 필드를 눈여겨 두자. TOTP 등록 중인 비밀, WebAuthn 챌린지처럼 "세리머니 진행 중"인 짧은 상태를 서버 세션 안에 보관하는 칸이다.
+    클라이언트에 상태를 맡기지 않기 때문에(서명된 쿠키 같은 것을 쓰지 않음) 챌린지를 1회용으로 만들기 쉽고, 위조할 표면도 없다.
+  </p>
+
+  <!-- ============================================================ -->
+  <h2 id="otp-history">일회용 비밀번호(OTP)의 계보</h2>
+
+  <p>
+    비밀번호의 근본 문제는 <em>재사용 가능</em>하다는 것이다. 네트워크에서 한 번 엿들으면 영원히 쓸 수 있다.
+    1980~90년대 유닉스 세계에서 telnet/rlogin 평문 비밀번호가 스니핑으로 대량 유출되던 시기, "한 번 쓰면 끝나는 비밀번호"라는 아이디어가 실용화되었다.
+  </p>
+
+  <div class="timeline">
+    <div class="ev"><div class="when">1981</div><div class="what">Lamport의 해시 체인 OTP 아이디어</div>
+      <div class="desc">Leslie Lamport가 해시 함수를 n번 반복 적용한 체인을 거꾸로 소모하는 일회용 비밀번호 방식을 제안했다. 서버는 마지막으로 받은 값만 저장하면 된다.</div></div>
+    <div class="ev major"><div class="when">1995</div><div class="what">S/KEY — <span class="chip rfc">RFC 1760</span></div>
+      <div class="desc">Bellcore가 Lamport 체인을 실제 로그인 시스템으로 만든 것이 S/KEY다. 사용자는 종이에 인쇄된 "단어 목록"을 들고 다녔다. 이후 IETF 표준 OTP(<span class="chip rfc">RFC 2289</span>, 1998)로 일반화된다.</div></div>
+    <div class="ev"><div class="when">1990년대</div><div class="what">독점 하드웨어 토큰의 시대</div>
+      <div class="desc">RSA SecurID 같은 시간 동기식 하드웨어 토큰이 기업 VPN의 표준처럼 쓰였다. 알고리즘이 비공개라 벤더 종속이 심했다.</div></div>
+    <div class="ev"><div class="when">2004</div><div class="what">OATH(Initiative for Open Authentication) 결성</div>
+      <div class="desc">벤더 종속을 깨려는 업계 연합. "누구나 구현할 수 있는 공개 OTP 알고리즘"을 IETF에 내놓는다.</div></div>
+    <div class="ev major"><div class="when">2005</div><div class="what">HOTP — <span class="chip rfc">RFC 4226</span></div>
+      <div class="desc">HMAC 기반 카운터 OTP. 공유 비밀 K와 단조 증가 카운터 C만 있으면 된다.</div></div>
+    <div class="ev major"><div class="when">2011</div><div class="what">TOTP — <span class="chip rfc">RFC 6238</span></div>
+      <div class="desc">카운터 대신 "현재 시각을 30초로 나눈 몫"을 쓰는 HOTP 변형. 카운터 동기화 문제가 사라졌다.</div></div>
+    <div class="ev"><div class="when">2010년 무렵~</div><div class="what">스마트폰 인증 앱의 대중화</div>
+      <div class="desc">Google Authenticator 등이 <code>otpauth://</code> URI를 QR로 주고받는 관행을 만들었다. 하드웨어 토큰 없이도 "가진 것" 요소를 누구나 갖게 됐다.</div></div>
+  </div>
+
+  <div class="callout history">
+    <span class="callout-title">역사 — 왜 HMAC이었나</span>
+    HOTP가 HMAC(<span class="chip rfc">RFC 2104</span>)을 택한 이유는 단순하다. 키가 있는 의사난수 함수(PRF)로서 분석이 충분히 되어 있었고,
+    하드웨어 토큰의 작은 칩에서도 구현 가능했다. 표준 기본값이 SHA-1인 것도 2005년의 시대적 선택이다.
+    HMAC-SHA1은 SHA-1의 충돌 취약성과 무관하게 여전히 PRF로 안전하다고 평가되므로, TOTP의 SHA1 기본값은 지금도 "약점"이 아니라 "호환성"의 문제다.
+    실제로 많은 인증 앱이 SHA256/SHA512 파라미터를 무시하고 SHA1로 계산해 버리기 때문에, authelia-py도 기본값을 SHA1로 둔다.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="hotp-totp">HOTP/TOTP 알고리즘 해부</h2>
+
+  <p>
+    HOTP는 한 줄로 요약된다: <code>HOTP(K, C) = Truncate(HMAC-SHA1(K, C)) mod 10<sup>d</sup></code>.
+    핵심은 <strong>dynamic truncation</strong>이다. 20바이트 HMAC 출력에서 "어느 4바이트를 잘라낼지"를 출력 자신의 마지막 니블(4비트)이 정한다.
+    고정 위치를 자르면 특정 바이트에만 의존하게 되므로, 출력 전체에 고르게 의존하도록 오프셋까지 데이터에 맡긴 것이다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 380" role="img" aria-label="HOTP dynamic truncation 과정">
+      <rect class="box-violet" x="20" y="20" width="160" height="50" rx="8"/>
+      <text class="t-b" x="36" y="42">비밀 K</text>
+      <text class="t-s" x="36" y="60">base32 → 바이트</text>
+      <rect class="box-violet" x="20" y="90" width="160" height="50" rx="8"/>
+      <text class="t-b" x="36" y="112">카운터 C</text>
+      <text class="t-s" x="36" y="130">8바이트 big-endian</text>
+      <rect class="box-accent" x="240" y="50" width="160" height="60" rx="8"/>
+      <text class="t-b" x="262" y="78">HMAC-SHA1</text>
+      <text class="t-s" x="262" y="98">(K, C)</text>
+      <path class="ln" d="M180 45 L240 70" marker-end="url(#arrow)"/>
+      <path class="ln" d="M180 115 L240 92" marker-end="url(#arrow)"/>
+      <path class="ln-accent" d="M400 80 H440" marker-end="url(#arrow-accent)"/>
+
+      <text class="t-s" x="450" y="30">20바이트 출력 (바이트 0 … 19)</text>
+      <!-- 20 bytes, each 19 wide -->
+      <g>
+        <rect class="box" x="450" y="40" width="19" height="34"/><rect class="box" x="469" y="40" width="19" height="34"/>
+        <rect class="box" x="488" y="40" width="19" height="34"/><rect class="box" x="507" y="40" width="19" height="34"/>
+        <rect class="box" x="526" y="40" width="19" height="34"/><rect class="box" x="545" y="40" width="19" height="34"/>
+        <rect class="box" x="564" y="40" width="19" height="34"/><rect class="box" x="583" y="40" width="19" height="34"/>
+        <rect class="box" x="602" y="40" width="19" height="34"/><rect class="box" x="621" y="40" width="19" height="34"/>
+        <rect class="box-green" x="640" y="40" width="19" height="34"/><rect class="box-green" x="659" y="40" width="19" height="34"/>
+        <rect class="box-green" x="678" y="40" width="19" height="34"/><rect class="box-green" x="697" y="40" width="19" height="34"/>
+        <rect class="box" x="716" y="40" width="19" height="34"/><rect class="box" x="735" y="40" width="19" height="34"/>
+        <rect class="box" x="754" y="40" width="19" height="34"/><rect class="box" x="773" y="40" width="19" height="34"/>
+        <rect class="box" x="792" y="40" width="19" height="34"/><rect class="box-amber" x="811" y="40" width="19" height="34"/>
+      </g>
+      <text class="t-m" x="640" y="92">offset=10 … 13</text>
+      <path class="ln-accent dash" d="M820 74 V120 H668 V80" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="450" y="148">마지막 바이트 &amp; 0x0F = offset (예: 10)</text>
+
+      <rect class="box-green" x="450" y="170" width="380" height="50" rx="8"/>
+      <text class="t-b" x="466" y="192">4바이트 → 31비트 정수</text>
+      <text class="t-m" x="466" y="210" style="font-size:11px">(b[o] &amp; 0x7F)&lt;&lt;24 | b[o+1]&lt;&lt;16 | b[o+2]&lt;&lt;8 | b[o+3]</text>
+      <path class="ln" d="M790 126 V170" marker-end="url(#arrow)"/>
+
+      <rect class="box-amber" x="450" y="250" width="380" height="50" rx="8"/>
+      <text class="t-b" x="466" y="272">mod 10^digits (6 또는 8)</text>
+      <text class="t-m" x="466" y="290">→ 앞을 0으로 채운 "492039"</text>
+      <path class="ln" d="M640 220 V250" marker-end="url(#arrow)"/>
+
+      <rect class="zone" x="20" y="180" width="380" height="180" rx="10"/>
+      <text class="t-accent" x="36" y="206">TOTP는 C만 바꾼다</text>
+      <text class="t-m" x="36" y="236">T  = 현재 유닉스 시각(초)</text>
+      <text class="t-m" x="36" y="258">X  = period (기본 30)</text>
+      <text class="t-m" x="36" y="280">C  = floor((T - T0) / X)</text>
+      <text class="t-s" x="36" y="310">같은 30초 창 안에서는 같은 코드.</text>
+      <text class="t-s" x="36" y="332">서버·앱이 시계만 대략 맞으면 된다.</text>
+      <path class="ln dash" d="M200 180 V140" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>HOTP: HMAC 출력의 마지막 니블이 오프셋을 정하고(dynamic truncation), 최상위 비트를 지운 31비트 정수를 10<sup>d</sup>로 나눈 나머지가 코드다. TOTP는 카운터 대신 시각을 쓴다.</figcaption>
+  </figure>
+
+  <p>
+    최상위 비트를 지우는(<code>&amp; 0x7F</code>) 이유는 부호 있는 32비트 정수를 쓰는 플랫폼에서 음수가 나오는 해석 차이를 없애기 위해서다 — RFC 4226이 명시적으로 설명한다.
+    31비트 정수를 10<sup>6</sup>으로 나누면 약간의 모듈로 편향이 생기지만, 공격자 입장에서 의미 있는 정도는 아니다.
+  </p>
+
+  <h3 id="skew">시간 창, skew, 그리고 균일한 비교</h3>
+  <p>
+    TOTP는 시계 오차와 사용자가 코드를 입력하는 데 걸리는 시간을 감안해 앞뒤 몇 개의 창을 함께 허용한다.
+    authelia-py의 기본값은 <code>period=30</code>, <code>skew=1</code>로, 현재 창과 앞뒤 하나씩 — 즉 최대 약 ±30초 — 의 코드를 받아들인다.
+  </p>
+
+<pre data-file="app/domain/totp/services/totp_service.py"><code class="language-python">def matching_step(
+    secret: str, algorithm: str, digits: int, period: int, token: str, skew: int
+) -&gt; int | None:
+    """The time-step ``token`` belongs to (within ±skew), or None."""
+    token = token.strip().replace(" ", "")
+    if not token.isdigit() or len(token) != digits:
+        return None
+    otp = build_otp(secret, algorithm, digits, period)
+    now = time.time()
+    found: int | None = None
+    for offset in range(-skew, skew + 1):
+        at = now + offset * period
+        # Evaluate every window (no early exit) to keep timing uniform.
+        if hmac.compare_digest(otp.at(at), token):
+            found = int(at // period)
+    return found</code></pre>
+
+  <p>여기에는 세 가지 설계 결정이 들어 있다.</p>
+  <ol>
+    <li><strong>불리언이 아니라 "어느 스텝인지"를 반환한다.</strong> pyotp의 <code>verify(valid_window=...)</code>는 True/False만 준다. 재사용 방지에는 "어느 30초 창의 코드였는가"가 필요하므로 직접 루프를 돈다.</li>
+    <li><strong>조기 종료하지 않는다.</strong> 첫 창에서 맞든 마지막 창에서 맞든 같은 수의 HMAC을 계산해, 응답 시간으로 "몇 번째 창에서 맞았는지"가 새지 않게 한다.</li>
+    <li><strong><code>hmac.compare_digest</code></strong>로 문자열 비교 자체도 상수 시간으로 한다. 6자리 코드에서 타이밍 공격의 실익은 작지만, 인증 코드에서 일관된 원칙을 지키는 편이 리뷰 비용이 싸다.</li>
+  </ol>
+
+  <figure>
+    <svg viewBox="0 0 860 260" role="img" aria-label="TOTP 시간 창과 skew, 재사용 방지">
+      <line class="ln" x1="30" y1="120" x2="830" y2="120" marker-end="url(#arrow)"/>
+      <text class="t-s" x="790" y="145">시간</text>
+      <rect class="box" x="60" y="80" width="140" height="40"/><text class="t-m" x="88" y="105">step N-2</text>
+      <rect class="box-green" x="200" y="80" width="140" height="40"/><text class="t-m" x="228" y="105">step N-1</text>
+      <rect class="box-accent" x="340" y="80" width="140" height="40"/><text class="t-m" x="372" y="105">step N</text>
+      <rect class="box-green" x="480" y="80" width="140" height="40"/><text class="t-m" x="508" y="105">step N+1</text>
+      <rect class="box" x="620" y="80" width="140" height="40"/><text class="t-m" x="648" y="105">step N+2</text>
+      <path class="ln-accent" d="M410 50 V80"/>
+      <text class="t-accent" x="365" y="42">지금(now)</text>
+      <text class="t-s" x="200" y="160">skew=1 → 이 세 창의 코드를 허용(약 ±30초)</text>
+      <path class="ln dash" d="M200 150 H620"/>
+
+      <rect class="box-red" x="340" y="190" width="420" height="50" rx="8"/>
+      <text class="t-b" x="356" y="212">totp_history (username, step) UNIQUE</text>
+      <text class="t-s" x="356" y="230">이미 쓴 step 이면 INSERT 가 IntegrityError → 거절</text>
+      <text class="t-s" x="30" y="212">같은 코드를 30초 안에</text>
+      <text class="t-s" x="30" y="230">두 번 넣어도 한 번만 통과</text>
+    </svg>
+    <figcaption>허용 창은 skew로 넓히되, 한 번 받아들인 스텝은 DB 유니크 제약으로 다시 못 쓰게 한다.</figcaption>
+  </figure>
+
+  <!-- ============================================================ -->
+  <h2 id="totp-impl">authelia-py의 TOTP 구현</h2>
+
+  <h3 id="totp-register">등록: 비밀 생성 → QR → 확인 코드</h3>
+  <p>
+    등록은 두 단계다. 첫 요청에서 비밀을 만들고 QR을 보여 주되 <strong>DB에 저장하지 않는다</strong>. 비밀은 세션의 <code>pending</code>에 10분 수명으로만 존재한다.
+    사용자가 앱에 등록한 뒤 생성된 코드를 입력해 <em>앱이 같은 비밀로 같은 값을 계산한다는 것</em>이 증명되어야 비로소 저장한다.
+    이 확인 단계가 없으면, QR 스캔이 실패했거나 알고리즘 파라미터를 무시하는 앱을 쓴 사용자가 스스로를 잠가 버린다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant U as 사용자 브라우저
+  participant A as authelia-py
+  participant R as Redis 세션
+  participant D as DB
+  U->>A: PUT 등록 시작 (ElevatedSession 필요)
+  A->>A: 비밀 생성 os.urandom 20바이트 → base32
+  A->>R: session.pending.totp_registration 저장 (10분)
+  A-->>U: otpauth URI + QR(SVG data URI)
+  U->>U: 인증 앱으로 스캔, 6자리 코드 확인
+  U->>A: POST 확인 코드
+  A->>R: pending 비밀 읽기, 만료 확인
+  A->>A: matching_step 으로 스텝 계산
+  A->>D: totp_configurations 저장 (secret = AES-GCM 암호문)
+  A->>D: totp_history 에 확인에 쓴 step 기록
+  A->>R: pending 제거
+  A-->>U: 완료 + 알림 메일(2FA 추가됨)
+    </pre>
+    <figcaption>TOTP 등록 시퀀스. 확인 코드조차 로그인에 재사용할 수 없도록 그 스텝을 소모 처리한다.</figcaption>
+  </figure>
+
+<pre data-file="app/domain/totp/services/totp_service.py"><code class="language-python">def _new_secret(self) -&gt; str:
+    nbytes = max(20, math.ceil(self._config.secret_size * 5 / 8))
+    return base64.b32encode(os.urandom(nbytes)).decode().rstrip("=")
+
+async def finish_registration(self, session: UserSessionSchema, token: str) -&gt; None:
+    pending = session.pending.get(PENDING_KEY)
+    if not pending or pending["expires_at"] &lt; utcnow().isoformat():
+        raise TOTPRegistrationError
+    step = matching_step(pending["secret"], pending["algorithm"], pending["digits"],
+                         pending["period"], token, self._config.skew)
+    if step is None:
+        raise AuthenticationFailedError("totp_registration_wrong_code")
+    await self._repo.save(TOTPConfigurationSchema(
+        # ...
+        secret=encrypt(pending["secret"].encode()),
+    ))
+    # The confirmation code itself cannot be replayed for sign-in.
+    await self._repo.consume_step(session.username, step, utcnow())
+    # ...</code></pre>
+
+  <p>
+    <code>secret_size</code>는 base32 <em>문자 수</em>다(문자당 5비트). 기본 32자면 20바이트 = 160비트로, RFC 4226이 권장하는 HMAC-SHA1 키 길이(160비트)와 일치한다.
+    <code>max(20, …)</code>는 설정이 작아도 160비트 아래로 내려가지 않게 하는 하한이다.
+  </p>
+
+  <h3 id="totp-replay">재사용 방지: 유니크 제약을 락으로 쓰기</h3>
+  <p>
+    RFC 6238 §5.2는 "검증자는 같은 OTP를 두 번 받아들이면 안 된다"고 권고한다. 어깨너머로 코드를 본 공격자, 또는 피싱 프록시가 같은 창 안에서 코드를 재제출하는 시나리오를 막기 위해서다.
+    가장 단순한 구현은 "마지막으로 쓴 스텝"을 저장하고 그보다 큰 것만 허용하는 방식이지만, 동시 요청 두 개가 같은 스텝을 거의 동시에 제출하면 read-then-write 경쟁이 생긴다.
+  </p>
+  <p>authelia-py는 "읽고 비교"하지 않고 <strong>그냥 INSERT하고, 유니크 제약 위반을 재사용으로 해석</strong>한다.</p>
+
+<pre data-file="app/domain/totp/repositories/totp_repository.py"><code class="language-python">async def consume_step(self, username: str, step: int, now: datetime) -&gt; bool:
+    """Record ``step`` as used. False when it was already used (replay)."""
+    self._session.add(TOTPHistory(username=username, step=step, created_at=now))
+    try:
+        await self._session.execute(
+            update(TOTPConfiguration)
+            .where(TOTPConfiguration.username == username)
+            .values(last_used_at=now)
+        )
+        await self._session.commit()
+    except IntegrityError:
+        await self._session.rollback()
+        return False
+    # ...
+    return True</code></pre>
+
+<pre data-file="app/domain/totp/repositories/models/totp.py"><code class="language-python">class TOTPHistory(Base):
+    """Time-steps already accepted per user — a code can be used only once."""
+    __tablename__ = "totp_history"
+    __table_args__ = (
+        UniqueConstraint("username", "step", name="uq_totp_history_step"),
+    )</code></pre>
+
+  <div class="compare">
+    <div class="bad">
+      <h4>대안: "마지막 스텝" 컬럼 비교</h4>
+      <p>SELECT로 last_step을 읽고, step &gt; last_step이면 UPDATE. 트랜잭션 격리 수준과 SELECT … FOR UPDATE에 의존하고, SQLite/MySQL 동작 차이를 신경 써야 한다. 또 skew 창 안에서 "이전 스텝" 코드를 늦게 입력하면 거부되는 부작용도 있다.</p>
+    </div>
+    <div class="good">
+      <h4>채택: (username, step) 유니크 INSERT</h4>
+      <p>DB가 원자성을 보장한다. 동시 요청 중 정확히 하나만 성공한다. 이력은 <code>storage cleanup</code>(<code>purge_history_before</code>)이 주기적으로 지운다 — skew 창보다 오래된 스텝은 어차피 다시 맞을 수 없으므로 보존할 이유가 없다.</p>
+    </div>
+  </div>
+
+  <h3 id="totp-encrypt">비밀은 왜 암호화해 저장하는가</h3>
+  <p>
+    TOTP 비밀은 비밀번호와 달리 <strong>해시할 수 없다</strong>. 검증하려면 서버가 원문 K로 HMAC을 다시 계산해야 하기 때문이다.
+    따라서 DB 덤프가 유출되면 모든 사용자의 2차 요소가 함께 복제된다. authelia-py는 <code>secret</code> 컬럼을 <code>LargeBinary</code>로 두고
+    <code>STORAGE_ENCRYPTION_KEY</code>에서 파생한 키로 AES-GCM 암호화한다(11장에서 키 교체와 함께 다룬다).
+    복호화가 실패하면 — 키가 바뀌었는데 재암호화를 안 했다면 — 로그에 오류를 남기고 인증을 실패시킨다. 조용히 통과시키는 실패 모드는 없다.
+  </p>
+
+<pre data-file="app/domain/totp/services/totp_service.py"><code class="language-python">async def verify(self, session, token, context) -&gt; None:
+    """Regulated check of ``token``. Raises ``AuthenticationFailedError``."""
+    username = session.username
+    await self._regulation.ensure_not_banned(username, context)
+    ok = await self._check(username, token)
+    await self._regulation.record(username, ok, "totp", context)
+    if not ok:
+        raise AuthenticationFailedError("totp_invalid")</code></pre>
+
+  <p>
+    검증은 1차 인증과 같은 <strong>규제(regulation)</strong> 틀 안에서 돈다(3장). 6자리 코드는 10<sup>6</sup>개뿐이라, 규제가 없으면 30초 × 3개 창 동안 무차별 대입이 현실적인 공격이 된다.
+    여기에 엔드포인트별 요청 수 제한(5장, 기본 <code>second_factor_totp</code>: 60초 30회 등)이 이중으로 걸린다.
+  </p>
+
+  <!-- ============================================================ -->
+  <h2 id="phishing">OTP의 한계: 실시간 피싱 중계</h2>
+
+  <p>
+    TOTP는 "비밀번호 유출"이라는 문제는 풀었지만 <strong>피싱</strong>은 풀지 못한다. 사용자가 가짜 사이트에 코드를 입력하면,
+    공격자의 서버(혹은 evilginx 류의 리버스 프록시 피싱 도구)가 그 코드를 30초 안에 진짜 사이트에 그대로 중계하면 끝이다.
+    문제의 본질은 OTP 값이 <em>어느 사이트에 제출되는지와 무관하게</em> 계산된다는 데 있다. 사람이 URL을 확인하는 것에 보안을 맡긴 셈이다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="OTP 피싱 중계와 WebAuthn origin 바인딩 비교">
+      <text class="t-accent" x="20" y="28">OTP: 값이 사이트와 무관 → 중계 가능</text>
+      <rect class="box" x="20" y="44" width="150" height="54" rx="8"/><text class="t-b" x="40" y="68">사용자</text><text class="t-s" x="40" y="86">코드 492039 입력</text>
+      <rect class="box-red" x="250" y="44" width="200" height="54" rx="8"/><text class="t-b" x="266" y="68">auth.examp1e.com</text><text class="t-s" x="266" y="86">피싱 프록시</text>
+      <rect class="box-green" x="530" y="44" width="200" height="54" rx="8"/><text class="t-b" x="546" y="68">auth.example.com</text><text class="t-s" x="546" y="86">진짜 포털</text>
+      <path class="ln-red" d="M170 71 H250" marker-end="url(#arrow-red)"/>
+      <path class="ln-red" d="M450 71 H530" marker-end="url(#arrow-red)"/>
+      <text class="t-s" x="456" y="62">그대로 중계</text>
+      <text class="t-s" x="740" y="68">유효! 세션</text>
+      <text class="t-s" x="740" y="86">탈취 성공</text>
+
+      <text class="t-accent" x="20" y="160">WebAuthn: 서명에 origin·RP ID가 들어감 → 중계 무의미</text>
+      <rect class="box" x="20" y="176" width="150" height="70" rx="8"/><text class="t-b" x="40" y="200">인증기</text><text class="t-s" x="40" y="218">RP ID 별 키쌍</text><text class="t-s" x="40" y="236">examp1e.com 키 없음</text>
+      <rect class="box-red" x="250" y="176" width="200" height="70" rx="8"/><text class="t-b" x="266" y="200">auth.examp1e.com</text><text class="t-s" x="266" y="218">브라우저가 origin 기록:</text><text class="t-m" x="266" y="236">https://auth.examp1e.com</text>
+      <rect class="box-green" x="530" y="176" width="200" height="70" rx="8"/><text class="t-b" x="546" y="200">auth.example.com</text><text class="t-s" x="546" y="218">expected_origin 불일치</text><text class="t-s" x="546" y="236">rpIdHash 불일치 → 거부</text>
+      <path class="ln-green" d="M250 211 H170" marker-end="url(#arrow-green)"/>
+      <path class="ln-red dash" d="M450 211 H530" marker-end="url(#arrow-red)"/>
+      <text class="t-s" x="20" y="285">브라우저가 clientDataJSON 에 실제 origin 을 넣고, 인증기는 RP ID 해시를 authenticatorData 에 넣어 함께 서명한다.</text>
+      <text class="t-s" x="20" y="307">사람이 URL 을 속아도 브라우저와 인증기는 속지 않는다 — 이것이 "피싱 저항성"의 정체다.</text>
+    </svg>
+    <figcaption>OTP는 사람에게 사이트 확인을 맡기고, WebAuthn은 그 판단을 브라우저와 인증기로 옮긴다.</figcaption>
+  </figure>
+
+  <div class="callout warn">
+    <span class="callout-title">푸시 피로(MFA fatigue)</span>
+    Duo 같은 푸시 승인도 같은 약점을 가진다. 공격자가 비밀번호를 가진 상태에서 푸시를 반복해 보내면 지친 사용자가 "승인"을 누른다.
+    2022년 무렵 여러 대형 침해 사고에서 이 수법이 쓰였다고 보도되었고, 이후 벤더들은 번호 매칭(number matching) 같은 완화책을 도입했다.
+    "가진 것" 요소라도 사람의 판단을 거치면 피싱 저항성은 없다.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="fido">U2F에서 FIDO2·WebAuthn, 그리고 패스키까지</h2>
+
+  <div class="timeline">
+    <div class="ev"><div class="when">2012~2013</div><div class="what">FIDO Alliance 결성</div>
+      <div class="desc">PayPal, Lenovo 등이 주도해 출범했고 Google·Yubico 등이 합류했다. 목표는 "비밀번호 의존을 줄이는 공개 인증 표준".</div></div>
+    <div class="ev major"><div class="when">2014</div><div class="what">U2F(Universal 2nd Factor) 1.0</div>
+      <div class="desc">Google과 Yubico가 설계한 USB 보안 키 프로토콜. 사이트(AppID)별로 키쌍을 만들고, 챌린지에 origin을 묶어 서명한다. 피싱 저항적인 2차 요소의 원형.</div></div>
+    <div class="ev"><div class="when">2018 보도</div><div class="what">"보안 키 도입 후 계정 피싱 피해 0건"</div>
+      <div class="desc">Google이 사내 전 직원에게 보안 키를 의무화한 뒤 업무 계정 피싱 탈취 사례가 없었다는 보도가 나오며 하드웨어 키의 효과가 널리 알려졌다.</div></div>
+    <div class="ev major"><div class="when">2019</div><div class="what">WebAuthn Level 1 — W3C 권고안</div>
+      <div class="desc">FIDO2 = W3C의 브라우저 API(WebAuthn) + FIDO의 인증기 프로토콜(CTAP2). U2F를 일반화해, 2차 요소뿐 아니라 비밀번호 없는 1차 인증까지 겨냥했다.</div></div>
+    <div class="ev major"><div class="when">2022</div><div class="what">패스키(Passkey)</div>
+      <div class="desc">Apple·Google·Microsoft가 공동으로 지원을 발표. 핵심 변화는 "동기화 가능한(multi-device) 자격증명" — 키가 기기에 묶이지 않고 플랫폼 계정(iCloud 키체인, Google 비밀번호 관리자 등)을 통해 백업·동기화된다.</div></div>
+  </div>
+
+  <div class="callout history">
+    <span class="callout-title">역사 — 왜 공개키인가</span>
+    OTP의 공유 비밀 모델은 서버도 비밀을 가져야 한다는 구조적 약점이 있다(앞 절의 "해시할 수 없다"). U2F/WebAuthn은 공개키 암호로 이 문제를 뒤집었다.
+    서버에는 <strong>공개키만</strong> 저장되므로 DB가 유출되어도 공격자가 얻는 것은 서명을 <em>검증</em>할 능력뿐이다.
+    authelia-py의 <code>webauthn_credentials.public_key</code>는 그래서 암호화 대상 컬럼이 아니다.
+  </div>
+
+  <h3 id="webauthn-terms">용어 정리</h3>
+  <table>
+    <thead><tr><th>용어</th><th>의미</th><th>authelia-py에서</th></tr></thead>
+    <tbody>
+      <tr><td>RP (Relying Party)</td><td>인증을 받는 웹사이트. RP ID는 보통 등록 가능한 도메인(예: <code>example.com</code>)</td><td><code>RelyingPartySchema(id, name, origin)</code> — 요청 호스트에서 결정</td></tr>
+      <tr><td>Authenticator</td><td>키쌍을 만들고 서명하는 주체. 플랫폼(Touch ID 등) 또는 로밍(USB/NFC 키)</td><td>—</td></tr>
+      <tr><td>Credential ID</td><td>인증기가 발급한 자격증명 식별자</td><td><code>credential_id</code>(base64url, 유니크)</td></tr>
+      <tr><td>User handle</td><td>RP가 정한 사용자 식별자(불투명 바이트, 최대 64바이트)</td><td><code>webauthn_users.user_handle</code> — 64바이트 난수</td></tr>
+      <tr><td>Attestation</td><td>등록 시 "이 키가 어떤 종류의 인증기에서 만들어졌는가"를 증명하는 진술</td><td><code>attestation_conveyance_preference</code>(기본 <code>indirect</code>)</td></tr>
+      <tr><td>Assertion</td><td>인증 시 챌린지에 대한 서명</td><td><code>verify_authentication_response</code></td></tr>
+      <tr><td>UV (User Verification)</td><td>인증기가 PIN·생체로 "그 사람"임을 확인했는가</td><td><code>user_verification</code>(기본 <code>preferred</code>)</td></tr>
+      <tr><td>Discoverable credential</td><td>인증기 안에 사용자 정보까지 저장된 자격증명(옛 이름 resident key). 아이디 입력 없이 로그인 가능</td><td>패스키 로그인 사용 시 <code>resident_key=PREFERRED</code></td></tr>
+      <tr><td>BE / BS 플래그</td><td>백업 가능(Backup Eligible)·백업됨(Backup State) — 동기화 패스키 식별</td><td><code>backup_eligible</code>, <code>backup_state</code></td></tr>
+    </tbody>
+  </table>
+
+  <!-- ============================================================ -->
+  <h2 id="webauthn-impl">WebAuthn 세리머니와 authelia-py 구현</h2>
+
+  <p>
+    authelia-py는 <a href="https://github.com/duo-labs/py_webauthn">py_webauthn</a> 라이브러리로 옵션 생성과 응답 검증을 하고, 그 주변 — 챌린지 보관, 1회성 보장, 자격증명 저장, 규제 — 을 직접 구현한다.
+    모든 세리머니 상태는 <code>session.pending</code>에 들어가며, 검증 <strong>전에</strong> 꺼내서 지운다.
+  </p>
+
+<pre data-file="app/domain/webauthn/services/webauthn_service.py"><code class="language-python">async def _take(self, session: UserSessionSchema, key: str) -&gt; dict[str, Any]:
+    """Pop the pending ceremony (single use) and check it has not expired."""
+    data = session.pending.get(key)
+    if data is None:
+        raise CeremonyError
+    session.pending = {k: v for k, v in session.pending.items() if k != key}
+    await self._sessions.save(session)
+    if datetime.fromisoformat(data["expires_at"]) &lt; utcnow():
+        raise CeremonyError
+    return data</code></pre>
+
+  <p>
+    "검증 후 삭제"가 아니라 "삭제 후 검증"인 점이 중요하다. 검증이 실패해도 챌린지는 이미 사라졌으므로, 같은 챌린지에 대해 여러 응답을 시도해 보는 공격이 불가능하다.
+    만료 검사도 삭제 뒤에 한다 — 만료된 챌린지가 세션에 남아 있을 이유가 없다.
+  </p>
+
+  <h3 id="webauthn-register">등록 (attestation)</h3>
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant B as 브라우저 (navigator.credentials)
+  participant K as 인증기
+  participant A as authelia-py
+  B->>A: PUT /secondfactor/webauthn/credential/register (설명, ElevatedSession)
+  A->>A: user handle 조회 또는 생성 (rp_id, username)
+  A->>A: generate_registration_options - challenge, excludeCredentials
+  A->>A: pending.webauthn_registration 저장 (timeout 60초)
+  A-->>B: PublicKeyCredentialCreationOptions
+  B->>K: create() - rp.id, user.id=handle, challenge
+  K->>K: 새 키쌍 생성, RP ID 해시와 함께 서명
+  K-->>B: attestationObject + clientDataJSON(origin, challenge)
+  B->>A: POST 등록 응답
+  A->>A: pending 꺼내고 삭제 (1회용)
+  A->>A: verify_registration_response - challenge, rp_id, origin 확인
+  A->>A: 공개키, sign_count, AAGUID, BE/BS, transports 저장
+  A-->>B: 201 Created + 알림 메일
+    </pre>
+    <figcaption>WebAuthn 등록. <code>excludeCredentials</code>로 같은 인증기를 두 번 등록하지 못하게 한다.</figcaption>
+  </figure>
+
+<pre data-file="app/domain/webauthn/services/webauthn_service.py"><code class="language-python">handle = await self._user_handle(rp.id, session.username)
+resident = (
+    ResidentKeyRequirement.PREFERRED
+    if self._config.enable_passkey_login
+    else ResidentKeyRequirement.DISCOURAGED
+)
+options = generate_registration_options(
+    rp_id=rp.id,
+    rp_name=rp.name,
+    user_name=session.username,
+    user_id=base64url_to_bytes(handle),
+    # ...
+    authenticator_selection=AuthenticatorSelectionCriteria(
+        resident_key=resident, user_verification=self._uv
+    ),
+    exclude_credentials=[_descriptor(c) for c in existing],
+)</code></pre>
+
+  <h4>user handle을 사용자명으로 쓰지 않는 이유</h4>
+  <p>
+    WebAuthn 명세는 <code>user.id</code>에 개인 식별 정보(이메일, 사용자명)를 넣지 말라고 권고한다. 인증기에 저장되고, 패스키 로그인 시 <code>userHandle</code>로 되돌아오며, 동기화되는 값이기 때문이다.
+    authelia-py는 <code>(rp_id, username)</code>마다 64바이트 난수 handle을 한 번 만들어 <code>webauthn_users</code> 테이블에 고정한다.
+    같은 사용자가 여러 키를 등록해도 handle은 같으므로, 인증기가 "같은 계정"으로 인식해 기존 패스키를 덮어쓸 수 있다.
+  </p>
+
+  <h3 id="webauthn-assert">인증 (assertion)과 sign count</h3>
+<pre data-file="app/domain/webauthn/services/webauthn_service.py"><code class="language-python">verified = verify_authentication_response(
+    credential=credential,
+    expected_challenge=base64url_to_bytes(pending["challenge"]),
+    expected_rp_id=rp.id,
+    expected_origin=rp.origin,
+    credential_public_key=stored.public_key,
+    credential_current_sign_count=stored.sign_count,
+    require_user_verification=require_uv,
+)
+# ...
+await self._repo.record_use(stored.credential_id, verified.new_sign_count,
+                            bool(verified.credential_backed_up), utcnow())</code></pre>
+
+  <p>
+    검증 단계에서 확인되는 것은 다음과 같다: (1) clientDataJSON의 <code>challenge</code>가 내가 발급한 것과 같은가, (2) <code>origin</code>이 기대하는 포털 origin인가,
+    (3) authenticatorData의 <code>rpIdHash</code>가 SHA-256(RP ID)와 같은가, (4) 저장된 공개키로 서명이 검증되는가, (5) UV가 요구되면 UV 플래그가 켜져 있는가,
+    (6) <strong>sign count</strong>가 저장값보다 커졌는가.
+  </p>
+  <p>
+    sign count는 인증기가 서명할 때마다 증가시키는 카운터다. 하드웨어 키가 복제되었다면 원본과 복제본이 각자 카운터를 올리므로 언젠가 서버가 "줄어든 값"을 보게 된다 — 복제 탐지 장치다.
+    다만 동기화 패스키는 여러 기기가 같은 키를 쓰므로 카운터를 항상 0으로 보내는 경우가 많고, 라이브러리는 양쪽이 0이면 검사를 건너뛴다.
+  </p>
+
+  <h3 id="webauthn-ownership">자격증명 소유자 확인</h3>
+  <p>2차 인증 단계에서는 "이 credential이 지금 세션의 사용자 것인가"를 추가로 확인한다. 서명이 유효하다는 것만으로는 부족하다 — 다른 사용자의 키로도 서명은 유효하다.</p>
+
+<pre data-file="app/domain/webauthn/services/webauthn_service.py"><code class="language-python">stored = await self._repo.get_by_credential_id(str(credential.get("id", "")))
+if stored is None or stored.username != username or stored.rp_id != rp.id:
+    raise AuthenticationFailedError("webauthn_unknown_credential")</code></pre>
+
+  <!-- ============================================================ -->
+  <h2 id="passkey">패스키 로그인: 1차 인증이자 2차 인증</h2>
+
+  <p>
+    패스키 로그인은 <code>allow_credentials=[]</code>로 옵션을 만든다. 서버가 "어느 키를 써라"고 지정하지 않으므로 브라우저는 이 RP에 대해 저장된 discoverable credential 목록을 사용자에게 보여 준다.
+    서버는 응답의 <code>id</code>(credential ID)로 사용자를 <em>역으로</em> 찾는다. 로그인 전이므로 세션은 익명이며, 챌린지를 담기 위해 익명 세션 쿠키를 먼저 내준다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+flowchart TD
+  S["GET /api/v1/firstfactor/passkey"] --> O["allow_credentials 비움 · 익명 세션 pending 에 챌린지"]
+  O --> B["브라우저: 계정 선택 + 생체/PIN"]
+  B --> P["POST /api/v1/firstfactor/passkey"]
+  P --> T{"pending 챌린지 있음?"}
+  T -- 아니오 --> F1["실패: passkey_no_challenge"]
+  T -- 예 --> C{"credential ID 로 저장된 키 찾기 · rp_id 일치?"}
+  C -- 아니오 --> F2["실패: unknown_credential"]
+  C -- 예 --> H{"userHandle 이 저장된 소유자와 일치?"}
+  H -- 아니오 --> F3["실패: handle_mismatch"]
+  H -- 예 --> R["규제 확인 후 서명 검증"]
+  R --> L1["mark_first_factor amr=hwk"]
+  L1 --> UV{"user_verified?"}
+  UV -- 예 --> L2["mark_second_factor amr=hwk,user,mfa"]
+  UV -- 아니오 --> L3["1FA 상태 · 다른 2FA 수단 요구"]
+    </pre>
+    <figcaption>패스키 로그인의 판정 흐름. UV가 있었다면 "소유 + 생체/PIN"이므로 두 요소로 인정한다.</figcaption>
+  </figure>
+
+<pre data-file="app/entrypoints/api/v1/endpoints/passkey.py"><code class="language-python">session = await sessions.mark_first_factor(
+    session, details, keep_me_logged_in=body.keep_me_logged_in, amr=["hwk"],
+)
+if result.user_verified:
+    # Possession (authenticator) + inherence/knowledge (UV) = two factors.
+    session = await sessions.mark_second_factor(session, ["hwk", "user"])
+write_session_cookie(response, sessions, session, request)</code></pre>
+
+  <p>
+    이 판단은 FIDO 진영의 공식 입장과도 일치한다: UV가 수행된 패스키 인증은 그 자체로 다중 요소다(기기 소유 + 기기 잠금 해제용 PIN/생체).
+    반대로 UV 없이(보안 키를 터치만 해서) 로그인했다면 소유 요소 하나뿐이므로 1FA로 기록하고, 다른 2FA 수단이 설정돼 있으면 그쪽으로 보낸다.
+    이 차이가 <code>amr</code>에 <code>"mfa"</code>가 들어가는지로 남아, 나중에 OIDC Bearer 인가가 "이 토큰의 로그인은 MFA였는가"를 판정할 근거가 된다.
+  </p>
+
+  <div class="callout tip">
+    <span class="callout-title">userHandle 교차 확인</span>
+    <code>verify_passkey</code>는 credential ID로 찾은 소유자와 응답의 <code>userHandle</code>이 가리키는 사용자가 같은지 확인한다.
+    정상 흐름에서는 항상 같지만, DB 불일치나 이전 등록의 잔재로 두 값이 어긋날 때 "다른 사용자로 로그인되는" 사고를 원천 차단하는 방어선이다.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="duo">Duo Push 연동</h2>
+
+  <p>
+    Duo는 Cisco가 인수한(2018) 상용 MFA 서비스로, 휴대폰 앱의 푸시 승인을 주력으로 한다. authelia-py는 Duo의 Auth API를 쓰는
+    <code>DuoAPIClient</code>(<span class="chip file">app/domain/duo/repositories/duo_client.py</span>)를 레포지토리 계층에 두고, 서비스는 "사전 인증(preauth) → 기기 선택 → 인증(auth)" 흐름을 조율한다.
+    외부 HTTP API 클라이언트를 <em>레포지토리</em>에 둔 것은 이 저장소의 일관된 규칙이다 — 서비스는 데이터가 DB에서 오든 HTTP에서 오든 모른다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+flowchart LR
+  A["sign()"] --> B["preauth(username, ip)"]
+  B -->|allow| OK["성공 기록 · 통과 (Duo 정책상 우회)"]
+  B -->|enroll| EN["등록 안내 (self-enrollment 켜진 경우 URL)"]
+  B -->|deny 등| NO["실패 기록 · 거절"]
+  B -->|auth| P{"저장된 기기·방법이 여전히 유효?"}
+  P -- 예 --> AU["auth(device, method)"]
+  P -- 아니오 --> ONE{"기기 1대 + push 지원?"}
+  ONE -- 예 --> SAVE["push 로 자동 선택 저장"] --> AU
+  ONE -- 아니오 --> SEL["select: 포털에 기기 목록 반환"]
+  AU -->|allow| OK2["성공 기록"]
+  AU -->|그 외| NO2["실패 기록 · duo_denied"]
+    </pre>
+    <figcaption>Duo 서명 흐름. 기기 선택은 <code>duo_devices</code> 테이블에 기억해 다음부터 묻지 않는다.</figcaption>
+  </figure>
+
+  <p>
+    <code>select_device</code>는 사용자가 고른 기기·방법이 <em>지금</em> preauth 응답의 capabilities에 실제로 있는지 다시 확인한 뒤에만 저장한다.
+    클라이언트가 보낸 기기 ID를 그대로 믿으면 존재하지 않는 기기나 지원하지 않는 방법(예: SMS)을 저장시켜 흐름을 꼬이게 할 수 있다.
+    Duo 역시 TOTP·WebAuthn과 똑같이 <code>regulation.ensure_not_banned</code>/<code>record</code>로 감싸져 있다.
+  </p>
+
+  <!-- ============================================================ -->
+  <h2 id="preference">선호 2FA 결정</h2>
+  <p>
+    한 사용자가 TOTP·WebAuthn·Duo를 모두 설정할 수 있으므로 포털은 "어느 화면을 먼저 보여 줄지"를 정해야 한다.
+    <code>PreferenceService.get_method</code>의 우선순위는 명확하다.
+  </p>
+
+<pre data-file="app/domain/preference/services/preference_service.py"><code class="language-python">async def get_method(self, username: str, configured: list[str] | None = None) -&gt; str:
+    """Stored preference → configured default → a method the user has set up → first."""
+    stored = await self._repo.get_method(username)
+    if stored in self._available:
+        return stored
+    if self._default in self._available:
+        return self._default
+    for method in configured or []:
+        if method in self._available:
+            return method
+    return self._available[0] if self._available else ""</code></pre>
+
+  <p>
+    저장된 선호라도 운영자가 그 방법을 꺼 버렸다면(<code>totp.disable: true</code>) 무시된다. "available"은 설정에서 계산된 활성 방법 목록이다.
+    이 순서 덕분에 설정 변경이 사용자 데이터 마이그레이션 없이 바로 반영된다.
+  </p>
+
+  <!-- ============================================================ -->
+  <h2 id="elevation">세션 상승(Elevation): 민감 작업 전 재확인</h2>
+
+  <p>
+    로그인한 세션이 탈취되었다고 가정해 보자(공용 PC에 남은 세션, XSS로 탈취된 쿠키 등). 공격자가 할 수 있는 최악의 일은 <strong>지속성 확보</strong>다 —
+    자신의 TOTP를 등록하거나, 피해자의 보안 키를 지우거나, 비밀번호를 바꾸는 것. 그러면 세션이 끝난 뒤에도 계정을 계속 소유한다.
+    이 위험을 줄이는 업계의 표준적 해법이 "sudo 모드", 즉 민감 작업 직전의 재인증이다(GitHub의 sudo mode 등).
+  </p>
+  <p>
+    authelia-py는 이를 <strong>이메일로 보낸 일회용 코드(OTC)</strong>로 구현한다. 세션 탈취자는 보통 피해자의 메일함까지는 갖지 못하므로, 메일함 소유 증명이 추가 장벽이 된다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="세션 상승 상태 전이">
+      <rect class="box" x="20" y="110" width="170" height="70" rx="10"/>
+      <text class="t-b" x="40" y="140">1FA/2FA 세션</text>
+      <text class="t-s" x="40" y="162">elevated_until 없음</text>
+
+      <rect class="box-amber" x="300" y="110" width="200" height="70" rx="10"/>
+      <text class="t-b" x="318" y="140">코드 발송됨</text>
+      <text class="t-s" x="318" y="162">digest 만 DB 저장 · 5분</text>
+
+      <rect class="box-green" x="620" y="110" width="220" height="70" rx="10"/>
+      <text class="t-b" x="638" y="140">상승된 세션</text>
+      <text class="t-s" x="638" y="162">elevated_until = now + 10분</text>
+
+      <path class="ln-accent" d="M190 145 H300" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="200" y="134">POST elevation</text>
+      <path class="ln-green" d="M500 145 H620" marker-end="url(#arrow-green)"/>
+      <text class="t-s" x="512" y="134">PUT 올바른 코드</text>
+
+      <path class="ln-red" d="M400 180 V240 H105 V180" marker-end="url(#arrow-red)"/>
+      <text class="t-s" x="150" y="262">5회 오입력 · 만료 · 메일의 "폐기" 링크 → 코드 무효</text>
+
+      <path class="ln dash" d="M730 110 V60 H105 V110" marker-end="url(#arrow)"/>
+      <text class="t-s" x="260" y="50">시간 경과 또는 DELETE elevation (상승 해제)</text>
+
+      <rect class="zone" x="620" y="200" width="220" height="80" rx="10"/>
+      <text class="t-accent" x="636" y="224">ElevatedSession 필요</text>
+      <text class="t-s" x="636" y="246">TOTP·WebAuthn 등록/삭제</text>
+      <text class="t-s" x="636" y="266">비밀번호 변경</text>
+      <path class="ln dash" d="M730 180 V200"/>
+    </svg>
+    <figcaption>세션 상승은 세션에 "만료 시각"을 하나 다는 것이다. 권한(level)을 바꾸지 않으므로 세션 ID도 재발급하지 않는다.</figcaption>
+  </figure>
+
+<pre data-file="app/domain/identity/services/elevation_service.py"><code class="language-python">async def finish(self, session: UserSessionSchema, code: str) -&gt; None:
+    if session.is_anonymous:
+        raise UnauthorizedError
+    now = utcnow()
+    record = await self._repo.latest_code(session.username, INTENT_ELEVATION)
+    if record is None or not record.usable(now):
+        raise AuthenticationFailedError("no_usable_code")
+    normalized = code.strip().upper().replace(" ", "").replace("-", "")
+    if not constant_time_equals(token_digest(normalized), record.code_digest):
+        await self._repo.register_code_attempt(record.public_id, MAX_CODE_ATTEMPTS, now)
+        raise AuthenticationFailedError("wrong_code")
+    if not await self._repo.consume_code(record.public_id, now):
+        raise AuthenticationFailedError("code_race")
+    await self._sessions.elevate(session, self._config.elevation_lifespan)</code></pre>
+
+  <ul>
+    <li><strong>digest만 저장</strong> — 코드 원문은 메일로만 간다. DB를 읽을 수 있는 사람도 코드를 알 수 없다.</li>
+    <li><strong>코드당 시도 횟수 제한</strong>(<code>MAX_CODE_ATTEMPTS = 5</code>) — 8자리 영숫자라도 무제한 시도는 허용하지 않는다. 여기에 엔드포인트 요청 수 제한이 겹친다.</li>
+    <li><strong><code>consume_code</code>의 원자적 소모</strong> — 같은 코드로 동시에 두 번 PUT해도 하나만 성공한다(<code>code_race</code>).</li>
+    <li><strong>사용자 입력 정규화</strong> — 공백·하이픈 제거, 대문자화. 메일에서 복사할 때 생기는 흔한 차이를 흡수한다.</li>
+    <li><strong>폐기 링크</strong> — 본인이 요청하지 않은 코드 메일을 받으면 링크로 무효화할 수 있다. 단, GET은 확인 페이지만 보여 주고 실제 폐기는 CSRF 보호된 POST다(메일 스캐너가 링크를 미리 열어도 폐기되지 않게, 5장).</li>
+  </ul>
+
+  <h3 id="elevation-guard">FastAPI 의존성으로 강제하기</h3>
+<pre data-file="app/entrypoints/api/dependencies.py"><code class="language-python">def require_elevated(
+    session: OneFactorSession, elevation: ElevationServiceDep
+) -&gt; UserSessionSchema:
+    elevation.require(session)
+    return session
+
+ElevatedSession = Annotated[UserSessionSchema, Depends(require_elevated)]</code></pre>
+  <p>
+    엔드포인트는 파라미터 타입을 <code>session: ElevatedSession</code>으로 선언하는 것만으로 보호된다. 검사를 서비스 내부 if문에 흩뿌리지 않고 타입 시그니처에 드러내기 때문에,
+    "이 엔드포인트가 상승을 요구하는가"를 grep 한 번으로 감사할 수 있다. 실제 사용처는 TOTP 등록·삭제, WebAuthn 등록·삭제, 비밀번호 변경이다.
+  </p>
+  <p>설정으로 정책을 조정할 수 있다.</p>
+  <table>
+    <thead><tr><th>설정 (<code>identity_validation.elevated_session</code>)</th><th>기본값</th><th>의미</th></tr></thead>
+    <tbody>
+      <tr><td><code>code_lifespan</code></td><td>5m</td><td>메일 코드 유효 시간</td></tr>
+      <tr><td><code>elevation_lifespan</code></td><td>10m</td><td>상승 상태 유지 시간</td></tr>
+      <tr><td><code>characters</code></td><td>8</td><td>코드 길이(6~20)</td></tr>
+      <tr><td><code>require_second_factor</code></td><td>false</td><td>2FA를 마친 세션만 상승 가능 (1FA 세션은 먼저 2FA)</td></tr>
+      <tr><td><code>skip_second_factor</code></td><td>false</td><td>이미 2FA를 마친 세션은 메일 코드 없이 상승된 것으로 간주</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout warn">
+    <span class="callout-title">첫 2FA 등록의 닭과 달걀</span>
+    아직 2FA가 하나도 없는 사용자가 첫 TOTP를 등록하려면 상승이 필요하고, <code>require_second_factor=true</code>라면 상승에는 2FA가 필요하다.
+    이 조합은 신규 사용자를 막을 수 있으므로 운영자는 "2FA 등록 경로"를 어떻게 열지(관리자 사전 등록, 초기에는 false로 운영 등)를 함께 설계해야 한다.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="cli">관리 CLI와 알림</h2>
+  <p>
+    사용자가 휴대폰을 잃어버리면 관리자가 2FA 장치를 지워 줘야 한다. authelia-py는 이를 웹 관리 화면이 아니라 CLI로 제공한다(공격 표면을 HTTP에 두지 않기 위해).
+  </p>
+<pre><code class="language-bash">uv run authelia-py storage user totp list
+uv run authelia-py storage user totp delete john --yes
+uv run authelia-py storage user totp export --output totp.yml       # 0600 파일, 복호화된 비밀 포함
+uv run authelia-py storage user webauthn list --username john
+uv run authelia-py storage user webauthn delete john --description "YubiKey"
+uv run authelia-py storage user webauthn export --output webauthn.yml</code></pre>
+  <p>
+    <code>totp export</code>는 복호화된 비밀을 담으므로 파일을 <code>0600</code>으로 만들고 경고를 출력한다 — 백업·이관용이지 일상 도구가 아니다.
+    한편 사용자 쪽에서 2FA 장치가 추가·삭제될 때마다 <code>NotificationService.send_event</code>가 메일을 보낸다. 공격자가 몰래 장치를 추가해도 피해자가 알아챌 기회를 주는 탐지 장치다.
+  </p>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>MFA는 서로 다른 범주의 요소를 결합해 공격자에게 이질적인 공격을 동시에 요구하는 것이다. authelia-py는 이를 <code>level</code>과 RFC 8176 <code>amr</code>로 기록한다.</li>
+      <li>TOTP = HMAC(K, ⌊t/30⌋) + dynamic truncation. authelia-py는 일치한 <em>스텝</em>을 계산하고, <code>(username, step)</code> 유니크 INSERT로 재사용을 원자적으로 막으며, 비밀은 해시할 수 없으니 AES-GCM으로 암호화한다.</li>
+      <li>OTP·푸시는 피싱 저항성이 없다. WebAuthn은 origin과 RP ID를 서명에 묶어 판단을 사람에게서 브라우저·인증기로 옮겼다.</li>
+      <li>세리머니 챌린지는 서버 세션 <code>pending</code>에 두고 "꺼내서 지운 뒤 검증"해 1회성을 보장한다.</li>
+      <li>패스키 로그인은 UV가 있으면 2FA로, 없으면 1FA로 기록한다. 이 차이가 <code>amr</code>의 <code>mfa</code>로 OIDC까지 전파된다.</li>
+      <li>민감 작업은 <code>ElevatedSession</code> 의존성이 이메일 OTC 기반 상승을 강제한다 — 세션 탈취자의 지속성 확보를 막는 장치다.</li>
+    </ul>
+  </div>
+
+  <h3 id="qa">스스로 점검</h3>
+  <details class="qa"><summary>TOTP 비밀을 bcrypt로 해시해 저장하면 안 되는 이유는?</summary>
+    <p>검증 시 서버가 원문 비밀로 HMAC을 계산해 사용자가 낸 코드와 비교해야 하기 때문이다. 해시에서는 원문을 되살릴 수 없으므로 검증 자체가 불가능하다. 그래서 가역 암호화(AES-GCM)를 쓰고 키 관리를 별도로 한다.</p></details>
+  <details class="qa"><summary>skew=1이면 공격자가 무차별 대입으로 맞출 확률은 얼마나 커지나?</summary>
+    <p>한 번 시도에 세 개 창의 코드 중 하나만 맞으면 되므로 약 3/10<sup>6</sup>. 규제(3회 실패 시 차단)와 요청 수 제한이 없으면 30초마다 새 코드 집합이 생기므로 장시간 시도하면 현실적인 확률이 된다. 그래서 TOTP 검증은 반드시 규제 안에서 돈다.</p></details>
+  <details class="qa"><summary>WebAuthn 챌린지를 검증 성공 후에 지우면 어떤 문제가 생기나?</summary>
+    <p>검증 실패 시 챌린지가 남아 있으므로, 같은 챌린지에 대해 여러 응답(예: 다른 credential)을 반복 제출해 볼 수 있다. 또 동시 요청 두 개가 같은 챌린지로 모두 성공하는 경쟁 조건이 생긴다. "꺼내서 지운 뒤 검증"이 1회성을 보장한다.</p></details>
+  <details class="qa"><summary>세션 상승 시에는 왜 세션 ID를 재발급하지 않나?</summary>
+    <p>세션 고정(fixation) 방어의 핵심은 "권한 수준(level)이 올라가는 순간" 공격자가 미리 알던 ID를 무효화하는 것이다. 상승은 level을 바꾸지 않고 이미 인증된 세션에 시간 제한 플래그를 다는 것이므로, 공격자가 그 ID를 이미 안다면 상승 이전부터 이미 세션을 쓸 수 있었다. 재발급의 실익이 없다.</p></details>
+</main>
+</body>
+</html>

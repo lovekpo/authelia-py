@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12. 위협 모델과 표준 지도 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+<style>
+  .threat-table td:first-child { font-weight: 700; white-space: nowrap; }
+  .threat-table td { font-size: 14px; }
+  .gloss { display: grid; grid-template-columns: 170px 1fr; gap: 0; border-top: 1px solid var(--line); margin-bottom: 24px; }
+  .gloss dt, .gloss dd { margin: 0; padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 14.5px; }
+  .gloss dt { font-weight: 700; font-family: var(--mono); font-size: 13px; background: var(--bg-soft); }
+  @media (max-width: 700px) { .gloss { grid-template-columns: 1fr; } .gloss dt { border-bottom: 0; } }
+  .stride { display: inline-block; font-family: var(--mono); font-weight: 800; font-size: 12px; width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 4px; color: #fff; margin-right: 2px; }
+  .s-S { background: #c0392b; } .s-T { background: #b26b00; } .s-R { background: #6b46c1; }
+  .s-I { background: #2f5fd0; } .s-D { background: #1f8a5b; } .s-E { background: #333; }
+</style>
+</head>
+<body data-chapter="12">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 12</div>
+  <h1>위협 모델과 표준 지도</h1>
+  <p class="lead">
+    앞의 열한 장은 기능 단위로 코드를 읽었다. 마지막 장은 관점을 뒤집어 <strong>공격자</strong>의 시선으로 같은 시스템을 다시 본다.
+    "어디를 공격할 수 있는가 → 그 공격을 무엇이 막는가 → 그 방어는 코드 어디에 있는가"를 한 장에 모으고,
+    이 가이드가 다룬 표준들을 연표와 의존 관계 그래프로 정리한다. 마지막으로 용어집과 실습 과제를 남긴다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>신뢰 경계와 공격 표면을 그리는 법, STRIDE로 위협을 분류하는 법</li>
+      <li>20여 가지 공격 시나리오와 authelia-py의 방어 지점(파일 단위)</li>
+      <li>심층 방어(defense in depth)와 fail-open / fail-closed 판단 기준</li>
+      <li>Authelia(Go) 원본과의 차이, 의도적으로 구현하지 않은 것</li>
+      <li>1990년대부터 2025년까지 인증·인가 표준의 흐름과 상호 의존 관계</li>
+      <li>핵심 용어 40여 개, 더 읽을 자료, 이해도를 확인할 실습 과제</li>
+    </ul>
+  </div>
+
+  <h2 id="method">위협 모델링: 무엇을 지키는가</h2>
+  <p>
+    위협 모델링은 거창한 문서 작업이 아니라 네 가지 질문에 답하는 일이다.
+    <em>무엇을 만들고 있나? 무엇이 잘못될 수 있나? 그에 대해 무엇을 하나? 충분히 했나?</em>
+    authelia-py에서 지키는 자산(asset)은 다음과 같다.
+  </p>
+  <div class="cards">
+    <div class="card"><span class="tag">ASSET</span><h4>신원 판단</h4><p>"이 요청은 alice가 2FA까지 마친 것"이라는 판단 자체. 위조되면 보호 대상 앱 전체가 뚫린다.</p></div>
+    <div class="card"><span class="tag">ASSET</span><h4>자격 증명</h4><p>비밀번호, TOTP 비밀, 세션 ID, OAuth 코드·토큰, 재설정 링크, OTC, 클라이언트 비밀.</p></div>
+    <div class="card"><span class="tag">ASSET</span><h4>서명·암호 키</h4><p>OIDC 서명 키, <code>OIDC_HMAC_SECRET</code>, <code>STORAGE_ENCRYPTION_KEY</code>.</p></div>
+    <div class="card"><span class="tag">ASSET</span><h4>가용성</h4><p>SSO가 멈추면 뒤의 모든 앱이 멈춘다. 인증 서버는 단일 장애점이다.</p></div>
+    <div class="card"><span class="tag">ASSET</span><h4>프라이버시</h4><p>계정 존재 여부, 사용자 이메일, 섹터별 <code>sub</code>로 인한 추적 가능성.</p></div>
+    <div class="card"><span class="tag">ASSET</span><h4>감사 기록</h4><p>인증 로그·차단 이력. 사고 후 무엇이 일어났는지 재구성할 수 있어야 한다.</p></div>
+  </div>
+
+  <div class="callout history">
+    <span class="callout-title">배경: STRIDE</span>
+    STRIDE는 1990년대 말 Microsoft의 Loren Kohnfelder와 Praerit Garg가 정리한 위협 분류이고, 2000년대 Microsoft SDL을 통해 업계에 퍼졌다.
+    Spoofing(위장) · Tampering(변조) · Repudiation(부인) · Information disclosure(정보 노출) · Denial of service(서비스 거부) · Elevation of privilege(권한 상승)의 머리글자다.
+    각각은 인증 · 무결성 · 부인 방지 · 기밀성 · 가용성 · 인가라는 보안 속성의 "반대말"이다. 인증 서버는 특히 S와 E가 거의 모든 위협의 최종 목표가 된다.
+    OAuth에 특화된 위협 목록으로는 <span class="chip rfc">RFC 6819</span>(2013)과 그것을 갱신한 <span class="chip rfc">RFC 9700</span>(2025, OAuth 2.0 Security BCP)이 있다.
+  </div>
+
+  <h2 id="surface">공격 표면 지도</h2>
+  <figure>
+    <svg viewBox="0 0 860 460" role="img" aria-label="authelia-py의 신뢰 경계와 공격 표면">
+      <rect class="zone" x="10" y="10" width="200" height="440" rx="10" style="stroke:var(--red)"/>
+      <text class="t-accent" x="24" y="34" style="fill:var(--red)">인터넷 (신뢰 없음)</text>
+      <rect class="box" x="26" y="56" width="168" height="54" rx="8"/>
+      <text class="t-b" x="40" y="80">사용자 브라우저</text>
+      <text class="t-s" x="40" y="98">쿠키 · 리다이렉트</text>
+      <rect class="box-red" x="26" y="130" width="168" height="54" rx="8"/>
+      <text class="t-b" x="40" y="154">공격자 브라우저</text>
+      <text class="t-s" x="40" y="172">대입 · 위조 헤더</text>
+      <rect class="box" x="26" y="204" width="168" height="54" rx="8"/>
+      <text class="t-b" x="40" y="228">OIDC 클라이언트</text>
+      <text class="t-s" x="40" y="246">RP (일부는 악성)</text>
+      <rect class="box-red" x="26" y="278" width="168" height="54" rx="8"/>
+      <text class="t-b" x="40" y="302">악성 형제 서브도메인</text>
+      <text class="t-s" x="40" y="320">상위 도메인 쿠키 심기</text>
+      <rect class="box" x="26" y="352" width="168" height="54" rx="8"/>
+      <text class="t-b" x="40" y="376">메일 보안 스캐너</text>
+      <text class="t-s" x="40" y="394">링크 미리 열기</text>
+
+      <rect class="zone" x="240" y="10" width="170" height="440" rx="10" style="stroke:var(--amber)"/>
+      <text class="t-accent" x="254" y="34" style="fill:var(--amber)">DMZ</text>
+      <rect class="box-amber" x="254" y="170" width="142" height="90" rx="8"/>
+      <text class="t-b" x="268" y="198">리버스 프록시</text>
+      <text class="t-s" x="268" y="220">XFF 덧붙임</text>
+      <text class="t-s" x="268" y="238">Remote-* 덮어쓰기</text>
+
+      <rect class="zone" x="440" y="10" width="410" height="440" rx="10" style="stroke:var(--green)"/>
+      <text class="t-accent" x="454" y="34" style="fill:var(--green)">내부망 (신뢰 영역)</text>
+      <rect class="box-accent" x="456" y="60" width="200" height="200" rx="8"/>
+      <text class="t-b" x="470" y="86">authelia-py</text>
+      <text class="t-s" x="470" y="112">① forward-auth /api/v1/authz</text>
+      <text class="t-s" x="470" y="134">② 포털 HTML 폼</text>
+      <text class="t-s" x="470" y="156">③ JSON API /api/v1</text>
+      <text class="t-s" x="470" y="178">④ OIDC /api/oidc/*</text>
+      <text class="t-s" x="470" y="200">⑤ discovery · JWKS</text>
+      <text class="t-s" x="470" y="222">⑥ CLI (운영자)</text>
+      <rect class="box" x="680" y="60" width="154" height="56" rx="8"/>
+      <text class="t-b" x="694" y="94">보호 대상 앱</text>
+      <rect class="box-green" x="680" y="150" width="154" height="46" rx="8"/>
+      <text class="t-b" x="694" y="179">MySQL</text>
+      <rect class="box-amber" x="680" y="210" width="154" height="46" rx="8"/>
+      <text class="t-b" x="694" y="239">Redis</text>
+      <rect class="box" x="680" y="270" width="154" height="46" rx="8"/>
+      <text class="t-b" x="694" y="299">LDAP · SMTP · Duo</text>
+      <rect class="box-violet" x="456" y="290" width="200" height="66" rx="8"/>
+      <text class="t-b" x="470" y="316">비밀 (env / SSM)</text>
+      <text class="t-s" x="470" y="338">저장 키 · HMAC · 서명 키</text>
+      <rect class="box" x="456" y="376" width="200" height="56" rx="8"/>
+      <text class="t-b" x="470" y="402">로그 · Sentry</text>
+      <text class="t-s" x="470" y="420">외부 시스템으로 흐름</text>
+
+      <path class="ln" d="M194 83 L254 200" marker-end="url(#arrow)"/>
+      <path class="ln-red" d="M194 157 L254 210" marker-end="url(#arrow-red)"/>
+      <path class="ln" d="M194 231 L254 230" marker-end="url(#arrow)"/>
+      <path class="ln-red dash" d="M194 305 L254 245" marker-end="url(#arrow-red)"/>
+      <path class="ln dash" d="M194 379 L254 255" marker-end="url(#arrow)"/>
+      <path class="ln" d="M396 200 L456 160" marker-end="url(#arrow)"/>
+      <path class="ln" d="M396 230 Q560 20 680 88" marker-end="url(#arrow)"/>
+      <path class="ln" d="M656 160 L680 173" marker-end="url(#arrow)"/>
+      <path class="ln" d="M656 220 L680 233" marker-end="url(#arrow)"/>
+      <path class="ln" d="M656 250 L680 290" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>세 개의 신뢰 경계(인터넷 → DMZ → 내부망). 경계를 넘는 모든 화살표가 공격 표면이다. 특히 프록시가 덧붙이는 헤더는 "프록시를 거쳤을 때만" 믿을 수 있다.</figcaption>
+  </figure>
+
+  <h3 id="stride-map">STRIDE로 본 주요 위협</h3>
+  <table>
+    <thead><tr><th>분류</th><th>authelia-py에서의 대표 위협</th><th>핵심 방어</th></tr></thead>
+    <tbody>
+      <tr><td><span class="stride s-S">S</span> 위장</td><td>비밀번호 대입, 세션 탈취·고정, 위조 <code>Remote-User</code>, 위조 XFF로 네트워크 규칙 통과, 클라이언트 assertion 재전송</td><td>규제, ID 재발급, 신뢰 프록시, jti 1회성</td></tr>
+      <tr><td><span class="stride s-T">T</span> 변조</td><td><code>auth_after</code> 조작으로 재인증 회피, PKCE 없는 코드 주입, JWT 알고리즘 혼동</td><td>HMAC 서명, PKCE, 알고리즘 화이트리스트</td></tr>
+      <tr><td><span class="stride s-R">R</span> 부인</td><td>"그 로그인 내가 안 했다"</td><td><code>authentication_logs</code>(IP·URI·성공 여부), 차단 이력 보존</td></tr>
+      <tr><td><span class="stride s-I">I</span> 정보 노출</td><td>사용자 열거, 타이밍 차이, 로그에 토큰 노출, DB 덤프에서 비밀 복원, RP 간 사용자 추적</td><td>응답 균일화·지연 패딩, 로그 마스킹, digest/암호화, 섹터별 opaque <code>sub</code></td></tr>
+      <tr><td><span class="stride s-D">D</span> 서비스 거부</td><td>무차별 요청, 정당한 사용자를 차단시키는 의도적 실패</td><td>요청 수 제한(429), 차단 시간 상한, IP 모드 병행</td></tr>
+      <tr><td><span class="stride s-E">E</span> 권한 상승</td><td>1FA만으로 2FA 자원 접근, 오픈 리다이렉트로 피싱, CSRF로 2FA 장치 등록, refresh로 스코프 확장</td><td>정책 × 인증 레벨, 안전 리다이렉트 검사, CSRF·elevation, 스코프 축소만 허용</td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="attack-defense">공격 → 방어 매핑</h2>
+  <p>
+    아래 표는 이 가이드 전체의 "색인" 역할을 한다. 각 행의 파일을 열어 방어가 실제로 어떻게 작동하는지 확인해 보길 권한다.
+    "관련 장" 링크는 원리 설명으로 이어진다.
+  </p>
+
+  <h3 id="ad-authn">인증 계층</h3>
+  <table class="threat-table">
+    <thead><tr><th>공격</th><th>시나리오</th><th>방어와 위치</th><th>장</th></tr></thead>
+    <tbody>
+      <tr><td>브루트포스 · 크리덴셜 스터핑</td><td>유출된 아이디/비밀번호 목록을 대량 시도</td><td>최근 <code>max_retries</code>번이 모두 실패이고 <code>find_time</code> 안이면 <code>ban_time</code> 동안 차단. 사용자/IP 두 모드. 관리자 수동 차단.<br><span class="chip file">app/domain/regulation/services/regulation_service.py</span></td><td><a href="03-first-factor.html">03</a></td></tr>
+      <tr><td>사용자 열거</td><td>"없는 계정"과 "틀린 비밀번호"의 응답 차이로 계정 존재 확인</td><td>사유와 무관하게 동일한 401, 사유는 로그에만. 재설정 시작은 항상 같은 응답 + 메일 백그라운드 발송.<br><span class="chip file">app/domain/authentication/services/first_factor_service.py</span> <span class="chip file">app/domain/identity/services/password_reset_service.py</span></td><td><a href="03-first-factor.html">03</a></td></tr>
+      <tr><td>타이밍 공격</td><td>해시 계산 유무로 응답 시간이 달라 계정 존재가 드러남</td><td>실패 응답을 최소 시간(+지터)까지 패딩, 재설정 시작도 최소 시간 맞춤. 비밀 비교는 <code>hmac.compare_digest</code>.<br><span class="chip file">app/infrastructure/crypto.py</span></td><td><a href="03-first-factor.html">03</a></td></tr>
+      <tr><td>TOTP 재사용</td><td>어깨 너머로 본 6자리를 같은 30초 안에 재사용</td><td>사용한 time-step을 <code>totp_history</code>에 (username, step) 유니크로 기록.<br><span class="chip file">app/domain/totp/services/totp_service.py</span></td><td><a href="04-second-factor.html">04</a></td></tr>
+      <tr><td>인증기 복제</td><td>WebAuthn 자격 증명 복제</td><td>저장된 서명 카운터(<code>sign_count</code>)를 검증 라이브러리에 넘겨 카운터가 줄어든 응답을 거부(카운터를 쓰지 않는 인증기는 0으로 고정).<br><span class="chip file">app/domain/webauthn/services/webauthn_service.py</span></td><td><a href="04-second-factor.html">04</a></td></tr>
+      <tr><td>민감 작업 탈취</td><td>잠깐 비운 PC에서 2FA 장치 추가·비밀번호 변경</td><td>이메일 OTC로 세션 상승(elevation) 필수, 시도 횟수·만료 제한.<br><span class="chip file">app/domain/identity/services/elevation_service.py</span></td><td><a href="04-second-factor.html">04</a></td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="ad-web">세션·웹 계층</h3>
+  <table class="threat-table">
+    <thead><tr><th>공격</th><th>시나리오</th><th>방어와 위치</th><th>장</th></tr></thead>
+    <tbody>
+      <tr><td>세션 고정</td><td>공격자가 심은 세션 ID로 피해자가 로그인</td><td>1FA·2FA 등 권한 변경마다 세션 ID 재발급.<br><span class="chip file">app/domain/session/services/session_service.py</span></td><td><a href="05-session-web-security.html">05</a></td></tr>
+      <tr><td>세션 탈취</td><td>XSS·평문 전송·저장소 덤프로 세션 ID 획득</td><td>HttpOnly·Secure 쿠키, Redis 키는 ID의 SHA-256, 비활성 타임아웃.<br><span class="chip file">app/entrypoints/api/session_cookie.py</span> <span class="chip file">app/domain/session/repositories/session_repository.py</span></td><td><a href="05-session-web-security.html">05</a></td></tr>
+      <tr><td>CSRF (HTML 폼)</td><td>다른 사이트가 로그아웃·재설정 폼을 자동 제출</td><td>double-submit 토큰, HTTPS에서는 <code>__Host-authelia_csrf</code>라 형제 서브도메인이 심을 수 없음.<br><span class="chip file">app/entrypoints/web/rendering.py</span></td><td><a href="05-session-web-security.html">05</a></td></tr>
+      <tr><td>CSRF (JSON API)</td><td><code>text/plain</code> 단순 요청으로 preflight 없이 상태 변경</td><td>변경 메서드는 본문이 없어도 <code>application/json</code> 필수(415). CORS를 열지 않아 preflight가 방어선.<br><span class="chip file">app/entrypoints/api/json_only.py</span></td><td><a href="05-session-web-security.html">05</a></td></tr>
+      <tr><td>오픈 리다이렉트</td><td><code>?rd=https://evil.example</code>로 로그인 후 피싱 사이트 이동, <code>\</code>·공백 등으로 파서 차이 악용</td><td>보호 도메인의 절대 URL만, 호스트는 LDH 문자만, <code>\</code>·제어문자 거부.<br><span class="chip file">app/domain/session/services/cookie_resolver.py</span></td><td><a href="05-session-web-security.html">05</a></td></tr>
+      <tr><td>링크 스캐너</td><td>메일 보안 제품이 링크를 미리 열어 재설정 링크·OTC가 폐기됨</td><td>GET은 확인 페이지만, 실제 폐기는 CSRF 보호 POST.<br><span class="chip file">app/entrypoints/web/router.py</span></td><td><a href="05-session-web-security.html">05</a></td></tr>
+      <tr><td>요청 폭주</td><td>재설정 메일 폭탄, OTC·토큰 엔드포인트 대입</td><td>엔드포인트별 IP 고정 창(429 + <code>Retry-After</code>), IPv6는 /64 단위.<br><span class="chip file">app/entrypoints/api/rate_limit.py</span></td><td><a href="05-session-web-security.html">05</a></td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="ad-proxy">프록시·인가 계층</h3>
+  <table class="threat-table">
+    <thead><tr><th>공격</th><th>시나리오</th><th>방어와 위치</th><th>장</th></tr></thead>
+    <tbody>
+      <tr><td>X-Forwarded-* 위조</td><td><code>X-Forwarded-For: 10.0.0.1</code>로 내부망 규칙 통과, 규제·요청 제한 우회</td><td><code>server.trusted_proxies</code> 피어에서 온 헤더만 신뢰, uvicorn <code>proxy_headers</code> 끔.<br><span class="chip file">app/entrypoints/api/dependencies.py</span> <span class="chip file">app/entrypoints/gunicorn_conf.py</span></td><td><a href="06-forward-auth.html">06</a></td></tr>
+      <tr><td>신원 헤더 위조</td><td>클라이언트가 <code>Remote-User: admin</code>을 직접 보냄</td><td>authelia-py는 응답 헤더로만 신원을 주고, 프록시가 <code>authResponseHeaders</code>로 덮어쓴다. e2e <code>test_identity_headers_cannot_be_forged</code>.<br><span class="chip file">app/entrypoints/api/v1/endpoints/authz.py</span></td><td><a href="06-forward-auth.html">06</a></td></tr>
+      <tr><td>인증 레벨 우회</td><td>1FA 세션으로 <code>two_factor</code> 자원 접근</td><td>첫 매칭 규칙의 정책 × 세션 인증 레벨. 익명에게 subject 규칙이 걸리면 먼저 로그인 요구.<br><span class="chip file">app/domain/authorization/services/authorizer.py</span> <span class="chip file">app/domain/authorization/services/authz_service.py</span></td><td><a href="06-forward-auth.html">06</a></td></tr>
+      <tr><td>Bearer 토큰 오용</td><td>다른 서비스용 액세스 토큰으로 이 앱 통과</td><td><code>authelia.bearer.authz</code> 스코프 + 토큰 audience와 클라이언트 등록 audience 모두에 URL이 속해야 함(경로 세그먼트 접두사).<br><span class="chip file">app/domain/oidc/services/bearer_authz_service.py</span></td><td><a href="06-forward-auth.html">06</a></td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="ad-oidc">OAuth 2.0 / OIDC 계층</h3>
+  <table class="threat-table">
+    <thead><tr><th>공격</th><th>시나리오</th><th>방어와 위치</th><th>장</th></tr></thead>
+    <tbody>
+      <tr><td>Host 헤더로 issuer 조작</td><td>임의 Host로 discovery를 불러 다른 issuer·<code>aud</code>를 갖는 문서 생성</td><td>issuer는 쿠키 도메인 설정에서만, 설정 밖 Host는 400.<br><span class="chip file">app/entrypoints/api/oidc/dependencies.py</span></td><td><a href="09-oidc-authorize.html">09</a></td></tr>
+      <tr><td>리다이렉트 URI 조작</td><td>등록되지 않은 URI, <code>javascript:</code> 스킴, fragment로 코드 탈취</td><td>정확 일치, 설정 단계에서 실행 스킴·fragment 금지.<br><span class="chip file">app/infrastructure/config.py</span> <span class="chip file">app/domain/oidc/services/authorize_service.py</span></td><td><a href="09-oidc-authorize.html">09</a></td></tr>
+      <tr><td>코드 가로채기</td><td>모바일 커스텀 스킴 탈취 등으로 공격자가 코드를 받음</td><td>PKCE(S256 기본, <code>plain</code>은 설정으로만), 비교는 상수 시간.<br><span class="chip file">app/domain/oidc/services/token_service.py</span></td><td><a href="09-oidc-authorize.html">09</a></td></tr>
+      <tr><td>코드 주입 · CSRF 로그인</td><td>공격자 계정의 코드를 피해자 세션에 주입</td><td>PKCE가 세션과 코드를 묶음, <code>state</code>/<code>nonce</code>는 RP 책임, 토큰 교환 시 <code>redirect_uri</code> 일치 확인.</td><td><a href="09-oidc-authorize.html">09</a></td></tr>
+      <tr><td>믹스업</td><td>여러 AS를 쓰는 RP가 응답의 출처 AS를 혼동</td><td>인가 응답에 <code>iss</code> 파라미터 포함 <span class="chip rfc">RFC 9207</span>, discovery에 <code>authorization_response_iss_parameter_supported</code>.<br><span class="chip file">app/domain/oidc/services/authorize_service.py</span></td><td><a href="09-oidc-authorize.html">09</a></td></tr>
+      <tr><td>재인증 회피</td><td><code>prompt=login</code>/<code>max_age</code> 흐름의 <code>auth_after</code> 값을 조작</td><td><code>auth_after</code>는 HMAC 서명값, 서명 불일치는 무시.<br><span class="chip file">app/domain/oidc/services/authorize_service.py</span></td><td><a href="09-oidc-authorize.html">09</a></td></tr>
+      <tr><td>요청 파라미터 변조</td><td>브라우저를 지나며 scope·redirect_uri가 바뀜</td><td>PAR로 요청을 백채널에 먼저 등록, <code>request_uri</code>는 1회성(HMAC digest 저장).</td><td><a href="09-oidc-authorize.html">09</a></td></tr>
+      <tr><td>코드 재사용</td><td>유출된 코드를 두 번째로 교환</td><td>재사용 감지 시 같은 <code>grant_id</code>로 발급된 토큰 전부 폐기 <span class="chip rfc">RFC 6749 §4.1.2</span>, <code>mark_used</code> 경쟁 조건도 같은 처리.<br><span class="chip file">app/domain/oidc/services/token_service.py</span></td><td><a href="10-oidc-token.html">10</a></td></tr>
+      <tr><td>refresh 토큰 탈취</td><td>유출된 refresh 토큰으로 장기 접근</td><td>회전(rotation) + 옛 토큰 재제출 시 grant 전체 폐기, refresh로 스코프 확장 불가, 사용자 삭제 시 폐기.<br><span class="chip file">app/domain/oidc/services/token_service.py</span></td><td><a href="10-oidc-token.html">10</a></td></tr>
+      <tr><td>클라이언트 assertion 재전송</td><td>가로챈 <code>private_key_jwt</code> assertion으로 클라이언트 위장</td><td><code>jti</code>를 kind <code>assertion</code> 토큰으로 기록해 1회만 허용, 너무 긴 수명 거부, <code>aud</code>는 설정된 issuer 기준.<br><span class="chip file">app/domain/oidc/services/client_auth.py</span></td><td><a href="10-oidc-token.html">10</a></td></tr>
+      <tr><td>JWT 알고리즘 혼동</td><td><code>alg: none</code>이나 HS256에 공개키를 HMAC 비밀로 쓰기</td><td>검증 알고리즘을 서버가 고정(클라이언트에 지정된 <code>token_endpoint_auth_signing_alg</code>, 없으면 등록된 공개키의 알고리즘), 헤더의 <code>alg</code>를 믿지 않음 <span class="chip rfc">RFC 8725</span>.<br><span class="chip file">app/domain/oidc/services/client_auth.py</span></td><td><a href="08-oidc-jose.html">08</a></td></tr>
+      <tr><td>RP 간 사용자 추적</td><td>여러 RP가 같은 <code>sub</code>로 사용자를 연결</td><td>섹터별 opaque 식별자 <code>user_opaque_identifiers</code>.</td><td><a href="08-oidc-jose.html">08</a></td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="ad-storage">저장소·운영 계층</h3>
+  <table class="threat-table">
+    <thead><tr><th>공격 / 사고</th><th>시나리오</th><th>방어와 위치</th><th>장</th></tr></thead>
+    <tbody>
+      <tr><td>DB 유출</td><td>백업 파일이 외부로 샘</td><td>토큰·링크는 digest만, OIDC는 HMAC, TOTP 비밀은 AES-GCM. 키는 DB 밖.<br><span class="chip file">app/infrastructure/crypto.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
+      <tr><td>로그 유출</td><td>접근 로그의 <code>?token=</code>·<code>?code=</code></td><td><code>RedactQueryFilter</code>, SQLAlchemy <code>hide_parameters</code>.<br><span class="chip file">app/infrastructure/log.py</span> <span class="chip file">app/infrastructure/database.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
+      <tr><td>서명 키 유출</td><td>OIDC 서명 키가 새면 임의 ID 토큰 위조 가능</td><td>공개 → 전환 → 퇴역 순서의 무중단 교체.<br><span class="chip file">app/domain/oidc/services/keys.py</span></td><td><a href="08-oidc-jose.html">08</a></td></tr>
+      <tr><td>저장 키 불일치</td><td>틀린 키로 기동해 데이터가 두 키로 섞임</td><td>기동 시 검증값으로 확인, 교체는 단일 트랜잭션.<br><span class="chip file">app/domain/encryption/services/encryption_service.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
+      <tr><td>위험한 기본값</td><td>운영에서 개발용 키·<code>memory://</code>·<code>http://</code> 포털</td><td><code>APP_ENV=production</code> 부팅 거부.<br><span class="chip file">app/infrastructure/config.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
+      <tr><td>Redis 장애</td><td>Redis가 멈추거나 응답 없음</td><td>소켓 타임아웃으로 요청 고착 방지, 요청 수 제한은 fail-open(규제는 DB가 계속 담당), Sentinel 페일오버 추종.<br><span class="chip file">app/infrastructure/redis.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
+      <tr><td>공급망</td><td>의존성 취약점</td><td>CI pip-audit(주간 스케줄 포함), Dependabot.</td><td><a href="11-storage-operations.html">11</a></td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="depth">심층 방어와 실패 모드</h2>
+  <p>
+    표를 훑으면 한 공격을 막는 장치가 하나가 아님을 알 수 있다. 예를 들어 비밀번호 대입은 요청 수 제한(Redis) → 규제(DB) → 지연 패딩 → 2FA로 겹겹이 막힌다.
+    어느 한 층이 실패해도 다음 층이 남게 하는 것이 심층 방어다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 380" role="img" aria-label="비밀번호 대입 공격에 대한 심층 방어 레이어">
+      <rect class="box-red" x="20" y="160" width="120" height="60" rx="8"/>
+      <text class="t-b" x="44" y="186">공격자</text>
+      <text class="t-s" x="34" y="206">초당 수백 회</text>
+
+      <rect class="box" x="170" y="30" width="110" height="320" rx="8"/>
+      <text class="t-b" x="184" y="58">L1 프록시</text>
+      <text class="t-s" x="184" y="80">TLS 종료</text>
+      <text class="t-s" x="184" y="98">XFF 덧붙임</text>
+      <rect class="box-amber" x="300" y="30" width="110" height="320" rx="8"/>
+      <text class="t-b" x="314" y="58">L2 요청 제한</text>
+      <text class="t-s" x="314" y="80">IP 고정 창</text>
+      <text class="t-s" x="314" y="98">429</text>
+      <text class="t-s" x="314" y="330">Redis 장애 시</text>
+      <text class="t-s" x="314" y="346">열림(open)</text>
+      <rect class="box-accent" x="430" y="30" width="110" height="320" rx="8"/>
+      <text class="t-b" x="444" y="58">L3 규제</text>
+      <text class="t-s" x="444" y="80">user / ip 차단</text>
+      <text class="t-s" x="444" y="98">DB 기반</text>
+      <rect class="box-violet" x="560" y="30" width="110" height="320" rx="8"/>
+      <text class="t-b" x="574" y="58">L4 균일화</text>
+      <text class="t-s" x="574" y="80">동일 401</text>
+      <text class="t-s" x="574" y="98">지연 패딩</text>
+      <rect class="box-green" x="690" y="30" width="150" height="320" rx="8"/>
+      <text class="t-b" x="704" y="58">L5 2차 인증</text>
+      <text class="t-s" x="704" y="80">비밀번호를 맞혀도</text>
+      <text class="t-s" x="704" y="98">TOTP·WebAuthn 필요</text>
+
+      <path class="ln-red" d="M140 190 H170" marker-end="url(#arrow-red)"/>
+      <path class="ln-red" d="M280 190 H300" marker-end="url(#arrow-red)"/>
+      <path class="ln-red dash" d="M410 190 H430" marker-end="url(#arrow-red)"/>
+      <path class="ln-red dash" d="M540 190 H560" marker-end="url(#arrow-red)"/>
+      <path class="ln-red dash" d="M670 190 H690" marker-end="url(#arrow-red)"/>
+      <text class="t-s" x="300" y="226">대부분 여기서</text>
+      <text class="t-s" x="300" y="244">걸러짐</text>
+      <text class="t-s" x="430" y="226">분산 IP라도</text>
+      <text class="t-s" x="430" y="244">사용자 모드로 차단</text>
+      <text class="t-s" x="560" y="226">계정 존재</text>
+      <text class="t-s" x="560" y="244">정보 없음</text>
+    </svg>
+    <figcaption>한 공격에 대한 다섯 겹의 방어. L2가 Redis 장애로 열려도 L3~L5가 남아 있기 때문에 fail-open을 택할 수 있다.</figcaption>
+  </figure>
+
+  <h3 id="fail-mode">fail-open인가 fail-closed인가</h3>
+  <p>
+    외부 의존성이 실패했을 때 "허용할지 거부할지"는 매번 명시적으로 정해야 하는 설계 결정이다. 이 프로젝트의 판단 기준은 하나로 요약된다.
+    <strong>그 장치가 보안 판단의 유일한 근거면 fail-closed, 다른 층이 같은 위협을 막고 있으면 가용성을 위해 fail-open.</strong>
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 260" role="img" aria-label="의존성별 실패 모드">
+      <rect class="box-green" x="20" y="20" width="400" height="220" rx="10"/>
+      <text class="t-b" x="36" y="48">fail-closed (거부 · 오류)</text>
+      <text class="t" x="36" y="80">· 세션 저장소(Redis) 장애 → 인증 불가</text>
+      <text class="t" x="36" y="106">· 저장 키 불일치 → 기동 거부</text>
+      <text class="t" x="36" y="132">· 설정 검증 실패 → 기동 거부</text>
+      <text class="t" x="36" y="158">· 알 수 없는 Host → OIDC 400</text>
+      <text class="t" x="36" y="184">· 서명 불일치 auth_after → 무시(재인증)</text>
+      <text class="t-s" x="36" y="220">유일한 근거이거나, 틀리면 되돌릴 수 없는 것</text>
+
+      <rect class="box-amber" x="440" y="20" width="400" height="220" rx="10"/>
+      <text class="t-b" x="456" y="48">fail-open (허용 · 경고)</text>
+      <text class="t" x="456" y="80">· 요청 수 제한 Redis 장애 → 통과</text>
+      <text class="t" x="456" y="106">· 기동 시 DB 미접속 → 키 검증 보류</text>
+      <text class="t" x="456" y="132">· SSM 조회 실패 → 다음 소스로</text>
+      <text class="t" x="456" y="158">· Sentry 미설치 → 경고만</text>
+      <text class="t" x="456" y="184">· 메일 발송 실패(재설정) → 로그만</text>
+      <text class="t-s" x="456" y="220">다른 층이 같은 위협을 막거나, 보안 판단과 무관한 것</text>
+    </svg>
+    <figcaption>"DB 미접속이면 키 검증 보류"는 fail-open처럼 보이지만, DB가 없으면 TOTP 비밀을 읽거나 쓸 수도 없으므로 실제 위험이 생기지 않는다.</figcaption>
+  </figure>
+
+  <h3 id="oauth-attacks">대표 OAuth 공격 두 가지, 시퀀스로 보기</h3>
+  <figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant App as 정상 앱 (RP)
+  participant Evil as 악성 앱 (같은 기기)
+  participant AS as authelia-py
+  App->>App: code_verifier 생성, challenge = S256(verifier)
+  App->>AS: /authorization ... code_challenge=challenge
+  AS-->>Evil: 리다이렉트를 악성 앱이 가로챔 - code
+  Evil->>AS: /token code=... (verifier 모름)
+  AS-->>Evil: invalid_grant - PKCE verification failed
+  Note over AS: 코드는 challenge 에 묶여 있어 verifier 없이는 쓸모가 없다
+</pre>
+    <figcaption>PKCE <span class="chip rfc">RFC 7636</span>: 코드를 훔쳐도 교환할 수 없다. 원래 공개 클라이언트용으로 나왔지만 현재 BCP는 모든 클라이언트에 권장한다.</figcaption>
+  </figure>
+  <figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as 공격자
+  participant V as 피해자 앱
+  participant AS as authelia-py
+  V->>AS: refresh_token=R1
+  AS-->>V: access=A2, refresh=R2 (R1 used_at 기록)
+  Note over A: R1 이 어딘가에서 유출됨
+  A->>AS: refresh_token=R1
+  AS->>AS: R1 은 이미 사용됨 - 재사용 감지
+  AS->>AS: revoke_grant(grant_id) - R2, A2 포함 전부 폐기
+  AS-->>A: invalid_grant
+  V->>AS: refresh_token=R2
+  AS-->>V: invalid_grant - 사용자 재로그인
+</pre>
+    <figcaption>refresh 토큰 회전과 재사용 감지. 누가 정당한 쪽인지 서버는 알 수 없으므로 grant 전체를 끊고 사용자에게 다시 로그인을 요구한다.</figcaption>
+  </figure>
+
+  <h2 id="vs-authelia">Authelia(Go) 원본과의 차이</h2>
+  <p>
+    authelia-py는 코드 복사가 아니라 기능 이식이다. 따라서 "무엇을 똑같이 했는가"보다 "무엇을 다르게 했고 왜인가"가 학습 포인트다.
+    아래는 README의 "원본과의 차이 / 제약" 절과 코드로 확인되는 범위만 정리한 것이다.
+  </p>
+  <div class="compare">
+    <div class="good">
+      <h4>더 엄격하게 한 것</h4>
+      <ul>
+        <li>JSON API 변경 요청에 <code>Content-Type: application/json</code> 강제(415) — CORS preflight를 CSRF 방어선으로</li>
+        <li>OIDC 엔드포인트는 쿠키 도메인 설정의 Host에서만 응답(그 외 400)</li>
+        <li><code>redirect_uris</code>에 fragment와 <code>javascript:</code>·<code>data:</code> 등 실행 스킴 금지</li>
+        <li>메일의 폐기 링크는 GET 확인 페이지 + POST 실행(스캐너 대비)</li>
+        <li>접근 로그의 자격 증명 쿼리 마스킹</li>
+        <li><code>authelia.bearer.authz</code> 코드 흐름 클라이언트에 PKCE(S256) + explicit consent + PAR 모두 요구(원본과 같은 요구 수준)</li>
+      </ul>
+    </div>
+    <div class="bad">
+      <h4>구현하지 않았거나 다르게 한 것</h4>
+      <ul>
+        <li>설정 파일·DB 스키마·API 메시지는 호환되지 않음(기능 동등성이 목표)</li>
+        <li>미구현: Prometheus 메트릭, OIDC JAR(<code>request</code> 객체)·device flow·implicit grant·<code>client_secret_jwt</code></li>
+        <li><code>private_key_jwt</code> 공개키는 설정에 직접 등록(<code>jwks_uri</code> 조회 미지원)</li>
+        <li>요청 수 제한은 고정 창 — 창 경계에서 순간 최대 2배 허용 가능(원본은 토큰 버킷)</li>
+        <li>인증 전략 <code>HeaderLegacy</code>, <code>scheme_basic_cache_lifespan</code> 미지원</li>
+        <li>Redis Sentinel 복제본 읽기 분산 미지원(항상 마스터)</li>
+        <li>로그 파일 재오픈은 SIGHUP 대신 <code>WatchedFileHandler</code></li>
+        <li>OIDC 서명 키 교체는 설정 변경 + 재시작(핫 리로드 없음)</li>
+      </ul>
+    </div>
+  </div>
+  <div class="callout note">
+    <span class="callout-title">implicit grant를 왜 빼도 되는가</span>
+    implicit grant(<code>response_type=token</code>)는 브라우저 JS가 CORS 없이 토큰을 받던 2012년 무렵의 타협이었다. 토큰이 URL fragment로 오가며 히스토리·Referer로 새고,
+    PKCE 같은 바인딩 수단이 없다. OAuth 2.0 Security BCP <span class="chip rfc">RFC 9700</span>는 사용하지 말 것을 권하고, OAuth 2.1 초안에서는 아예 제거됐다.
+    빠진 것이 결함이 아니라 현재 표준이 권하는 방향이다(7장).
+  </div>
+
+  <h2 id="timeline">표준 연표: 1996 → 2025</h2>
+  <p>
+    이 가이드에서 다룬 표준을 한 줄로 늘어놓으면 하나의 이야기가 보인다. <strong>비밀번호를 매 요청 보내던 시대</strong> → 쿠키 세션 →
+    비밀번호를 제3자에게 주지 않기 위한 OAuth → 토큰에 신원을 실은 OIDC → 토큰을 탈취돼도 쓸 수 없게 묶는 PKCE·PAR·DPoP → 비밀번호 자체를 없애는 패스키.
+  </p>
+  <div class="timeline">
+    <div class="ev"><div class="when">1996</div><div class="what">HTTP/1.0 Basic 인증 <span class="chip rfc">RFC 1945</span></div><div class="desc">사용자명:비밀번호를 Base64로 매 요청 전송. 지금도 forward-auth의 <code>HeaderAuthorization</code> Basic 전략이 이 방식이다.</div></div>
+    <div class="ev"><div class="when">1997</div><div class="what">HTTP 상태 관리(쿠키) <span class="chip rfc">RFC 2109</span></div><div class="desc">Netscape의 비공식 쿠키를 표준화하려는 첫 시도. 2000년 <span class="chip rfc">RFC 2965</span>가 이었지만 둘 다 실제 브라우저 동작과 어긋났다.</div></div>
+    <div class="ev"><div class="when">1999</div><div class="what">Basic · Digest 인증 <span class="chip rfc">RFC 2617</span></div><div class="desc">Digest는 비밀번호를 평문으로 보내지 않으려 했지만 TLS가 보편화되며 존재감을 잃었다.</div></div>
+    <div class="ev major"><div class="when">2005</div><div class="what">HOTP <span class="chip rfc">RFC 4226</span> · SAML 2.0(OASIS)</div><div class="desc">카운터 기반 일회용 비밀번호의 표준화. 같은 해 엔터프라이즈 SSO의 XML 표준 SAML 2.0이 나온다.</div></div>
+    <div class="ev"><div class="when">2005~2007</div><div class="what">OpenID 1.0 → 2.0</div><div class="desc">LiveJournal에서 시작된 분산 신원 확인. URL을 신원으로 쓰는 발상은 OIDC로 이어진다(8장).</div></div>
+    <div class="ev major"><div class="when">2007</div><div class="what">OAuth 1.0 Core 공개</div><div class="desc">Twitter·Ma.gnolia 등의 개발자들이 "비밀번호를 넘기지 않는 API 위임"을 위해 만든 커뮤니티 명세(7장).</div></div>
+    <div class="ev"><div class="when">2010</div><div class="what">OAuth 1.0 <span class="chip rfc">RFC 5849</span></div><div class="desc">IETF 정보성 문서로 게재. 요청마다 서명하는 복잡함이 2.0의 동기가 된다.</div></div>
+    <div class="ev major"><div class="when">2011</div><div class="what">쿠키 <span class="chip rfc">RFC 6265</span> · TOTP <span class="chip rfc">RFC 6238</span></div><div class="desc">드디어 브라우저 실제 동작을 기술한 쿠키 표준. 시간 기반 OTP는 오늘날 인증 앱의 기반(4·5장).</div></div>
+    <div class="ev major"><div class="when">2012</div><div class="what">OAuth 2.0 <span class="chip rfc">RFC 6749</span> · Bearer <span class="chip rfc">RFC 6750</span></div><div class="desc">서명 대신 TLS에 의존하는 단순한 프레임워크. 편집자 Eran Hammer가 과정에 반발해 사임한 일화로도 유명하다(7장).</div></div>
+    <div class="ev"><div class="when">2013</div><div class="what">위협 모델 <span class="chip rfc">RFC 6819</span> · 폐기 <span class="chip rfc">RFC 7009</span></div><div class="desc">OAuth 2.0 보안 고려 사항과 토큰 revocation 엔드포인트.</div></div>
+    <div class="ev major"><div class="when">2014</div><div class="what">OpenID Connect Core 1.0 · Forwarded <span class="chip rfc">RFC 7239</span></div><div class="desc">OAuth 2.0 위에 ID 토큰을 얹은 인증 계층. 같은 해 프록시 헤더 표준 <code>Forwarded</code>(6장).</div></div>
+    <div class="ev major"><div class="when">2015</div><div class="what">JOSE <span class="chip rfc">RFC 7515~7519</span> · JWT assertion <span class="chip rfc">RFC 7523</span> · PKCE <span class="chip rfc">RFC 7636</span> · 인트로스펙션 <span class="chip rfc">RFC 7662</span></div><div class="desc">JWS·JWE·JWK·JWA·JWT가 한꺼번에 RFC가 되고, <code>private_key_jwt</code>와 PKCE가 표준화된 해. 같은 해 Argon2가 Password Hashing Competition에서 우승한다(3장).</div></div>
+    <div class="ev"><div class="when">2017</div><div class="what">네이티브 앱 BCP <span class="chip rfc">RFC 8252</span> · NIST SP 800-63B</div><div class="desc">임베디드 웹뷰 대신 시스템 브라우저 + PKCE. NIST는 AAL 개념과 "주기적 비밀번호 변경 강제 중단"을 권고.</div></div>
+    <div class="ev"><div class="when">2018</div><div class="what">AS 메타데이터 <span class="chip rfc">RFC 8414</span></div><div class="desc"><code>/.well-known/oauth-authorization-server</code>. OIDC Discovery를 OAuth 일반으로 확장.</div></div>
+    <div class="ev major"><div class="when">2019</div><div class="what">W3C WebAuthn Level 1 권고안</div><div class="desc">FIDO U2F의 후계 FIDO2의 브라우저 API. 피싱 저항 인증이 웹 표준이 된다(4장).</div></div>
+    <div class="ev"><div class="when">2020</div><div class="what">JWT BCP <span class="chip rfc">RFC 8725</span></div><div class="desc"><code>alg: none</code>, 알고리즘 혼동 등 JWT 구현 실수를 정리. 이 무렵 주요 브라우저가 SameSite 기본값을 Lax로 바꾸기 시작한다.</div></div>
+    <div class="ev major"><div class="when">2021</div><div class="what">PAR <span class="chip rfc">RFC 9126</span> · JWT 액세스 토큰 <span class="chip rfc">RFC 9068</span> · WebAuthn Level 2</div><div class="desc">인가 요청을 백채널로 먼저 보내 브라우저에서 변조되지 않게(9장).</div></div>
+    <div class="ev"><div class="when">2022</div><div class="what">인가 응답 <code>iss</code> <span class="chip rfc">RFC 9207</span> · HTTP 의미론 <span class="chip rfc">RFC 9110</span> · 패스키</div><div class="desc">믹스업 공격 방어. Apple·Google·Microsoft가 동기화 패스키 지원을 공동 발표.</div></div>
+    <div class="ev"><div class="when">2023</div><div class="what">DPoP <span class="chip rfc">RFC 9449</span></div><div class="desc">Bearer 토큰을 클라이언트 키에 묶는 sender-constrained 토큰(이 프로젝트는 미구현).</div></div>
+    <div class="ev major ok"><div class="when">2025</div><div class="what">OAuth 2.0 Security BCP <span class="chip rfc">RFC 9700</span></div><div class="desc">10년 넘게 쌓인 공격과 대응을 집대성. implicit 금지, PKCE 권장, refresh 회전 등. OAuth 2.1은 이를 반영한 통합 명세로 작업 중.</div></div>
+  </div>
+
+  <h3 id="rfc-graph">표준 간 의존 관계</h3>
+  <figure>
+<pre class="mermaid">
+flowchart TB
+  HTTP["HTTP 의미론&lt;br/&gt;RFC 9110"] --> COOKIE["쿠키&lt;br/&gt;RFC 6265"]
+  HTTP --> BASIC["Basic 인증&lt;br/&gt;RFC 7617"]
+  HTTP --> FWD["Forwarded&lt;br/&gt;RFC 7239"]
+  TLS["TLS"] --> OAUTH["OAuth 2.0&lt;br/&gt;RFC 6749"]
+  HTTP --> OAUTH
+  OAUTH --> BEARER["Bearer&lt;br/&gt;RFC 6750"]
+  OAUTH --> REVOKE["Revocation&lt;br/&gt;RFC 7009"]
+  OAUTH --> INTRO["Introspection&lt;br/&gt;RFC 7662"]
+  OAUTH --> PKCE["PKCE&lt;br/&gt;RFC 7636"]
+  OAUTH --> PAR["PAR&lt;br/&gt;RFC 9126"]
+  OAUTH --> META["AS Metadata&lt;br/&gt;RFC 8414"]
+  OAUTH --> ISS["iss 응답 파라미터&lt;br/&gt;RFC 9207"]
+  JWS["JWS RFC 7515"] --> JWT["JWT&lt;br/&gt;RFC 7519"]
+  JWK["JWK RFC 7517"] --> JWT
+  JWA["JWA RFC 7518"] --> JWS
+  JWT --> ASSERT["JWT Client Auth&lt;br/&gt;RFC 7523"]
+  OAUTH --> ASSERT
+  JWT --> OIDC["OpenID Connect Core 1.0"]
+  OAUTH --> OIDC
+  OIDC --> DISC["OIDC Discovery"]
+  META -.-> DISC
+  JWT --> JWTBCP["JWT BCP&lt;br/&gt;RFC 8725"]
+  OAUTH --> BCP["Security BCP&lt;br/&gt;RFC 9700"]
+  PKCE --> BCP
+  PAR --> BCP
+  ISS --> BCP
+  HOTP["HOTP RFC 4226"] --> TOTP["TOTP RFC 6238"]
+  WEBAUTHN["WebAuthn W3C"] --> PASSKEY["패스키"]
+  classDef used fill:#e8eefc,stroke:#2f5fd0
+  class COOKIE,BASIC,FWD,OAUTH,BEARER,REVOKE,INTRO,PKCE,PAR,META,ISS,JWT,ASSERT,OIDC,DISC,TOTP,WEBAUTHN used
+</pre>
+    <figcaption>파란 노드는 authelia-py가 구현하거나 직접 사용하는 표준이다. OAuth 2.0과 JOSE라는 두 뿌리가 OIDC에서 만난다.</figcaption>
+  </figure>
+
+  <h3 id="rfc-table">표준 문서 목록</h3>
+  <table>
+    <thead><tr><th>문서</th><th>제목</th><th>연도</th><th>authelia-py에서</th></tr></thead>
+    <tbody>
+      <tr><td><span class="chip rfc">RFC 4226</span></td><td>HOTP</td><td>2005</td><td>TOTP의 기반 알고리즘</td></tr>
+      <tr><td><span class="chip rfc">RFC 6238</span></td><td>TOTP</td><td>2011</td><td><code>app/domain/totp</code></td></tr>
+      <tr><td><span class="chip rfc">RFC 6265</span></td><td>HTTP State Management (Cookies)</td><td>2011</td><td>세션·CSRF·계정 선택기·언어 쿠키</td></tr>
+      <tr><td><span class="chip rfc">RFC 6749</span></td><td>OAuth 2.0 Authorization Framework</td><td>2012</td><td>인가 코드, refresh, client_credentials</td></tr>
+      <tr><td><span class="chip rfc">RFC 6750</span></td><td>Bearer Token Usage</td><td>2012</td><td>userinfo, forward-auth Bearer 전략</td></tr>
+      <tr><td><span class="chip rfc">RFC 6819</span></td><td>OAuth 2.0 Threat Model</td><td>2013</td><td>설계 참고</td></tr>
+      <tr><td><span class="chip rfc">RFC 7009</span></td><td>Token Revocation</td><td>2013</td><td><code>/api/oidc/revocation</code></td></tr>
+      <tr><td><span class="chip rfc">RFC 7239</span></td><td>Forwarded HTTP Extension</td><td>2014</td><td>X-Forwarded-* 처리의 배경</td></tr>
+      <tr><td><span class="chip rfc">RFC 7515~7519</span></td><td>JWS · JWE · JWK · JWA · JWT</td><td>2015</td><td>ID 토큰 서명, JWKS, assertion 검증</td></tr>
+      <tr><td><span class="chip rfc">RFC 7523</span></td><td>JWT Profile for Client Authentication</td><td>2015</td><td><code>private_key_jwt</code></td></tr>
+      <tr><td><span class="chip rfc">RFC 7617</span></td><td>Basic HTTP Authentication</td><td>2015</td><td>forward-auth Basic, 토큰 엔드포인트 <code>client_secret_basic</code></td></tr>
+      <tr><td><span class="chip rfc">RFC 7636</span></td><td>PKCE</td><td>2015</td><td>인가 코드 흐름</td></tr>
+      <tr><td><span class="chip rfc">RFC 7662</span></td><td>Token Introspection</td><td>2015</td><td><code>/api/oidc/introspection</code></td></tr>
+      <tr><td><span class="chip rfc">RFC 8414</span></td><td>OAuth 2.0 AS Metadata</td><td>2018</td><td><code>/.well-known/oauth-authorization-server</code></td></tr>
+      <tr><td><span class="chip rfc">RFC 8725</span></td><td>JWT Best Current Practices</td><td>2020</td><td>알고리즘 고정</td></tr>
+      <tr><td><span class="chip rfc">RFC 9126</span></td><td>Pushed Authorization Requests</td><td>2021</td><td><code>/api/oidc/pushed-authorization-request</code></td></tr>
+      <tr><td><span class="chip rfc">RFC 9207</span></td><td>Authorization Server Issuer Identification</td><td>2022</td><td>인가 응답 <code>iss</code></td></tr>
+      <tr><td><span class="chip rfc">RFC 9110</span></td><td>HTTP Semantics</td><td>2022</td><td><code>Accept-Language</code> 협상 등</td></tr>
+      <tr><td><span class="chip rfc">RFC 9700</span></td><td>OAuth 2.0 Security BCP</td><td>2025</td><td>전반적 설계 기준</td></tr>
+      <tr><td><span class="chip">OIDC Core 1.0</span></td><td>OpenID Connect Core</td><td>2014</td><td>ID 토큰, userinfo, prompt/max_age, consent</td></tr>
+      <tr><td><span class="chip">OIDC Discovery 1.0</span></td><td>OpenID Provider Metadata</td><td>2014</td><td><code>/.well-known/openid-configuration</code></td></tr>
+      <tr><td><span class="chip">OAuth 2.0 Form Post Response Mode</span></td><td>response_mode=form_post</td><td>2015</td><td><code>app/entrypoints/api/oidc/responses.py</code></td></tr>
+      <tr><td><span class="chip">W3C WebAuthn</span></td><td>Web Authentication</td><td>2019~</td><td><code>app/domain/webauthn</code>, 패스키 로그인</td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="glossary">용어집</h2>
+  <dl class="gloss">
+    <dt>AuthN / AuthZ</dt><dd>인증(누구인가) / 인가(무엇을 해도 되는가). forward-auth는 둘 다 하고, OAuth는 본래 인가(위임) 프레임워크다.</dd>
+    <dt>SSO</dt><dd>Single Sign-On. 한 번의 로그인으로 여러 앱에 접근. authelia-py는 쿠키 도메인 공유(forward-auth)와 OIDC 두 방식으로 제공한다.</dd>
+    <dt>IdP / OP</dt><dd>Identity Provider / OpenID Provider. 신원을 증명해 주는 쪽. authelia-py 자신.</dd>
+    <dt>RP</dt><dd>Relying Party. IdP의 신원 증명을 믿고 쓰는 앱(OIDC 클라이언트).</dd>
+    <dt>RO</dt><dd>Resource Owner. 보호 자원의 소유자, 보통 최종 사용자 <span class="chip rfc">RFC 6749 §1.1</span>.</dd>
+    <dt>AS</dt><dd>Authorization Server. 토큰을 발급하는 서버. OIDC에서는 OP와 같다.</dd>
+    <dt>RS</dt><dd>Resource Server. 액세스 토큰을 받아 자원을 제공하는 API. forward-auth Bearer 전략에서는 authelia-py가 RS 앞의 판정자 역할을 한다.</dd>
+    <dt>Client</dt><dd>RO를 대신해 자원에 접근하는 앱. 비밀을 지킬 수 있으면 confidential, 없으면(SPA·모바일) public.</dd>
+    <dt>Grant</dt><dd>토큰을 얻는 방식(authorization_code, refresh_token, client_credentials 등). 이 프로젝트에서는 한 동의에서 파생된 토큰 묶음을 <code>grant_id</code>로 추적한다.</dd>
+    <dt>Authorization code</dt><dd>브라우저를 통해 전달되는 짧은 수명의 1회용 교환권. 백채널에서 토큰으로 바꾼다.</dd>
+    <dt>Access token</dt><dd>RS에 제시하는 자격 증명. 이 프로젝트에서는 불투명(opaque) 문자열이고 DB에는 HMAC digest만 있다.</dd>
+    <dt>Refresh token</dt><dd>새 액세스 토큰을 받기 위한 장기 토큰. 사용 시 회전되고 재사용이 감지되면 grant 전체가 폐기된다.</dd>
+    <dt>ID token</dt><dd>OIDC의 핵심. 사용자 인증 사실을 담은 서명된 JWT. RS에 보내는 용도가 아니다.</dd>
+    <dt>Scope</dt><dd>요청하는 권한의 범위(<code>openid</code>, <code>profile</code>, <code>email</code>, <code>groups</code>, 커스텀 스코프).</dd>
+    <dt>Claim</dt><dd>토큰이나 userinfo에 담긴 속성(<code>sub</code>, <code>email</code>, <code>groups</code>…). 스코프가 어떤 클레임을 받을지 결정한다.</dd>
+    <dt>Subject (sub)</dt><dd>사용자를 가리키는 IdP 내 고유 식별자. authelia-py는 섹터별 불투명 UUID를 쓴다.</dd>
+    <dt>Audience (aud)</dt><dd>토큰의 수신 대상. 다른 대상용 토큰을 받아들이지 않게 하는 핵심 검증 항목.</dd>
+    <dt>Issuer (iss)</dt><dd>토큰 발급자 식별 URL. 이 프로젝트에서는 쿠키 도메인 설정의 포털 URL.</dd>
+    <dt>state</dt><dd>RP가 인가 요청에 넣고 응답에서 되돌려 받는 값. RP 측 CSRF 방어.</dd>
+    <dt>nonce</dt><dd>RP가 넣으면 ID 토큰에 그대로 실리는 값. ID 토큰 재전송 방어.</dd>
+    <dt>PKCE</dt><dd>Proof Key for Code Exchange. verifier의 해시를 인가 요청에, 원본을 토큰 요청에 보내 코드를 요청자에게 묶는다 <span class="chip rfc">RFC 7636</span>.</dd>
+    <dt>PAR</dt><dd>Pushed Authorization Request. 인가 파라미터를 백채널로 먼저 등록하고 <code>request_uri</code>만 브라우저로 보낸다 <span class="chip rfc">RFC 9126</span>.</dd>
+    <dt>response_mode</dt><dd>인가 응답 전달 방식: query, fragment, form_post.</dd>
+    <dt>prompt / max_age</dt><dd>RP가 재로그인(<code>prompt=login</code>)이나 인증 경과 시간 상한을 요구하는 파라미터.</dd>
+    <dt>Consent</dt><dd>사용자가 클라이언트에 스코프를 허락하는 단계. explicit / implicit / pre-configured 정책.</dd>
+    <dt>Introspection</dt><dd>RS가 AS에 토큰의 유효성과 메타데이터를 묻는 엔드포인트 <span class="chip rfc">RFC 7662</span>.</dd>
+    <dt>Revocation</dt><dd>클라이언트가 토큰을 폐기 요청하는 엔드포인트 <span class="chip rfc">RFC 7009</span>.</dd>
+    <dt>JWS / JWT / JWK / JWKS</dt><dd>서명된 JSON 구조 / 클레임 집합 형식 / JSON 키 표현 / 키 집합. 서명 검증 키는 <code>/jwks.json</code>으로 공개한다.</dd>
+    <dt>kid</dt><dd>Key ID. 여러 키 중 어느 것으로 서명했는지 알려 주는 JWS 헤더. 무중단 키 교체의 열쇠.</dd>
+    <dt>private_key_jwt</dt><dd>클라이언트가 자기 개인키로 서명한 JWT assertion으로 토큰 엔드포인트에 인증하는 방식 <span class="chip rfc">RFC 7523</span>.</dd>
+    <dt>jti</dt><dd>JWT ID. assertion 재사용 방지를 위해 1회만 허용한다.</dd>
+    <dt>Forward-auth</dt><dd>리버스 프록시가 요청마다 외부 인증 서버에 허용 여부를 묻는 패턴(Traefik forwardAuth, NGINX auth_request, Envoy ext_authz).</dd>
+    <dt>Trusted proxy</dt><dd><code>X-Forwarded-*</code>를 믿어도 되는 직전 피어 대역.</dd>
+    <dt>1FA / 2FA / MFA</dt><dd>1차 인증(비밀번호) / 2차 인증 / 다중 요소 인증. 정책 <code>one_factor</code>, <code>two_factor</code>.</dd>
+    <dt>AAL</dt><dd>Authenticator Assurance Level(NIST SP 800-63B). AAL1(단일 요소) ~ AAL3(하드웨어 기반 피싱 저항).</dd>
+    <dt>OTP / HOTP / TOTP</dt><dd>일회용 비밀번호 / 카운터 기반 / 시간 기반.</dd>
+    <dt>WebAuthn / FIDO2</dt><dd>공개키 기반 인증 웹 API / 그 생태계(CTAP 포함). 출처(origin)에 묶여 피싱에 강하다.</dd>
+    <dt>Passkey</dt><dd>탐색 가능한(discoverable) WebAuthn 자격 증명, 흔히 기기 간 동기화된다.</dd>
+    <dt>Attestation</dt><dd>인증기가 자기 종류(AAGUID)와 출처를 증명하는 서명. 대부분의 RP는 <code>none</code>으로 받는다.</dd>
+    <dt>RP ID</dt><dd>WebAuthn에서 자격 증명이 묶이는 도메인. OIDC의 RP와 다른 개념이므로 주의.</dd>
+    <dt>Elevation</dt><dd>민감한 작업 전 이메일 OTC로 세션의 권한을 일시 상승시키는 것.</dd>
+    <dt>Regulation</dt><dd>반복 실패 시 사용자/IP를 일정 시간 차단하는 브루트포스 규제.</dd>
+    <dt>Session fixation</dt><dd>공격자가 정한 세션 ID로 피해자를 로그인시키는 공격. 권한 변경 시 ID 재발급으로 막는다.</dd>
+    <dt>CSRF</dt><dd>사용자의 브라우저가 의도하지 않은 상태 변경 요청을 보내게 하는 공격.</dd>
+    <dt>Open redirect</dt><dd>신뢰 도메인을 경유해 임의 사이트로 보내는 취약점. 피싱과 토큰 유출의 발판.</dd>
+    <dt>AEAD</dt><dd>암호화와 무결성을 한 번에 제공하는 모드(AES-GCM 등).</dd>
+    <dt>Fail-open / Fail-closed</dt><dd>의존성 실패 시 허용 / 거부. 보안 판단의 유일 근거는 fail-closed.</dd>
+  </dl>
+
+  <h2 id="further">더 읽을거리</h2>
+  <div class="cards">
+    <a class="card" href="https://www.rfc-editor.org/rfc/rfc6749"><span class="tag">RFC 6749</span><h4>OAuth 2.0 Framework</h4><p>모든 것의 출발점. §1(역할과 흐름)과 §10(보안 고려 사항)만이라도 원문으로.</p></a>
+    <a class="card" href="https://www.rfc-editor.org/rfc/rfc9700"><span class="tag">RFC 9700</span><h4>OAuth 2.0 Security BCP</h4><p>현재 기준의 "이렇게 하라". 이 프로젝트의 많은 결정이 여기에 근거한다.</p></a>
+    <a class="card" href="https://openid.net/specs/openid-connect-core-1_0.html"><span class="tag">OIDC</span><h4>OpenID Connect Core 1.0</h4><p>ID 토큰 검증 절차(§3.1.3.7)와 prompt/max_age 정의.</p></a>
+    <a class="card" href="https://www.rfc-editor.org/rfc/rfc7636"><span class="tag">RFC 7636</span><h4>PKCE</h4><p>짧고 읽기 쉽다. 위협 설명 그림이 직관적이다.</p></a>
+    <a class="card" href="https://www.rfc-editor.org/rfc/rfc8725"><span class="tag">RFC 8725</span><h4>JWT BCP</h4><p>알고리즘 혼동·교차 JWT 혼동 등 실제 사고 목록.</p></a>
+    <a class="card" href="https://www.w3.org/TR/webauthn-2/"><span class="tag">W3C</span><h4>Web Authentication Level 2</h4><p>등록·인증 ceremony의 RP 검증 단계(§7)를 코드와 대조해 읽기.</p></a>
+    <a class="card" href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html"><span class="tag">OWASP</span><h4>Session Management Cheat Sheet</h4><p>세션 ID 재발급, 쿠키 속성, 타임아웃.</p></a>
+    <a class="card" href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html"><span class="tag">OWASP</span><h4>CSRF Prevention Cheat Sheet</h4><p>double-submit의 약점과 <code>__Host-</code> 접두사로 보완하는 이유.</p></a>
+    <a class="card" href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html"><span class="tag">OWASP</span><h4>Password Storage Cheat Sheet</h4><p>Argon2id·scrypt·bcrypt 파라미터 권장값.</p></a>
+    <a class="card" href="https://www.authelia.com/"><span class="tag">Authelia</span><h4>Authelia 공식 문서</h4><p>원본 프로젝트. 설정 개념과 배포 예제를 비교하며 읽기.</p></a>
+  </div>
+
+  <h2 id="exercises">실습 과제</h2>
+  <p>
+    가이드를 다 읽었다면 아래 과제로 이해를 확인해 보자. 각 과제는 "어떤 파일을 고치고, 어떤 규약을 지키고, 어떤 테스트가 실패해야 정상인지"를 스스로 찾는 것이 핵심이다.
+  </p>
+  <h3 id="ex-encrypted-column">과제 1. 새 암호화 컬럼 추가</h3>
+  <p>Duo 장치 정보에 비밀 필드(예: 장치별 시드)를 저장해야 한다고 가정한다.</p>
+  <ol>
+    <li><code>LargeBinary</code> 컬럼을 모델에 추가하고 <code>default=utcnow</code> 규약을 지키며 Alembic 리비전을 만든다.</li>
+    <li>레지스트리 등록 <em>전에</em> <code>uv run pytest tests/test_encryption.py</code>를 돌려 <code>test_registry_covers_every_binary_column</code>이 실패하는지 확인한다.</li>
+    <li><code>ENCRYPTED_COLUMNS</code>에 등록하고, 레포지토리에서 <code>encrypt</code>/<code>decrypt</code>를 쓰게 한다.</li>
+    <li><code>storage encryption change-key</code>가 새 컬럼도 재암호화하는지 테스트를 추가한다.</li>
+  </ol>
+  <h3 id="ex-rate-limit">과제 2. 새 엔드포인트에 요청 수 제한 붙이기</h3>
+  <ol>
+    <li><span class="chip file">app/entrypoints/api/rate_limit.py</span>의 경로 → 설정 이름 매핑을 읽고 새 경로를 추가한다.</li>
+    <li><code>RateLimitsConfig</code>에 기본 버킷을 추가하고 <code>config.example.yml</code>·<code>.env.example</code>·README를 함께 갱신한다(작업 규칙).</li>
+    <li>성공 응답을 카운트에서 빼야 하는 엔드포인트인지 판단한다(OIDC 토큰 200처럼).</li>
+    <li>엔드포인트가 쿼리로 자격 증명을 받는다면 <code>_SENSITIVE_QUERY</code>에도 추가한다.</li>
+  </ol>
+  <h3 id="ex-grant">과제 3. 새 grant 타입 추가 체크리스트 (예: device flow)</h3>
+  <ul>
+    <li>디스커버리 <code>grant_types_supported</code>와 클라이언트 설정의 허용 grant 목록에 반영했는가?</li>
+    <li>새 토큰 종류는 <code>oauth2_tokens.kind</code>로 표현하고 digest(HMAC)만 저장하는가? cleanup 대상인가?</li>
+    <li>사용자 코드처럼 엔트로피가 낮은 값은 시도 횟수 제한과 요청 수 제한을 두었는가?</li>
+    <li>폴링 엔드포인트의 <code>slow_down</code>/<code>authorization_pending</code> 오류는 <code>error_description</code>을 영어로 두었는가?</li>
+    <li>발급 토큰이 <code>grant_id</code>로 묶여 재사용 감지 시 일괄 폐기되는가?</li>
+    <li>동의(consent) 정책과 <code>auth_after</code>·<code>max_age</code> 규칙을 우회하지 않는가?</li>
+    <li>사용자에게 보이는 문자열을 <code>N_()</code>/<code>_()</code>로 감싸고 ko 번역을 채웠는가?</li>
+  </ul>
+  <h3 id="ex-threat">과제 4. 위협 모델 연습</h3>
+  <ul>
+    <li><code>server.trusted_proxies</code>를 <code>0.0.0.0/0</code>으로 잘못 설정하면 위 표에서 어떤 방어가 무너지는가? e2e 테스트 중 무엇이 실패할 것으로 예상하는가?</li>
+    <li><code>OIDC_HMAC_SECRET</code>만 유출됐을 때 공격자가 할 수 있는 것과 없는 것을 나열해 보라(힌트: DB도 함께 필요한 공격과 아닌 공격을 구분).</li>
+    <li>요청 수 제한을 고정 창에서 슬라이딩 창 또는 토큰 버킷으로 바꾼다면 Redis 키 스킴과 원자성은 어떻게 달라지는가?</li>
+  </ul>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>위협 모델은 자산 → 신뢰 경계 → 공격 표면 → 위협 분류(STRIDE) → 방어 매핑 순서로 그린다. 인증 서버의 최종 목표는 대부분 위장(S)과 권한 상승(E)이다.</li>
+      <li>authelia-py의 방어는 계층별(인증 · 세션/웹 · 프록시/인가 · OAuth/OIDC · 저장소/운영)로 나뉘고, 한 공격을 여러 층이 겹쳐 막는다.</li>
+      <li>실패 모드는 명시적으로 고른다: 유일한 근거는 fail-closed, 다른 층이 있는 보조 장치는 fail-open.</li>
+      <li>원본 대비 빠진 기능(implicit, device flow, JAR 등) 중 상당수는 현재 BCP가 권하지 않거나 필요할 때 추가할 확장이다.</li>
+      <li>표준의 흐름은 "비밀번호를 덜 보내고, 토큰을 더 단단히 묶는" 방향으로 진화해 왔다. Basic → 쿠키 → OAuth → OIDC → PKCE/PAR/DPoP → 패스키.</li>
+    </ul>
+  </div>
+
+  <h3 id="qa">스스로 점검</h3>
+  <details class="qa">
+    <summary>Q1. 비밀번호 대입 방어가 이미 규제(DB)로 있는데 요청 수 제한(Redis)을 또 두는 이유는?</summary>
+    <p>규제는 로그인 엔드포인트의 "사용자/IP별 실패"만 본다. 요청 수 제한은 재설정 메일 발송, OTC 확인, 토큰·introspection 엔드포인트처럼 로그인이 아닌 곳의 남용과
+    성공 여부와 무관한 폭주를 막는다. 또 규제는 DB 쓰기를 동반하므로, 요청 수 제한이 앞단에서 대부분을 걸러 DB 부하를 줄인다.</p>
+  </details>
+  <details class="qa">
+    <summary>Q2. 인가 응답에 <code>iss</code>를 넣는 것만으로 믹스업이 막히는가?</summary>
+    <p>아니다. RP가 그 값을 자신이 요청을 보낸 AS의 issuer와 비교해야 한다. AS는 근거를 제공하고(<span class="chip rfc">RFC 9207</span>), 검증은 RP의 책임이다. 마찬가지로 <code>state</code>·<code>nonce</code>도 AS는 되돌려 줄 뿐이다.</p>
+  </details>
+  <details class="qa">
+    <summary>Q3. refresh 토큰 재사용을 감지했을 때 정당한 사용자까지 로그아웃시키는 것은 과잉 대응 아닌가?</summary>
+    <p>서버 입장에서는 두 제시자 중 누가 정당한지 구분할 정보가 없다. 한쪽만 끊으면 공격자가 살아남을 확률이 절반이다. 재로그인이라는 작은 비용으로 탈취된 grant를 확실히 끊는 것이 RFC 9700의 권고와도 일치한다.</p>
+  </details>
+  <details class="qa">
+    <summary>Q4. JWT 헤더의 <code>alg</code>를 믿으면 왜 위험한가?</summary>
+    <p>공격자가 <code>alg: none</code>으로 서명을 없애거나, RS256 공개키(공개된 값)를 HS256의 HMAC 비밀로 쓰게 만들어 스스로 유효한 서명을 만들 수 있다. 검증 측이 허용 알고리즘을 미리 정하고 키 종류와 함께 고정해야 한다.</p>
+  </details>
+</main>
+</body>
+</html>

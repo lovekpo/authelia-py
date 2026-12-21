@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>06. Forward-auth와 접근 제어 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="06">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 06</div>
+  <h1>Forward-auth와 접근 제어</h1>
+  <p class="lead">
+    authelia-py가 보호하는 앱들은 authelia-py의 존재를 모른다. 인증·인가 판정은 리버스 프록시가 요청마다 authelia-py에 "이 요청 통과시켜도 돼?"라고 묻는 방식으로 이뤄진다.
+    이 장은 그 위임 패턴이 어디서 왔는지, 프록시와 앱 사이의 헤더 하나하나가 어떤 신뢰 가정을 깔고 있는지, 그리고 authelia-py가 대상 URL을 복원하고
+    인증 전략을 고르고 규칙을 평가해 200/302/401/403 중 하나를 돌려주기까지의 과정을 코드 단위로 해부한다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>리버스 프록시 위임 인증(forward-auth) 패턴의 기원과 NGINX·Traefik·Envoy의 구현 차이</li>
+      <li><code>X-Forwarded-*</code> 사실상 표준과 <span class="chip rfc">RFC 7239</span> <code>Forwarded</code>, IP 위조 경로와 신뢰 프록시 기반 클라이언트 IP 결정</li>
+      <li><code>authz.py</code>의 대상 URL 복원, 인증 전략 루프(Basic/Bearer/세션), 응답 코드 선택 규칙(200/302/303/401/407/403)</li>
+      <li>규칙 엔진의 매칭 기준과 "첫 매칭 승", 익명 사용자에게 subject 규칙이 걸리면 <code>one_factor</code>를 반환하는 이유</li>
+      <li>정책 × 인증 레벨 판정표, OIDC Bearer 토큰 인가의 audience 검사</li>
+      <li><code>access-control check-policy</code> CLI와 e2e로 실제 프록시 뒤에서 검증하는 방법</li>
+    </ul>
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="pattern">위임 인증 패턴: 앱을 고치지 않고 보호하기</h2>
+
+  <p>
+    사내에 Grafana, 내부 위키, 레거시 관리자 페이지, 오픈소스 대시보드가 있다고 하자. 각자 로그인 방식이 다르고, 어떤 것은 아예 인증이 없다.
+    이 모두에 SSO와 2FA를 붙이는 가장 값싼 방법은 <strong>앱 앞단의 리버스 프록시가 인증을 대신 강제</strong>하는 것이다.
+    프록시는 원래 모든 요청이 지나가는 길목이므로, 요청마다 외부 인가 서버에 하위 요청(subrequest)을 보내 그 응답 코드만으로 통과/차단을 정하면 된다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="forward-auth 토폴로지">
+      <rect class="box-accent" x="20" y="120" width="140" height="70" rx="10"/>
+      <text class="t-b" x="48" y="152">브라우저</text>
+      <text class="t-s" x="36" y="174">쿠키: authelia_session</text>
+
+      <rect class="box-amber" x="250" y="110" width="180" height="90" rx="10"/>
+      <text class="t-b" x="268" y="140">리버스 프록시</text>
+      <text class="t-s" x="268" y="162">Traefik · NGINX</text>
+      <text class="t-s" x="268" y="182">Caddy · Envoy</text>
+
+      <rect class="box-violet" x="520" y="20" width="320" height="100" rx="10"/>
+      <text class="t-b" x="538" y="48">authelia-py</text>
+      <text class="t-m" x="538" y="72">/api/v1/authz/forward-auth</text>
+      <text class="t-s" x="538" y="96">판정만 한다 — 본문을 받지 않음</text>
+
+      <rect class="box-green" x="520" y="200" width="320" height="100" rx="10"/>
+      <text class="t-b" x="538" y="228">보호 대상 앱 (upstream)</text>
+      <text class="t-s" x="538" y="252">인증 코드 없음</text>
+      <text class="t-s" x="538" y="274">Remote-User 헤더만 신뢰</text>
+
+      <path class="ln-accent" d="M160 155 H250" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="168" y="146">① 요청</text>
+      <path class="ln-accent" d="M430 130 L520 80" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="440" y="92">② 하위 요청</text>
+      <path class="ln dash" d="M520 100 L430 150" marker-end="url(#arrow)"/>
+      <text class="t-s" x="440" y="140">③ 200/302/401/403</text>
+      <path class="ln-green" d="M430 180 L520 240" marker-end="url(#arrow-green)"/>
+      <text class="t-s" x="430" y="230">④ 200이면 전달</text>
+      <text class="t-s" x="430" y="248">+ Remote-* 헤더</text>
+    </svg>
+    <figcaption>프록시는 인가 서버의 응답 코드로 분기한다. 앱은 프록시가 붙여 준 <code>Remote-User</code> 등 헤더로 사용자를 안다.</figcaption>
+  </figure>
+
+  <div class="timeline">
+    <div class="ev"><div class="when">1990년대 말~</div><div class="what">웹 액세스 관리(WAM) 에이전트</div>
+      <div class="desc">SiteMinder 같은 상용 제품이 웹 서버 플러그인으로 요청을 가로채 중앙 정책 서버에 묻는 구조를 썼다. 개념적 조상이지만 벤더 전용이었다.</div></div>
+    <div class="ev major"><div class="when">2013 무렵</div><div class="what">NGINX <code>auth_request</code> 모듈</div>
+      <div class="desc">"하위 요청의 응답이 2xx면 허용, 401/403이면 그 코드로 거부"라는 단순한 계약을 표준 모듈로 제공했다(1.5.4 무렵 포함). 오픈소스 forward-auth의 출발점.</div></div>
+    <div class="ev"><div class="when">2010년대 중반</div><div class="what">oauth2_proxy 등 인증 프록시의 유행</div>
+      <div class="desc">auth_request 뒤에 붙는 경량 인증 서비스가 쏟아졌다. Authelia(Go)도 이 흐름에서 NGINX 연동으로 출발했다.</div></div>
+    <div class="ev major"><div class="when">2017~2018 무렵</div><div class="what">Traefik ForwardAuth, Envoy ext_authz</div>
+      <div class="desc">컨테이너 시대의 프록시들이 같은 패턴을 일급 기능으로 넣었다. Traefik은 <code>X-Forwarded-*</code>로 원 요청을 전달하고, Envoy는 HTTP 또는 gRPC 외부 인가 필터로 제공한다.</div></div>
+  </div>
+
+  <h3 id="contracts">구현별 계약 차이</h3>
+  <p>세 프록시는 "원래 요청이 무엇이었는지"를 전달하는 방식과 "거부 시 무엇을 할 수 있는지"가 다르다. authelia-py가 엔드포인트를 셋으로 나눈 이유다.</p>
+  <table>
+    <thead><tr><th>구현</th><th>엔드포인트</th><th>원 요청 전달</th><th>거부 응답 처리</th></tr></thead>
+    <tbody>
+      <tr><td>Traefik / Caddy (forward-auth)</td><td><code>/api/v1/authz/forward-auth</code></td><td><code>X-Forwarded-Proto/Host/Uri/Method</code></td><td>인가 서버 응답(302 포함)을 그대로 클라이언트에 반환</td></tr>
+      <tr><td>NGINX (auth-request)</td><td><code>/api/v1/authz/auth-request</code></td><td><code>X-Original-URL</code>, <code>X-Original-Method</code> (설정으로 지정)</td><td>2xx/401/403만 의미 있음. 302를 못 넘기므로 401 + <code>Location</code>을 <code>error_page 401 =302</code>로 변환</td></tr>
+      <tr><td>Envoy (ext-authz)</td><td><code>/api/v1/authz/ext-authz/{path}</code></td><td>원 요청의 경로를 접두사 뒤에 붙이고 <code>Host</code> 유지</td><td>인가 서버 응답을 클라이언트에 반환</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ============================================================ -->
+  <h2 id="forwarded">X-Forwarded-*: 신뢰의 사슬</h2>
+
+  <p>
+    프록시 뒤의 서버가 보는 TCP 피어 주소는 프록시의 주소다. 원래 클라이언트의 주소·호스트·프로토콜을 전달하기 위해 Squid 캐시 프록시가 <code>X-Forwarded-For</code>를 도입했고,
+    이후 <code>X-Forwarded-Host</code>, <code>X-Forwarded-Proto</code>가 관행으로 퍼졌다. 이 "X-" 헤더들은 어떤 RFC에도 정의되지 않은 사실상 표준이며, 프록시마다 세부 동작이 조금씩 다르다.
+  </p>
+
+  <div class="callout history">
+    <span class="callout-title">역사 — RFC 7239 <code>Forwarded</code> (2014)</span>
+    IETF는 흩어진 X- 헤더를 <code>Forwarded: for=192.0.2.60;proto=https;host=example.com;by=203.0.113.43</code> 하나로 통합하는 RFC 7239를 내놓았다.
+    구조적으로 더 낫지만(홉마다 묶인 파라미터, IPv6 인용 규칙) 채택은 더디다. 대부분의 프록시와 프레임워크가 여전히 X- 헤더를 기본으로 쓰므로,
+    authelia-py도 프록시 생태계에 맞춰 <code>X-Forwarded-*</code>를 쓴다. 한편 "X-" 접두사 관행 자체는 <span class="chip rfc">RFC 6648</span>(2012)에서 신규 헤더에 쓰지 말라고 권고되었다.
+  </div>
+
+  <h3 id="spoofing">헤더는 누구나 쓸 수 있다</h3>
+  <p>
+    <code>X-Forwarded-For</code>는 클라이언트가 직접 보낼 수 있다. 프록시는 보통 기존 값 <em>뒤에</em> 자신이 본 피어 주소를 덧붙인다.
+    따라서 목록의 <strong>왼쪽 값은 클라이언트가 조작 가능</strong>하고, 신뢰할 수 있는 것은 오른쪽에서부터 "내가 신뢰하는 프록시가 덧붙인" 부분뿐이다.
+    가장 왼쪽 값을 클라이언트 IP로 쓰는 흔한 실수는 다음을 모두 무력화한다:
+  </p>
+  <ul>
+    <li>IP 기반 규제(3장)와 요청 수 제한(5장) — 매 요청마다 다른 가짜 IP를 넣어 우회</li>
+    <li>접근 제어의 <code>networks</code> 규칙 — <code>X-Forwarded-For: 10.1.2.3</code>로 "내부망" 우회</li>
+    <li>감사 로그 — 엉뚱한 IP가 기록됨</li>
+  </ul>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="X-Forwarded-For를 오른쪽부터 읽어 클라이언트 IP 결정">
+      <text class="t-accent" x="20" y="28">요청이 authelia-py 에 도착했을 때 (trusted_proxies = 10.0.0.0/8, 172.16.0.0/12 …)</text>
+      <rect class="box" x="20" y="44" width="820" height="44" rx="8"/>
+      <text class="t-m" x="36" y="72">X-Forwarded-For: 1.2.3.4, 203.0.113.7, 10.0.0.5        소켓 피어: 172.30.0.10</text>
+
+      <rect class="box-red" x="40" y="130" width="170" height="70" rx="8"/>
+      <text class="t-m" x="56" y="158">1.2.3.4</text>
+      <text class="t-s" x="56" y="182">클라이언트가 위조</text>
+      <rect class="box-green" x="250" y="130" width="170" height="70" rx="8"/>
+      <text class="t-m" x="266" y="158">203.0.113.7</text>
+      <text class="t-s" x="266" y="182">LB 가 본 실제 피어</text>
+      <rect class="box" x="460" y="130" width="170" height="70" rx="8"/>
+      <text class="t-m" x="476" y="158">10.0.0.5</text>
+      <text class="t-s" x="476" y="182">LB 주소 (신뢰)</text>
+      <rect class="box" x="670" y="130" width="170" height="70" rx="8"/>
+      <text class="t-m" x="686" y="158">172.30.0.10</text>
+      <text class="t-s" x="686" y="182">Traefik (신뢰 피어)</text>
+
+      <path class="ln-accent" d="M755 225 H545" marker-end="url(#arrow-accent)"/>
+      <path class="ln-accent" d="M545 225 H335" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="560" y="248">① 피어가 신뢰 대역인가? 예</text>
+      <text class="t-s" x="340" y="248">② 오른쪽부터: 10.0.0.5 신뢰 → 건너뜀</text>
+      <path class="ln-green" d="M335 225 V200" marker-end="url(#arrow-green)"/>
+      <rect class="box-green" x="20" y="270" width="820" height="44" rx="8"/>
+      <text class="t" x="36" y="297">③ 처음 만난 "신뢰하지 않는" 홉 203.0.113.7 = 클라이언트. 그 왼쪽(1.2.3.4)은 무시.</text>
+    </svg>
+    <figcaption><code>client_ip</code>의 알고리즘. 피어가 신뢰 프록시가 아니면 헤더를 아예 보지 않는다.</figcaption>
+  </figure>
+
+<pre data-file="app/entrypoints/api/dependencies.py"><code class="language-python">def client_ip(request: Request) -&gt; str | None:
+    """The real client IP.
+
+    ``X-Forwarded-For`` is read only when the socket peer is a trusted proxy, and then
+    from the right: the first hop that is *not* a trusted proxy is the client. Entries a
+    caller prepends sit further left and are ignored.
+    """
+    peer = request.client.host if request.client else None
+    if not _is_trusted(peer):
+        return peer
+    hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",")
+            if h.strip()]
+    for hop in reversed(hops):
+        if not _is_trusted(hop):
+            return hop
+    return hops[0] if hops else peer
+
+def forwarded_proto(request: Request) -&gt; str:
+    if is_from_trusted_proxy(request) and (proto := request.headers.get("x-forwarded-proto")):
+        return proto.split(",")[0].strip().lower()
+    return request.url.scheme</code></pre>
+
+  <p>
+    <code>server.trusted_proxies</code>의 기본값은 루프백과 사설 대역(10/8, 172.16/12, 192.168/16)이다. 컨테이너 네트워크에서 바로 동작하게 하려는 기본값이지만,
+    같은 사설망에 신뢰할 수 없는 클라이언트가 있다면 프록시 주소만으로 좁혀야 한다. e2e 설정은 실제로 <code>["172.30.0.10/32", "172.30.0.11/32"]</code>처럼 프록시 두 대만 지정한다.
+  </p>
+
+  <h3 id="no-proxy-headers">uvicorn/gunicorn의 proxy headers를 끈 이유</h3>
+  <p>
+    uvicorn에는 <code>--proxy-headers</code>와 <code>--forwarded-allow-ips</code>가 있어 <code>request.client.host</code>를 X-Forwarded-For 값으로 바꿔 준다.
+    편리하지만 authelia-py는 이를 <strong>끈다</strong>. 두 가지 이유다.
+  </p>
+  <ol>
+    <li><code>--forwarded-allow-ips='*'</code>처럼 넓게 설정하면 클라이언트가 조작할 수 있는 홉이 클라이언트 IP가 된다. 설정 실수 하나가 규제·요청 수 제한·networks 규칙을 동시에 무너뜨린다.</li>
+    <li>미들웨어가 <code>request.client</code>를 미리 덮어쓰면, 앱은 "진짜 소켓 피어"를 잃어버려 위의 신뢰 판정(피어가 프록시인가?)을 할 수 없다.</li>
+  </ol>
+
+<pre data-file="app/entrypoints/gunicorn_conf.py"><code class="language-python">class AutheliaUvicornWorker(UvicornWorker):
+    CONFIG_KWARGS: dict[str, Any] = {
+        **UvicornWorker.CONFIG_KWARGS,
+        "proxy_headers": False,
+    }</code></pre>
+
+  <div class="callout danger">
+    <span class="callout-title">규약</span>
+    "X-Forwarded-* 헤더는 <code>server.trusted_proxies</code> 피어에서 온 경우에만 신뢰한다. uvicorn/gunicorn의 proxy headers·<code>--forwarded-allow-ips</code>는 켜지 않는다(IP 위조 경로)." — CLAUDE.md.
+    배포 템플릿을 만들 때 습관적으로 <code>--proxy-headers</code>를 붙이지 않도록 주의한다.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="authz-endpoint">authz.py 해부</h2>
+
+  <p>
+    <span class="chip file">app/entrypoints/api/v1/endpoints/authz.py</span>는 세 개의 라우트가 각자 대상 URL을 복원한 뒤 공통 함수 <code>_authorize</code>로 합류하는 구조다.
+    전체 흐름을 먼저 보고 단계별로 내려가자.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant B as 브라우저
+  participant P as Traefik
+  participant A as authelia-py
+  participant U as app.example.com
+  B->>P: GET https://app.example.com/reports?q=1
+  P->>A: GET /api/v1/authz/forward-auth (X-Forwarded-Host, Uri, Proto, Method, Cookie)
+  A->>A: 대상 URL 복원 → 쿠키 도메인 확인
+  A->>A: 인증 전략 루프 - Basic 헤더 없음, 세션 쿠키 없음 - 익명
+  A->>A: decide - policy one_factor, 레벨 0 - UNAUTHORIZED
+  A-->>P: 302 Location https://auth.example.com/?rd=...&amp;rm=GET
+  P-->>B: 302 그대로 전달
+  B->>A: 포털 로그인 (1FA, 필요하면 2FA)
+  A-->>B: Set-Cookie authelia_session Domain=example.com · rd 로 리다이렉트
+  B->>P: GET https://app.example.com/reports?q=1 (쿠키 포함)
+  P->>A: 하위 요청 (쿠키 포함)
+  A->>A: 세션 로드 · 레벨 1 ≥ one_factor - ALLOWED
+  A-->>P: 200 + Remote-User, Remote-Groups, Remote-Name, Remote-Email
+  P->>U: 원 요청 + Remote-* 헤더
+  U-->>B: 응답
+    </pre>
+    <figcaption>Traefik 기준 전체 왕복. 포털 왕복 이후의 모든 요청은 하위 요청 한 번으로 판정된다.</figcaption>
+  </figure>
+
+  <h3 id="target">1단계: 대상 URL 복원</h3>
+  <p>authelia-py가 판정할 대상은 "authz 엔드포인트로 온 요청"이 아니라 "사용자가 원래 보낸 요청"이다. 구현별로 그 정보를 다른 곳에서 꺼낸다.</p>
+
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="구현별 대상 URL 복원">
+      <rect class="box-amber" x="20" y="20" width="260" height="150" rx="10"/>
+      <text class="t-b" x="36" y="46">forward-auth</text>
+      <text class="t-m" x="36" y="72">X-Forwarded-Proto</text>
+      <text class="t-m" x="36" y="92">X-Forwarded-Host (필수)</text>
+      <text class="t-m" x="36" y="112">X-Forwarded-Uri</text>
+      <text class="t-m" x="36" y="132">X-Forwarded-Method</text>
+      <text class="t-s" x="36" y="156">없으면 https · / · 요청 메서드</text>
+
+      <rect class="box-amber" x="300" y="20" width="260" height="150" rx="10"/>
+      <text class="t-b" x="316" y="46">auth-request (NGINX)</text>
+      <text class="t-m" x="316" y="72">X-Original-URL (필수)</text>
+      <text class="t-m" x="316" y="92">X-Original-Method</text>
+      <text class="t-s" x="316" y="116">http/https 만 · 포트 검증</text>
+      <text class="t-s" x="316" y="136">path + ?query 재조립</text>
+      <text class="t-s" x="316" y="156">메서드 없으면 GET</text>
+
+      <rect class="box-amber" x="580" y="20" width="260" height="150" rx="10"/>
+      <text class="t-b" x="596" y="46">ext-authz (Envoy)</text>
+      <text class="t-m" x="596" y="72">X-Forwarded-Host 또는 Host</text>
+      <text class="t-m" x="596" y="92">/ext-authz/{path} 의 path</text>
+      <text class="t-m" x="596" y="112">요청 쿼리 문자열</text>
+      <text class="t-s" x="596" y="136">원 경로가 URL 에 실려 옴</text>
+
+      <rect class="box-violet" x="200" y="210" width="460" height="70" rx="10"/>
+      <text class="t-b" x="216" y="236">AccessTargetSchema</text>
+      <text class="t-m" x="216" y="260">scheme · domain · port · path · method · remote_ip</text>
+      <path class="ln" d="M150 170 L330 210" marker-end="url(#arrow)"/>
+      <path class="ln" d="M430 170 V210" marker-end="url(#arrow)"/>
+      <path class="ln" d="M710 170 L530 210" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>세 프록시의 서로 다른 계약을 하나의 도메인 스키마로 정규화한다. 파싱 실패는 400.</figcaption>
+  </figure>
+
+<pre data-file="app/entrypoints/api/v1/endpoints/authz.py"><code class="language-python">def _split_host(host: str) -&gt; tuple[str, int | None]:
+    """``host[:port]`` (IPv6 in brackets) → (lower-case hostname, port or None)."""
+    parts = urlsplit(f"//{host.strip()}")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise InvalidTargetError(f"invalid host {host!r}") from exc
+    if not parts.hostname:
+        raise InvalidTargetError(f"invalid host {host!r}")
+    return parts.hostname.lower(), port</code></pre>
+
+  <p>
+    호스트를 직접 <code>split(":")</code>하지 않고 <code>urlsplit("//" + host)</code>에 맡기는 것은 IPv6(<code>[::1]:8443</code>)와 포트 검증을 한 번에 처리하기 위해서다.
+    포트가 붙은 Host(<code>app.example.com:9443</code>)는 실제 프록시가 비표준 포트에서 흔히 만들어 내는 형태로, ASGI 단위 테스트로는 재현하기 어려워 e2e가 확인한다.
+  </p>
+
+  <div class="callout note">
+    <span class="callout-title">왜 X-Forwarded-Host는 여기서 trusted 검사를 안 하나?</span>
+    authz 엔드포인트의 X-Forwarded-*는 "클라이언트 정보"가 아니라 프록시가 authz에 보내는 <em>질문의 내용</em>이다. authz 엔드포인트 자체를 인터넷에 노출하지 않는 것이 전제이며,
+    질문을 위조할 수 있는 사람은 어차피 프록시를 거치지 않고 앱에 직접 접근할 수 있는 사람이다. 반면 <code>remote_ip</code>는 networks 규칙에 쓰이므로 반드시 <code>client_ip</code>(신뢰 검사 포함)로 구한다.
+  </div>
+
+  <h3 id="cookie-domain">2단계: 쿠키 도메인 확인</h3>
+  <p>
+    대상 도메인이 어떤 <code>session.cookies</code> 도메인에도 속하지 않으면 바로 401이다. 그 도메인에는 authelia 세션 쿠키가 도달할 수 없으므로 판정할 근거도, 돌려보낼 포털도 없다.
+    이 경우는 대개 프록시 설정 오류이므로 경고 로그를 남긴다.
+  </p>
+
+  <h3 id="strategies">3단계: 인증 전략 루프</h3>
+  <p>
+    "이 요청이 누구인가"를 정하는 방법은 구현마다 설정할 수 있다. 기본값은 <code>HeaderAuthorization</code>(Basic) → <code>CookieSession</code>이다.
+    API 클라이언트(curl, CI)는 Basic이나 Bearer로, 브라우저는 세션 쿠키로 같은 보호 대상에 접근할 수 있게 하려는 것이다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+flowchart TD
+  S["strategies 순서대로"] --> H{"헤더 전략인가?"}
+  H -- 예 --> V{"해당 헤더 있음 · scheme 이 허용 목록에?"}
+  V -- 아니오 --> N["다음 전략으로"]
+  V -- 예 --> SC{"scheme"}
+  SC -- basic --> B{"자격 증명 검증 (규제 적용)"}
+  B -- 실패 --> CH["즉시 챌린지 401 또는 407"]
+  B -- 성공 --> ID1["identity = 사용자, 1FA · responder = 이 전략"]
+  SC -- bearer --> T{"authelia_at_ 로 시작?"}
+  T -- 아니오 --> N
+  T -- 예 --> BA{"BearerAuthzService 검증"}
+  BA -- 실패 --> CH2["챌린지 + error=invalid_token"]
+  BA -- 성공 --> ID2["identity = 사용자 또는 클라이언트"]
+  H -- 아니오 --> C{"세션 쿠키 로드 · 레벨 > 0 ?"}
+  C -- 예 --> ID3["identity = 세션 사용자 · responder = CookieSession"]
+  C -- 아니오 --> N
+  N --> S
+  ID1 --> D["decide"]
+  ID2 --> D
+  ID3 --> D
+    </pre>
+    <figcaption>첫 번째로 "적용되는" 전략이 이긴다. 헤더가 있는데 틀리면 다음 전략으로 넘어가지 않고 즉시 챌린지한다.</figcaption>
+  </figure>
+
+  <p>세 가지 미묘한 규칙이 있다.</p>
+  <ol>
+    <li>
+      <strong>적용되지 않음(None)과 실패(예외)를 구분한다.</strong> 헤더가 없거나 허용하지 않는 scheme이면 None으로 다음 전략에 넘긴다.
+      하지만 Basic 자격 증명이 <em>틀렸다면</em> 세션 쿠키로 넘어가지 않고 즉시 401이다. 틀린 비밀번호를 보낸 클라이언트가 우연히 가진 쿠키로 통과되는 혼란을 막고, 실패를 규제에 정확히 기록한다.
+    </li>
+    <li>
+      <strong>남의 Bearer 토큰은 건드리지 않는다.</strong> 보호 대상 앱이 자체 API 토큰을 <code>Authorization: Bearer</code>로 받는 경우가 흔하다.
+      <code>authelia_at_</code> 접두사가 없는 토큰은 "우리 것이 아님"으로 보고 None을 반환해 다음 전략(세션)으로 넘어간다. 그렇지 않으면 authelia-py가 앱의 API 토큰을 거부해 앱을 망가뜨린다.
+    </li>
+    <li>
+      <strong>responder 추적.</strong> 인증에 성공한 전략(없으면 마지막으로 시도한 전략)을 기억해 두었다가, "인증은 됐지만 정책을 충족 못 함"일 때 그 전략의 방식으로 응답한다.
+      Basic으로 들어온 API 클라이언트에게 HTML 포털로의 302는 쓸모가 없으므로 401 챌린지를 준다.
+    </li>
+  </ol>
+
+<pre data-file="app/entrypoints/api/v1/endpoints/authz.py"><code class="language-python">_HEADER_STRATEGIES = {
+    AuthnStrategyName.HEADER_AUTHORIZATION: _HeaderStrategy(
+        "authorization", "WWW-Authenticate", 401
+    ),
+    AuthnStrategyName.HEADER_PROXY_AUTHORIZATION: _HeaderStrategy(
+        "proxy-authorization", "Proxy-Authenticate", 407
+    ),
+    AuthnStrategyName.HEADER_AUTH_REQUEST_PROXY_AUTHORIZATION: _HeaderStrategy(
+        "proxy-authorization", "WWW-Authenticate", 401
+    ),
+}</code></pre>
+
+  <div class="callout std">
+    <span class="callout-title">표준 — HTTP 인증 프레임워크</span>
+    <span class="chip rfc">RFC 9110 §11</span>은 챌린지-응답 인증 틀을 정의한다. 서버는 401과 <code>WWW-Authenticate</code>로, 프록시는 407과 <code>Proxy-Authenticate</code>로 챌린지하고
+    클라이언트는 각각 <code>Authorization</code>/<code>Proxy-Authorization</code>으로 답한다. Basic scheme은 <span class="chip rfc">RFC 7617</span>(2015, 1999년 RFC 2617 대체),
+    Bearer는 OAuth 2.0과 함께 <span class="chip rfc">RFC 6750</span>(2012)이 정의했다. Bearer 오류는 <code>error="invalid_token"</code> 파라미터로 알린다(RFC 6750 §3.1).
+    <code>HeaderAuthRequestProxyAuthorization</code>이 따로 있는 이유는 NGINX <code>auth_request</code>가 401/403만 이해하기 때문이다 — Proxy-Authorization을 받되 응답은 401로 한다. 설정 검증기가 이 전략을 auth-request 외에서 쓰면 거부한다.
+  </div>
+
+  <h3 id="respond">4단계: 판정과 응답 코드 선택</h3>
+
+  <figure>
+    <svg viewBox="0 0 860 380" role="img" aria-label="authz 응답 코드 결정 트리">
+      <rect class="box-violet" x="330" y="10" width="200" height="44" rx="8"/>
+      <text class="t-b" x="360" y="38">decide(target, identity)</text>
+
+      <rect class="box-green" x="20" y="100" width="180" height="60" rx="8"/>
+      <text class="t-b" x="36" y="126">ALLOWED</text>
+      <text class="t-s" x="36" y="146">200 + Remote-*</text>
+      <rect class="box-red" x="230" y="100" width="180" height="60" rx="8"/>
+      <text class="t-b" x="246" y="126">FORBIDDEN</text>
+      <text class="t-s" x="246" y="146">403</text>
+      <rect class="box-amber" x="520" y="100" width="320" height="60" rx="8"/>
+      <text class="t-b" x="536" y="126">UNAUTHORIZED</text>
+      <text class="t-s" x="536" y="146">인증 없음 또는 부족</text>
+      <path class="ln" d="M380 54 L110 100" marker-end="url(#arrow)"/>
+      <path class="ln" d="M420 54 L320 100" marker-end="url(#arrow)"/>
+      <path class="ln" d="M470 54 L680 100" marker-end="url(#arrow)"/>
+
+      <rect class="box" x="520" y="190" width="320" height="44" rx="8"/>
+      <text class="t" x="536" y="217">responder 가 헤더 전략? → 401/407 챌린지</text>
+      <path class="ln" d="M680 160 V190" marker-end="url(#arrow)"/>
+      <rect class="box" x="520" y="250" width="320" height="44" rx="8"/>
+      <text class="t" x="536" y="277">auth-request? → 401 + Location</text>
+      <path class="ln" d="M680 234 V250" marker-end="url(#arrow)"/>
+      <rect class="box" x="520" y="310" width="320" height="44" rx="8"/>
+      <text class="t" x="536" y="337">XHR? → 401 + Location</text>
+      <path class="ln" d="M680 294 V310" marker-end="url(#arrow)"/>
+      <rect class="box-accent" x="20" y="250" width="460" height="104" rx="8"/>
+      <text class="t-b" x="36" y="276">그 외 브라우저 내비게이션</text>
+      <text class="t-s" x="36" y="300">GET/HEAD/OPTIONS → 302 Location: 포털?rd=…&amp;rm=GET</text>
+      <text class="t-s" x="36" y="322">POST/PUT/PATCH/DELETE → 303 See Other</text>
+      <text class="t-s" x="36" y="344">(포털은 GET 페이지이므로 메서드를 GET 으로 바꾸라고 명시)</text>
+      <path class="ln dash" d="M520 332 H480" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>UNAUTHORIZED의 응답 형식은 "누가 이 응답을 소비하는가"에 따라 갈린다.</figcaption>
+  </figure>
+
+<pre data-file="app/entrypoints/api/v1/endpoints/authz.py"><code class="language-python">if decision.outcome is AuthzOutcome.ALLOWED:
+    response = Response(status_code=200)
+    _identity_headers(response, identity)
+    return response
+if decision.outcome is AuthzOutcome.FORBIDDEN:
+    return Response(status_code=403)
+if responder.is_header:
+    return _challenge(responder)
+
+location = portal_login_url(cookie, target.url, target.method)
+if implementation is AuthzImplementation.AUTH_REQUEST:
+    # nginx: `auth_request_set $redirection_url $upstream_http_location;`
+    return Response(status_code=401, headers={"Location": location})
+if request.headers.get("x-requested-with", "").lower() == "xmlhttprequest":
+    return Response(status_code=401, headers={"Location": location})
+status = 302 if target.method in ("GET", "HEAD", "OPTIONS") else 303
+return Response(status_code=status, headers={"Location": location})</code></pre>
+
+  <h4>302와 303은 왜 구분하나</h4>
+  <p>
+    HTTP/1.0의 302는 "메서드를 유지한 채 다른 곳으로"라는 의미였지만, 브라우저들은 실제로 POST를 GET으로 바꿔 따라갔다. 이 혼란을 정리하려 HTTP/1.1이
+    <strong>303 See Other</strong>(메서드를 GET으로 바꿔 Location을 가져와라)와 <strong>307</strong>(메서드 유지)을 도입했다(<span class="chip rfc">RFC 9110 §15.4</span>).
+    세션이 만료된 상태로 폼을 POST한 사용자를 포털로 보낼 때 302를 쓰면, 이론상 일부 클라이언트가 포털에 POST를 다시 보낼 수 있다. 303은 그 의도를 명확히 한다.
+    원래 메서드는 <code>rm</code> 쿼리로 포털에 전달되어, 로그인 후 "원래 요청이 POST였다"는 사실을 포털이 판단(예: 2FA 필요 여부 계산)에 쓸 수 있다.
+  </p>
+
+  <h4>XHR에는 401</h4>
+  <p>
+    SPA의 <code>fetch</code>나 XHR은 302를 투명하게 따라가 포털 HTML을 JSON 대신 받게 되고, 교차 출처라면 CORS 오류로 끝난다. 앱 코드는 "로그인 필요"를 알 수 없다.
+    <code>X-Requested-With: XMLHttpRequest</code>가 붙은 요청에는 401 + <code>Location</code>을 주어 앱이 직접 포털로 이동시키게 한다.
+  </p>
+
+  <h4>Remote-* 헤더와 위조 방지</h4>
+  <p>
+    허용 시 응답 헤더 <code>Remote-User</code>, <code>Remote-Groups</code>(쉼표 구분), <code>Remote-Name</code>, <code>Remote-Email</code>을 붙이면 프록시가 이를 upstream 요청에 복사한다(Traefik <code>authResponseHeaders</code>, NGINX <code>auth_request_set</code>).
+    여기서 가장 위험한 설정 실수는 <strong>클라이언트가 직접 보낸 <code>Remote-User</code>가 앱까지 전달</strong>되는 것이다. 특히 <code>bypass</code> 규칙에서는 authelia가 헤더를 붙이지 않으므로, 프록시가 클라이언트의 헤더를 지우지 않으면 누구나 관리자를 사칭한다.
+    e2e의 <code>test_identity_headers_cannot_be_forged</code>가 Traefik·NGINX 설정이 이를 막는지 확인하며, NGINX 예제는 <code>proxy_set_header Remote-User $user;</code>로 항상 덮어쓴다.
+  </p>
+
+  <!-- ============================================================ -->
+  <h2 id="rules">규칙 엔진</h2>
+
+  <p>
+    접근 제어는 YAML 규칙 목록이다. 규칙은 위에서부터 평가되고, <strong>모든 기준이 맞는 첫 규칙의 정책</strong>이 적용된다. 아무것도 맞지 않으면 <code>default_policy</code>다.
+    방화벽 ACL과 같은 "첫 매칭 승" 의미론은 순서를 통해 예외를 표현할 수 있어 직관적이다 — 구체적인 규칙을 위에, 일반적인 규칙을 아래에.
+  </p>
+
+<pre data-file="config.example.yml"><code class="language-yaml">access_control:
+  default_policy: deny          # bypass | one_factor | two_factor | deny
+  networks:
+    - name: internal
+      networks: ["10.0.0.0/8", "192.168.0.0/16"]
+  rules:                        # first match wins
+    - domain: public.example.com
+      policy: bypass
+    - domain: "*.example.com"
+      networks: [internal]
+      policy: one_factor
+    - domain: secure.example.com
+      policy: two_factor
+    - domain: admin.example.com
+      subject: ["group:admins"]
+      policy: two_factor
+    - domain: "{user}.home.example.com"
+      policy: one_factor
+    - domain: api.example.com
+      resources: ["^/v1/public/.*$"]
+      methods: [GET]
+      policy: bypass</code></pre>
+
+  <div class="callout warn">
+    <span class="callout-title">순서 함정 — 이 예제 자체에 있다</span>
+    두 번째 규칙 <code>*.example.com</code> + 내부망은 <code>secure.example.com</code>도 매칭한다. 즉 사내망에서 접속하면 <code>secure</code>가 two_factor가 아니라 one_factor로 열린다.
+    의도된 것일 수도("사내망에서는 1FA면 충분") 실수일 수도 있다. 이런 순서 의존성을 눈으로 검증하기 어렵기 때문에 <code>check-policy --verbose</code> CLI가 있다(아래).
+  </div>
+
+  <h3 id="criteria">매칭 기준</h3>
+  <table>
+    <thead><tr><th>기준</th><th>형식</th><th>매칭 방식</th></tr></thead>
+    <tbody>
+      <tr><td><code>domain</code></td><td><code>app.example.com</code>, <code>*.example.com</code>, <code>{user}.home.example.com</code>, <code>{group}.x.com</code></td><td>정확히 일치 / 접미사(<code>*.</code>는 서브도메인만, apex 제외) / 플레이스홀더 치환</td></tr>
+      <tr><td><code>domain_regex</code></td><td>정규식, 이름 그룹 <code>User</code>/<code>Group</code></td><td><code>fullmatch</code>, 대소문자 무시. 그룹이 있으면 subject와 대조</td></tr>
+      <tr><td><code>resources</code></td><td>정규식 목록</td><td><code>path?query</code>에 대해 <code>search</code> — 앵커(<code>^…$</code>)는 작성자 책임</td></tr>
+      <tr><td><code>methods</code></td><td>HTTP 메서드 목록</td><td>대문자 비교</td></tr>
+      <tr><td><code>networks</code></td><td>CIDR 또는 <code>access_control.networks</code> 이름</td><td><code>client_ip</code>가 대역 안에 있는가. IP를 모르면 불일치</td></tr>
+      <tr><td><code>subject</code></td><td><code>["user:john", ["group:dev", "group:ops"]]</code></td><td>바깥 목록은 OR, 안쪽 목록은 AND. <code>oauth2:client:&lt;id&gt;</code> 지원</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <pre class="mermaid">
+flowchart TD
+  R["다음 규칙"] --> O{"methods · resources · networks 일치?"}
+  O -- 아니오 --> R
+  O -- 예 --> DM{"domain 또는 domain_regex 일치?"}
+  DM -- 아니오 --> R
+  DM -- 예 --> PH{"플레이스홀더 규칙인데 익명?"}
+  PH -- 예 --> OF["one_factor 반환 - 로그인 먼저"]
+  PH -- 아니오 --> SJ{"subject 조건 있음?"}
+  SJ -- 아니오 --> P["rule.policy 반환"]
+  SJ -- 예 --> AN{"익명?"}
+  AN -- 예 --> OF
+  AN -- 아니오 --> SM{"subject 일치?"}
+  SM -- 예 --> P
+  SM -- 아니오 --> R
+  R -. 규칙 소진 .-> DF["default_policy"]
+    </pre>
+    <figcaption><code>Authorizer.policy_for</code>의 평가 순서. 비용이 싼 객체 기준을 먼저, subject는 마지막에.</figcaption>
+  </figure>
+
+  <h3 id="anonymous-subject">익명 사용자 + subject 규칙 = <code>one_factor</code></h3>
+  <p>
+    이 엔진에서 가장 중요한 의미론이다. <code>admin.example.com</code>에 <code>subject: group:admins</code> 규칙이 있을 때 익명 사용자가 접근하면 어떻게 해야 할까?
+  </p>
+  <div class="compare">
+    <div class="bad">
+      <h4>대안 1: 규칙 불일치로 보고 다음 규칙으로</h4>
+      <p>익명 사용자는 아래쪽의 더 느슨한 규칙(예: <code>*.example.com</code> bypass)이나 default에 걸린다. 관리자 페이지가 익명에게 열리거나, default deny로 떨어져 로그인 기회도 없이 403을 받는다.</p>
+    </div>
+    <div class="good">
+      <h4>채택: 판정 중단, <code>one_factor</code></h4>
+      <p>"누구인지 알아야 판정할 수 있다"는 뜻으로 로그인을 요구한다. 로그인 후 다시 평가해 admins면 이 규칙(two_factor)이, 아니면 다음 규칙이 적용된다. 익명 상태의 판정이 로그인 후 판정보다 느슨해지는 일이 구조적으로 없다.</p>
+    </div>
+  </div>
+
+<pre data-file="app/domain/authorization/services/authorizer.py"><code class="language-python">def policy_for(self, target: AccessTargetSchema, subject: SubjectSchema) -&gt; Policy:
+    for rule in self._rules:
+        if not self._matches_object(rule, target):
+            continue
+        if not self._matches_domain(rule, target.domain, subject):
+            continue
+        if rule.uses_subject_placeholder and subject.is_anonymous:
+            return Policy.ONE_FACTOR
+        if rule.subjects:
+            if subject.is_anonymous:
+                return Policy.ONE_FACTOR
+            if not any(self._matches_subject(g, subject) for g in rule.subjects):
+                continue
+        return rule.policy
+    return self._default</code></pre>
+
+  <p>
+    플레이스홀더 규칙(<code>{user}.home.example.com</code>)도 같은 원리다. 익명일 때는 <em>모양만</em> 검사(<code>[^.]+.home.example.com</code>)해서 맞으면 로그인을 요구하고,
+    로그인 후에는 <code>john.home.example.com</code>처럼 실제 사용자명으로 치환해 정확히 비교한다. 사용자별 홈 디렉터리 같은 "자기 것만 접근" 패턴을 규칙 하나로 표현한다.
+    <code>domain_regex</code>의 이름 그룹 <code>(?P&lt;User&gt;…)</code>도 동일하게 동작한다.
+  </p>
+
+  <div class="callout tip">
+    <span class="callout-title">컴파일 시점 최적화</span>
+    <code>Authorizer.__init__</code>는 설정 규칙을 <code>_CompiledRule</code>(frozen dataclass)로 미리 변환한다 — 정규식 컴파일, 이름 있는 네트워크 전개, 플레이스홀더 사용 여부 계산.
+    forward-auth는 보호 대상의 <em>모든</em> 요청(정적 파일 포함)마다 호출되는 핫패스이므로 요청당 작업을 최소화한다. 진단용 <code>explain()</code>은 모든 규칙을 평가하지만, 핫패스 <code>policy_for</code>는 단락 평가를 유지한다.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="decision">정책 × 인증 레벨 판정표</h2>
+
+  <p>
+    규칙 엔진은 <em>정책</em>만 정한다. 실제 허용 여부는 <code>AuthzService.decide</code>가 정책과 현재 인증 레벨을 조합해 결정한다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="정책과 인증 레벨 조합 판정표">
+      <rect class="box" x="20" y="20" width="200" height="50"/><text class="t-b" x="36" y="50">정책 \ 레벨</text>
+      <rect class="box" x="220" y="20" width="210" height="50"/><text class="t-b" x="236" y="50">익명 (0)</text>
+      <rect class="box" x="430" y="20" width="210" height="50"/><text class="t-b" x="446" y="50">1FA (1)</text>
+      <rect class="box" x="640" y="20" width="200" height="50"/><text class="t-b" x="656" y="50">2FA (2)</text>
+
+      <rect class="box" x="20" y="70" width="200" height="50"/><text class="t-m" x="36" y="100">bypass</text>
+      <rect class="box-green" x="220" y="70" width="210" height="50"/><text class="t" x="236" y="100">허용</text>
+      <rect class="box-green" x="430" y="70" width="210" height="50"/><text class="t" x="446" y="100">허용</text>
+      <rect class="box-green" x="640" y="70" width="200" height="50"/><text class="t" x="656" y="100">허용</text>
+
+      <rect class="box" x="20" y="120" width="200" height="50"/><text class="t-m" x="36" y="150">one_factor</text>
+      <rect class="box-amber" x="220" y="120" width="210" height="50"/><text class="t" x="236" y="150">로그인 요구</text>
+      <rect class="box-green" x="430" y="120" width="210" height="50"/><text class="t" x="446" y="150">허용</text>
+      <rect class="box-green" x="640" y="120" width="200" height="50"/><text class="t" x="656" y="150">허용</text>
+
+      <rect class="box" x="20" y="170" width="200" height="50"/><text class="t-m" x="36" y="200">two_factor</text>
+      <rect class="box-amber" x="220" y="170" width="210" height="50"/><text class="t" x="236" y="200">로그인 요구</text>
+      <rect class="box-amber" x="430" y="170" width="210" height="50"/><text class="t" x="446" y="200">포털로 (2FA 요구)</text>
+      <rect class="box-green" x="640" y="170" width="200" height="50"/><text class="t" x="656" y="200">허용</text>
+
+      <rect class="box" x="20" y="220" width="200" height="50"/><text class="t-m" x="36" y="250">deny</text>
+      <rect class="box-amber" x="220" y="220" width="210" height="50"/><text class="t" x="236" y="250">로그인 요구</text>
+      <rect class="box-red" x="430" y="220" width="210" height="50"/><text class="t" x="446" y="250">403</text>
+      <rect class="box-red" x="640" y="220" width="200" height="50"/><text class="t" x="656" y="250">403</text>
+    </svg>
+    <figcaption>"로그인 요구"는 UNAUTHORIZED(포털 리다이렉트 또는 챌린지), 403은 FORBIDDEN.</figcaption>
+  </figure>
+
+<pre data-file="app/domain/authorization/services/authz_service.py"><code class="language-python">policy = self._authorizer.policy_for(target, subject)
+authenticated = identity.level &gt; AuthenticationLevel.NOT_AUTHENTICATED
+match policy:
+    case Policy.BYPASS:
+        outcome = AuthzOutcome.ALLOWED
+    case Policy.DENY:
+        outcome = (AuthzOutcome.FORBIDDEN if authenticated
+                   else AuthzOutcome.UNAUTHORIZED)
+    case _:
+        ok = identity.level &gt;= _REQUIRED_LEVEL[policy]
+        outcome = AuthzOutcome.ALLOWED if ok else AuthzOutcome.UNAUTHORIZED</code></pre>
+
+  <p>
+    눈여겨볼 칸은 <strong>deny × 익명 = 로그인 요구</strong>다. 익명 사용자에게는 403 대신 로그인 화면을 보여 준다. 익명 상태에서 "이 리소스는 금지"라고 단정하면,
+    로그인 후 subject에 따라 달라질 수 있는 판정을 미리 확정하는 셈이 되고(앞 절의 원칙과 같은 맥락), 존재하는 리소스의 경계를 익명에게 드러내지도 않는다. Authelia 원본과 같은 의미론이다.
+  </p>
+  <p>
+    또 하나는 <code>decide</code>가 subject를 만들 때 <code>identity.level</code>이 0이면 사용자명·그룹을 비운다는 점이다. 레벨 0인 identity에 이름이 남아 있더라도 규칙 엔진은 확실히 익명으로 본다.
+  </p>
+
+  <!-- ============================================================ -->
+  <h2 id="bearer">OIDC Bearer 토큰으로 인가받기</h2>
+
+  <p>
+    머신 클라이언트(배치 작업, 다른 서비스)가 보호 대상 앱을 호출하려면 브라우저 세션이 없다. Basic으로 사용자 비밀번호를 쓰게 하는 대신, authelia-py가 발급한 OIDC 액세스 토큰(10장)을
+    <code>Authorization: Bearer</code>로 받을 수 있다(<code>schemes: [basic, bearer]</code>). 토큰은 강력한 자격 증명이므로 검사가 촘촘하다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+flowchart LR
+  T["Bearer authelia_at_..."] --> A{"HMAC digest 로 조회 · kind=access · 활성?"}
+  A -- 아니오 --> X["invalid_token"]
+  A -- 예 --> B{"토큰 scopes 에 authelia.bearer.authz?"}
+  B -- 아니오 --> X
+  B -- 예 --> C{"클라이언트가 여전히 등록돼 있고 그 scope 허용?"}
+  C -- 아니오 --> X
+  C -- 예 --> D{"대상 URL 이 토큰 audience 아래 AND 클라이언트 audience 아래?"}
+  D -- 아니오 --> X
+  D -- 예 --> E{"client_credentials 토큰?"}
+  E -- 예 --> F["subject = oauth2:client:id · 1FA"]
+  E -- 아니오 --> G["subject = 사용자 · amr 에 mfa 있으면 2FA"]
+    </pre>
+    <figcaption><span class="chip file">app/domain/oidc/services/bearer_authz_service.py</span>의 검사 순서.</figcaption>
+  </figure>
+
+<pre data-file="app/domain/oidc/services/bearer_authz_service.py"><code class="language-python">def audience_matches(audience: str, url: str) -&gt; bool:
+    allowed, target = urlsplit(audience), urlsplit(url)
+    if not allowed.hostname or not target.hostname:
+        return False
+    if (allowed.scheme.lower(), allowed.hostname) != (target.scheme.lower(), target.hostname):
+        return False
+    base = allowed.path.rstrip("/")
+    path = target.path or "/"
+    return not base or path == base or path.startswith(base + "/")</code></pre>
+
+  <ul>
+    <li><strong>audience 이중 검사</strong> — 토큰에 부여된 audience와 클라이언트에 <em>현재</em> 등록된 audience를 둘 다 만족해야 한다. 운영자가 클라이언트 설정에서 audience를 줄이면 이미 발급된 토큰에도 즉시 반영된다. 클라이언트 삭제·scope 회수도 같은 이유로 매번 레지스트리를 다시 본다.</li>
+    <li><strong>경로는 세그먼트 단위 접두사</strong> — audience <code>https://api.example.com/v1</code>은 <code>/v1</code>, <code>/v1/users</code>를 허용하지만 <code>/v10</code>은 허용하지 않는다. 단순 <code>startswith</code>의 고전적 버그를 <code>base + "/"</code>로 피한다. scheme·host는 정확히 일치해야 한다.</li>
+    <li><strong>MFA 판정은 <code>amr</code>로</strong> — 토큰 발급 당시 세션의 <code>amr</code>에 <code>mfa</code>가 있었는지가 기록되어 있어, 그 토큰으로 two_factor 리소스에 접근 가능한지가 결정된다. 4장에서 본 대로, UV 없는 패스키 로그인(<code>hwk</code>만)은 1FA다.</li>
+    <li><strong>client_credentials</strong> — 사용자 없는 토큰은 <code>oauth2:client:&lt;id&gt;</code> subject로 평가된다. 규칙에 <code>subject: ["oauth2:client:batch-job"]</code>를 써서 특정 머신 클라이언트만 허용할 수 있다.</li>
+  </ul>
+
+  <!-- ============================================================ -->
+  <h2 id="verify">검증: CLI와 e2e</h2>
+
+  <h3 id="check-policy">check-policy: 규칙을 실행해 보기</h3>
+  <p>
+    규칙 순서 실수는 런타임에서야 드러난다. <code>access-control check-policy</code>는 설정 파일만으로 "이 요청에 어떤 규칙이 적용되는가"를 보여 준다.
+  </p>
+<pre><code class="language-bash">uv run authelia-py access-control check-policy \
+    --url https://secure.example.com/ --username john --groups dev --ip 10.1.2.3 --verbose
+# 각 규칙의 domain / resources / methods / networks / subject 일치 여부와
+# 결정 규칙(decisive rule), 최종 정책을 출력한다.
+
+uv run authelia-py access-control check-policy \
+    --url https://api.example.com/v1/report --client-id batch-job   # Bearer client_credentials 관점</code></pre>
+  <p>
+    이 CLI는 <code>Authorizer.explain</code>을 호출한다. 핫패스와 <em>같은 판정</em>을 보장하면서 모든 규칙의 평가 결과(<code>match</code>/<code>no_match</code>/<code>requires_login</code>)를 수집하는 별도 경로다.
+    앞의 "순서 함정"을 확인하려면 <code>--ip 10.1.2.3</code>을 주고 <code>secure.example.com</code>을 조회해 결정 규칙이 두 번째 규칙인지 보면 된다.
+  </p>
+
+  <h3 id="e2e">e2e: 실제 프록시가 만드는 헤더</h3>
+  <p>
+    ASGI 테스트 클라이언트는 진짜 프록시가 하는 일 — 포트가 붙은 Host, 클라이언트가 보낸 X-Forwarded-For 제거·덧붙이기, <code>authResponseHeaders</code> 복사, NGINX의 401→302 변환 — 을 재현하지 못한다.
+    <code>e2e/run.sh</code>는 docker compose로 Traefik과 NGINX를 authelia-py 앞에 세우고 httpx로 시나리오를 돌린다.
+  </p>
+
+<pre data-file="e2e/nginx/nginx.conf"><code class="language-nginx">location /internal/authelia/authz {
+  internal;
+  proxy_pass http://authelia:9091/api/v1/authz/auth-request;
+  proxy_pass_request_body off;
+  proxy_set_header Content-Length "";
+  proxy_set_header X-Original-Method $request_method;
+  proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
+  proxy_set_header X-Forwarded-For $remote_addr;
+  # ...
+}
+
+location / {
+  auth_request /internal/authelia/authz;
+  auth_request_set $user $upstream_http_remote_user;
+  auth_request_set $groups $upstream_http_remote_groups;
+  auth_request_set $redirection_url $upstream_http_location;
+  error_page 401 =302 $redirection_url;
+
+  # Replace (never pass through) identity headers the client may have sent.
+  proxy_set_header Remote-User $user;
+  proxy_set_header Remote-Groups $groups;
+  proxy_pass http://whoami:80;
+}</code></pre>
+
+<pre data-file="e2e/traefik/dynamic.yml"><code class="language-yaml">http:
+  middlewares:
+    authelia:
+      forwardAuth:
+        address: http://authelia:9091/api/v1/authz/forward-auth
+        # The entrypoint strips X-Forwarded-* from untrusted clients (no
+        # forwardedHeaders.trustedIPs), so what reaches the middleware is Traefik's own.
+        trustForwardHeader: true
+        authResponseHeaders: [Remote-User, Remote-Groups, Remote-Name, Remote-Email]</code></pre>
+
+  <table>
+    <thead><tr><th>e2e 테스트 (<span class="chip file">e2e/test_proxies.py</span>)</th><th>검증하는 가정</th></tr></thead>
+    <tbody>
+      <tr><td><code>test_anonymous_redirected_to_portal_with_target</code></td><td>302 Location에 <code>rd</code>가 원 URL로 실린다</td></tr>
+      <tr><td><code>test_xhr_gets_401_instead_of_redirect</code></td><td>XHR 분기</td></tr>
+      <tr><td><code>test_identity_headers_cannot_be_forged</code></td><td>클라이언트가 보낸 <code>Remote-User</code>가 앱에 도달하지 않음(bypass 포함)</td></tr>
+      <tr><td><code>test_spoofed_forwarded_for_does_not_reach_network_rule</code></td><td>위조 X-Forwarded-For/X-Real-IP로 networks 규칙 우회 불가</td></tr>
+      <tr><td><code>test_client_ip_resolved_behind_both_proxies</code></td><td>인증 로그에 프록시 IP도 위조 IP도 아닌 실제 클라이언트 IP 기록</td></tr>
+      <tr><td><code>test_nginx_shares_session_with_traefik_portal</code></td><td>두 프록시가 같은 부모 도메인 세션을 공유</td></tr>
+      <tr><td><code>test_two_factor_through_proxy</code></td><td>two_factor 규칙이 1FA 세션을 포털로 돌려보내고 2FA 후 허용</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout note">
+    <span class="callout-title">규약</span>
+    "프록시 헤더·리다이렉트·쿠키·forward-auth 변경은 <code>e2e/run.sh</code>로도 확인한다." — 단위 테스트가 녹색이어도 프록시 한 줄 설정 차이로 보안 가정이 깨질 수 있는 영역이기 때문이다.
+  </div>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>forward-auth는 프록시가 요청마다 인가 서버에 하위 요청을 보내 응답 코드로 분기하는 패턴이다. 앱은 <code>Remote-*</code> 헤더만 믿는다 — 그래서 프록시가 클라이언트의 같은 헤더를 반드시 지워야 한다.</li>
+      <li>X-Forwarded-For는 오른쪽부터, 신뢰 프록시 피어일 때만 읽는다. uvicorn의 proxy headers는 이 판정을 망가뜨리므로 끈다.</li>
+      <li><code>_authorize</code>: 대상 URL 정규화 → 쿠키 도메인 확인 → 인증 전략 루프(적용 안 됨은 통과, 틀림은 즉시 챌린지, 남의 Bearer는 무시) → 판정 → 소비자에 맞는 응답(302/303/401/407/403).</li>
+      <li>규칙은 첫 매칭 승. 익명에게 subject·플레이스홀더 규칙이 걸리면 판정을 미루고 로그인을 요구해, 익명 판정이 로그인 후보다 느슨해지지 않게 한다.</li>
+      <li>정책 × 레벨 판정표에서 deny × 익명은 403이 아니라 로그인 요구다.</li>
+      <li>Bearer 인가는 scope·클라이언트 현재 등록 상태·토큰과 클라이언트 양쪽 audience(세그먼트 접두사)를 모두 확인하고, MFA 여부는 <code>amr</code>로 판단한다.</li>
+    </ul>
+  </div>
+
+  <h3 id="qa">스스로 점검</h3>
+  <details class="qa"><summary>authz 엔드포인트를 인터넷에 직접 노출하면 어떤 일이 생기나?</summary>
+    <p>누구나 X-Forwarded-Host/Uri를 마음대로 넣어 "이 URL에 이 쿠키로 접근 가능한가"를 질의할 수 있다. 판정 결과 자체로 권한을 얻지는 못하지만(실제 접근은 프록시를 거쳐야 함), 규칙 구조와 세션 유효성을 탐색하는 오라클이 되고, Basic 전략이 켜져 있으면 비밀번호 대입 창구가 된다(규제가 막지만). 프록시 내부 네트워크에만 두는 것이 전제다.</p></details>
+  <details class="qa"><summary>Basic 자격 증명이 틀렸을 때 세션 쿠키 전략으로 넘어가지 않는 이유는?</summary>
+    <p>클라이언트가 명시적으로 특정 신원을 주장했는데 그것이 틀렸다면, 다른 신원(쿠키의 사용자)으로 조용히 통과시키는 것은 혼란과 권한 혼동을 낳는다. 또 실패를 규제에 정확히 기록하고 명확한 401 챌린지를 주는 편이 API 클라이언트 디버깅에도 낫다.</p></details>
+  <details class="qa"><summary><code>resources: ["/admin"]</code>라고 쓰면 어떤 문제가 있나?</summary>
+    <p><code>re.search</code>로 경로+쿼리 어디서든 찾으므로 <code>/public?next=/admin</code>이나 <code>/x/admin-docs</code>도 매칭된다. bypass 규칙이라면 의도치 않게 열리고, deny 규칙이라면 엉뚱한 곳이 막힌다. 항상 <code>^/admin(/|$)</code>처럼 앵커를 쓴다.</p></details>
+  <details class="qa"><summary>audience가 <code>https://api.example.com/v1</code>인 토큰으로 <code>https://api.example.com/v10/secret</code>에 접근할 수 있나?</summary>
+    <p>없다. <code>audience_matches</code>는 경로가 base와 같거나 <code>base + "/"</code>로 시작해야 허용한다. <code>/v10</code>은 <code>/v1/</code>로 시작하지 않는다.</p></details>
+</main>
+</body>
+</html>

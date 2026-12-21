@@ -1,0 +1,1169 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>09. OIDC 구현 ①: 인가 엔드포인트 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="09">
+<main>
+<div class="chapter-eyebrow">CHAPTER 09</div>
+<h1>OIDC 구현 ①: 인가 엔드포인트</h1>
+<p class="lead">
+  OAuth 2.0과 OpenID Connect에서 가장 복잡하고 가장 많이 공격받는 곳이 인가 엔드포인트다.
+  브라우저를 거치는 front-channel이라 모든 파라미터를 공격자가 만질 수 있고, 로그인·2FA·동의라는
+  사람의 상호작용이 끼어들어 요청이 여러 번 "중단되었다가 재개"된다. 이 장은 <code>/api/oidc/authorization</code>
+  하나를 처음부터 끝까지 따라가며, 각 검증이 어떤 공격을 막기 위해 존재하는지 코드 단위로 해부한다.
+</p>
+
+<div class="objectives">
+  <h4>이 장에서 배울 것</h4>
+  <ul>
+    <li>OIDC 모듈의 구조와, 인가 요청이 서비스·레포지토리·테이블을 거치는 경로</li>
+    <li>클라이언트 설정 모델의 각 필드가 프로토콜의 어느 결정에 쓰이는지</li>
+    <li>인가 엔드포인트의 상태 머신: 파싱 → 신뢰 경계 확정 → 파라미터 검증 → 인증 수준 → 재인증 → 동의 → 코드 발급 → 응답 전달</li>
+    <li>"리다이렉트할 수 없는 에러"가 존재하는 이유(오픈 리다이렉트)와 <code>redirectable</code> 플래그</li>
+    <li>PKCE·PAR·<code>iss</code> 응답 파라미터의 탄생 배경과 이 저장소의 구현</li>
+    <li>재인증 표식 <code>auth_after</code>를 HMAC으로 서명하는 이유와 위조 공격 시나리오</li>
+    <li>동의(explicit / implicit / pre-configured)와 <code>response_mode</code>(query / fragment / form_post)의 구현</li>
+  </ul>
+</div>
+
+<div class="callout note">
+  <span class="callout-title">선수 지식</span>
+  인가 코드 그랜트의 역할(Resource Owner · Client · Authorization Server · Resource Server)과 리다이렉트 기반 흐름은
+  <a href="07-oauth2-history.html">7장</a>, ID 토큰·디스커버리·JWKS의 표준 배경은 <a href="08-oidc-jose.html">8장</a>에서 다룬다.
+  이 장은 그 표준을 "이 코드가 어떻게 지키는가"에 집중한다. 토큰 엔드포인트 이후는 <a href="10-oidc-token.html">10장</a>.
+</div>
+
+<!-- ============================================================ -->
+<h2 id="module-map">OIDC 모듈 지도</h2>
+
+<p>
+  OIDC 프로바이더는 2장에서 본 3-layer 규칙을 그대로 따른다. 프로토콜의 "와이어 형식"(리다이렉트, HTML 폼, RFC 6749 JSON 에러)은
+  엔트리포인트가, 프로토콜의 "판단"(이 요청이 유효한가, 로그인이 필요한가, 동의가 있는가)은 도메인 서비스가, 상태 저장은 레포지토리가 맡는다.
+  흥미로운 점은 도메인 서비스가 <strong>FastAPI를 전혀 모른다</strong>는 것이다. <code>AuthorizeService.authorize()</code>는
+  HTTP 응답 대신 <code>AuthorizeOutcomeSchema</code>(LOGIN / CONSENT / REDIRECT 중 하나)를 돌려주고, 이를 302로 바꿀지
+  자동 제출 폼으로 바꿀지는 엔트리포인트가 결정한다.
+</p>
+
+<figure>
+<svg viewBox="0 0 860 520" role="img" aria-label="OIDC 모듈 의존 관계">
+  <!-- entrypoints -->
+  <rect class="zone" x="10" y="10" width="840" height="120" rx="10"/>
+  <text class="t-accent" x="24" y="34">entrypoints/api/oidc  (HTTP 와이어 형식)</text>
+  <rect class="box-accent" x="24" y="50" width="180" height="64" rx="6"/>
+  <text class="t-b" x="36" y="74">endpoints.py</text>
+  <text class="t-s" x="36" y="96">authorize · token · PAR · …</text>
+  <rect class="box-accent" x="220" y="50" width="150" height="64" rx="6"/>
+  <text class="t-b" x="232" y="74">consent.py</text>
+  <text class="t-s" x="232" y="96">/consent HTML+CSRF</text>
+  <rect class="box-accent" x="386" y="50" width="200" height="64" rx="6"/>
+  <text class="t-b" x="398" y="74">responses.py</text>
+  <text class="t-s" x="398" y="96">deliver(): query/fragment/form</text>
+  <rect class="box-accent" x="602" y="50" width="234" height="64" rx="6"/>
+  <text class="t-b" x="614" y="74">dependencies.py</text>
+  <text class="t-s" x="614" y="96">조립 루트 · issuer · 키 캐시</text>
+
+  <!-- services -->
+  <rect class="zone" x="10" y="160" width="840" height="190" rx="10"/>
+  <text class="t-accent" x="24" y="184">domain/oidc/services  (프로토콜 판단 — 프레임워크 무관)</text>
+  <rect class="box-violet" x="24" y="200" width="200" height="60" rx="6"/>
+  <text class="t-b" x="36" y="224">AuthorizeService</text>
+  <text class="t-s" x="36" y="246">parse · push · authorize · consent</text>
+  <rect class="box-violet" x="240" y="200" width="180" height="60" rx="6"/>
+  <text class="t-b" x="252" y="224">TokenService</text>
+  <text class="t-s" x="252" y="246">exchange · userinfo · …</text>
+  <rect class="box-violet" x="436" y="200" width="196" height="60" rx="6"/>
+  <text class="t-b" x="448" y="224">ClientAuthenticator</text>
+  <text class="t-s" x="448" y="246">basic/post/none/jwt</text>
+  <rect class="box-violet" x="648" y="200" width="188" height="60" rx="6"/>
+  <text class="t-b" x="660" y="224">BearerAuthzService</text>
+  <text class="t-s" x="660" y="246">forward-auth Bearer</text>
+  <rect class="box" x="24" y="276" width="190" height="56" rx="6"/>
+  <text class="t-b" x="36" y="300">ClientRegistry</text>
+  <text class="t-s" x="36" y="320">설정의 clients 색인</text>
+  <rect class="box" x="230" y="276" width="170" height="56" rx="6"/>
+  <text class="t-b" x="242" y="300">KeyManager</text>
+  <text class="t-s" x="242" y="320">JWKS · 서명 키</text>
+  <rect class="box" x="416" y="276" width="190" height="56" rx="6"/>
+  <text class="t-b" x="428" y="300">ClaimsResolver</text>
+  <text class="t-s" x="428" y="320">스코프 → 클레임</text>
+  <rect class="box" x="622" y="276" width="214" height="56" rx="6"/>
+  <text class="t-b" x="634" y="300">errors.py</text>
+  <text class="t-s" x="634" y="320">OAuth2Error 계층</text>
+
+  <!-- repo -->
+  <rect class="zone" x="10" y="380" width="840" height="130" rx="10"/>
+  <text class="t-accent" x="24" y="404">domain/oidc/repositories  (트랜잭션 소유 · ORM은 여기서만)</text>
+  <rect class="box-green" x="24" y="420" width="220" height="74" rx="6"/>
+  <text class="t-b" x="36" y="444">OIDCRepository</text>
+  <text class="t-s" x="36" y="466">mark_used · revoke_grant</text>
+  <text class="t-s" x="36" y="484">create_token_once …</text>
+  <rect class="box" x="270" y="420" width="140" height="32" rx="6"/><text class="t-m" x="280" y="441">oauth2_tokens</text>
+  <rect class="box" x="420" y="420" width="240" height="32" rx="6"/><text class="t-m" x="430" y="441">oauth2_consent_sessions</text>
+  <rect class="box" x="270" y="462" width="290" height="32" rx="6"/><text class="t-m" x="280" y="483">oauth2_consent_preconfigurations</text>
+  <rect class="box" x="570" y="462" width="230" height="32" rx="6"/><text class="t-m" x="580" y="483">user_opaque_identifiers</text>
+
+  <path class="ln" d="M114 114 V200" marker-end="url(#arrow)"/>
+  <path class="ln" d="M295 114 Q295 160 160 200" marker-end="url(#arrow)"/>
+  <path class="ln" d="M719 114 Q600 160 330 200" marker-end="url(#arrow)"/>
+  <path class="ln" d="M420 230 H436" marker-end="url(#arrow)"/>
+  <path class="ln" d="M124 260 V276" marker-end="url(#arrow)"/>
+  <path class="ln" d="M330 260 V276" marker-end="url(#arrow)"/>
+  <path class="ln" d="M124 332 V420" marker-end="url(#arrow)"/>
+  <path class="ln" d="M244 436 H270" marker-end="url(#arrow)"/>
+</svg>
+<figcaption>엔트리포인트는 HTTP 형식만, 서비스는 프로토콜 판단만, 레포지토리는 원자적 상태 변경만 맡는다. 모든 서비스가 하나의 <code>OIDCRepository</code>를 공유한다.</figcaption>
+</figure>
+
+<p>파일별 책임을 정리하면 다음과 같다.</p>
+<table>
+  <tr><th>파일</th><th>역할</th><th>이 장의 관심사</th></tr>
+  <tr><td><span class="chip file">app/domain/oidc/services/authorize_service.py</span></td><td>인가 요청 파싱·검증, PAR 저장/로드, 재인증 판정, 동의 해석, 코드 발급</td><td>핵심</td></tr>
+  <tr><td><span class="chip file">app/entrypoints/api/oidc/endpoints.py</span></td><td><code>authorization()</code> 라우트, 디스커버리, PAR 라우트, 에러 응답 형식</td><td>핵심</td></tr>
+  <tr><td><span class="chip file">app/entrypoints/api/oidc/consent.py</span></td><td><code>GET/POST /consent</code> HTML 페이지</td><td>동의</td></tr>
+  <tr><td><span class="chip file">app/entrypoints/api/oidc/responses.py</span></td><td><code>deliver()</code>: response_mode별 전달</td><td>응답 모드</td></tr>
+  <tr><td><span class="chip file">app/entrypoints/api/oidc/dependencies.py</span></td><td>서비스 조립, issuer 결정, 키 매니저 캐시</td><td>issuer</td></tr>
+  <tr><td><span class="chip file">app/domain/oidc/schemas/oidc.py</span></td><td><code>TokenKind</code>, <code>AuthorizationRequestSchema</code>, <code>AuthorizeOutcomeSchema</code> 등</td><td>데이터 모델</td></tr>
+  <tr><td><span class="chip file">app/domain/oidc/services/errors.py</span></td><td>RFC 6749 에러 코드별 예외, <code>redirectable</code></td><td>에러 규칙</td></tr>
+  <tr><td><span class="chip file">app/domain/oidc/repositories/models/oidc.py</span></td><td>4개 테이블 ORM</td><td>저장</td></tr>
+</table>
+
+<h3 id="router-guard">프로바이더 전체를 끄는 스위치</h3>
+<p>
+  OIDC는 선택 기능이다. <code>identity_providers.oidc</code>가 설정에 없으면 모든 OIDC 라우트가 404를 돌려준다.
+  라우터 단위 의존성 하나로 해결했다는 점이 깔끔하다. 라우트 등록 여부를 기동 시점에 분기하지 않고 요청 시점에 막기 때문에,
+  테스트에서 설정 객체를 바꿔 끼우는 것만으로 "OIDC 꺼짐" 상태를 재현할 수 있다(<code>test_disabled_provider_404s</code>).
+</p>
+<pre data-file="app/entrypoints/api/oidc/router.py"><code class="language-python"># Every route 404s when identity_providers.oidc is not configured.
+oidc_router = APIRouter(dependencies=[Depends(require_oidc)])
+oidc_router.include_router(endpoints.router)
+oidc_router.include_router(consent.router)</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="client-model">클라이언트 설정 모델</h2>
+
+<p>
+  authelia-py는 동적 클라이언트 등록(<span class="chip rfc">RFC 7591</span>)을 지원하지 않는다. 모든 클라이언트는 YAML에
+  정적으로 선언되고, <code>OIDCClientConfig</code>(pydantic)가 기동 시점에 검증한다. "설정이 잘못되면 첫 요청이 아니라 부팅에서 실패한다"는
+  원칙이 여기서도 일관된다. 각 필드가 프로토콜의 어떤 결정에 쓰이는지 보자.
+</p>
+
+<table>
+  <tr><th>필드</th><th>기본값</th><th>쓰이는 곳 · 의미</th></tr>
+  <tr><td><code>client_id</code></td><td>—</td><td>모든 요청의 식별자. 중복이면 부팅 실패</td></tr>
+  <tr><td><code>client_secret</code></td><td>""</td><td>평문 또는 <code>$argon2id$…</code>/<code>$pbkdf2-sha512$…</code> 해시. 기밀 클라이언트 필수</td></tr>
+  <tr><td><code>public</code></td><td>false</td><td>true면 시크릿 금지, 인증 방식 <code>none</code> 강제, <code>client_credentials</code> 금지</td></tr>
+  <tr><td><code>authorization_policy</code></td><td><code>two_factor</code></td><td>코드 발급에 필요한 세션 인증 수준(1 또는 2)</td></tr>
+  <tr><td><code>consent_mode</code></td><td><code>auto</code></td><td><code>explicit</code> / <code>implicit</code> / <code>pre-configured</code>. auto는 기간 설정 유무로 결정</td></tr>
+  <tr><td><code>pre_configured_consent_duration</code></td><td>None</td><td>"동의 기억" 유효기간. pre-configured인데 비어 있으면 7일</td></tr>
+  <tr><td><code>redirect_uris</code></td><td>[]</td><td><strong>정확 일치</strong> 비교 대상. fragment·<code>javascript:</code> 등 금지</td></tr>
+  <tr><td><code>audience</code></td><td>[]</td><td>요청 가능한 audience 화이트리스트(Bearer 인가에서 URL 범위)</td></tr>
+  <tr><td><code>scopes</code></td><td>openid, groups, profile, email</td><td>요청 가능한 스코프 화이트리스트</td></tr>
+  <tr><td><code>grant_types</code></td><td>authorization_code</td><td>토큰 엔드포인트에서 허용할 그랜트</td></tr>
+  <tr><td><code>response_types</code></td><td>code</td><td>사실상 <code>code</code>만 지원</td></tr>
+  <tr><td><code>response_modes</code></td><td>form_post, query</td><td>허용 응답 모드. <code>fragment</code>는 명시해야 함</td></tr>
+  <tr><td><code>token_endpoint_auth_method</code></td><td>자동</td><td>public→none, 시크릿 있으면 client_secret_basic. 등록된 방식만 허용</td></tr>
+  <tr><td><code>public_keys</code>, <code>token_endpoint_auth_signing_alg</code></td><td>[]</td><td><code>private_key_jwt</code> 검증 키와 허용 알고리즘</td></tr>
+  <tr><td><code>require_pkce</code>, <code>pkce_challenge_method</code></td><td>false, ""</td><td>클라이언트 단위 PKCE 강제 및 메서드 고정</td></tr>
+  <tr><td><code>require_pushed_authorization_requests</code></td><td>false</td><td>이 클라이언트는 PAR로만 인가 요청 가능</td></tr>
+  <tr><td><code>claims_policy</code></td><td>""</td><td>커스텀 클레임 정책 이름(10장)</td></tr>
+</table>
+
+<h3 id="redirect-uri-check">redirect_uri 등록 시점 검증</h3>
+<p>
+  <code>redirect_uris</code>는 등록 시점에 한 번 더 걸러진다. <span class="chip rfc">RFC 6749 §3.1.2</span>는 "절대 URI이고 fragment가 없어야 한다"고만 말하지만,
+  이 저장소는 <code>javascript:</code>, <code>data:</code>, <code>vbscript:</code>, <code>file:</code>, <code>blob:</code> 스킴을 추가로 거부한다.
+  이유는 뒤에서 볼 <code>form_post</code> 응답 모드 때문이다. form_post는 포털 오리진에서 자동 제출되는 HTML 폼을 렌더링하는데,
+  폼의 <code>action</code>이 <code>javascript:…</code>라면 그 코드는 <strong>포털 오리진에서</strong> 실행된다. 관리자의 설정 실수가
+  포털 XSS로 이어지는 경로를 부팅 단계에서 잘라 버린 것이다. 한편 네이티브 앱용 커스텀 스킴(<code>com.example.app:/cb</code>)은 허용한다.
+</p>
+<pre data-file="app/infrastructure/config.py"><code class="language-python"># Schemes that run code in the browser instead of navigating (the form_post page
+# would execute them on the portal's origin).
+_FORBIDDEN_REDIRECT_SCHEMES = frozenset(
+    {"javascript", "data", "vbscript", "file", "blob"}
+)
+
+def _check_redirect_uri(name: str, uri: str) -&gt; None:
+    """RFC 6749 §3.1.2: an absolute URI without a fragment. Custom schemes (native
+    apps, ``com.example.app:/cb``) are allowed; browser-executable ones are not."""
+    parts = urlsplit(uri)
+    scheme = parts.scheme.lower()
+    if not scheme or any(c.isspace() for c in uri) or "\\" in uri:
+        raise ValueError(f"{name}: redirect_uri {uri!r} must be an absolute URI")
+    if scheme in _FORBIDDEN_REDIRECT_SCHEMES:
+        raise ValueError(f"{name}: redirect_uri scheme {scheme!r} is not allowed")
+    # ...</code></pre>
+
+<h3 id="client-invariants">설정 간 불변식</h3>
+<p>
+  <code>OIDCClientConfig._validate</code>는 필드 조합의 불변식을 강제한다. 단순한 타입 검증을 넘어 "보안상 말이 안 되는 조합"을 거부한다는 점이 핵심이다.
+</p>
+<ul>
+  <li>공개 클라이언트가 시크릿을 가지면 거부 — 공개 클라이언트(SPA·네이티브 앱)는 시크릿을 숨길 수 없으므로 시크릿을 주는 것 자체가 착각이다.</li>
+  <li><code>private_key_jwt</code> 클라이언트가 시크릿을 가지면 거부 — 인증 수단이 둘이면 약한 쪽이 실제 강도가 된다.</li>
+  <li><code>authorization_code</code>를 쓰는데 <code>redirect_uris</code>가 없으면 거부.</li>
+  <li><code>authelia.bearer.authz</code> 스코프(forward-auth를 통과하는 토큰)를 가진 클라이언트는 audience 필수, 그리고 인가 코드 그랜트라면
+      <strong>PKCE S256 강제 + explicit 동의 + PAR 강제</strong>. 보호된 사이트를 여는 토큰이므로 가장 엄격한 조건을 요구한다(<a href="06-forward-auth.html">6장</a>, <a href="10-oidc-token.html">10장</a>).</li>
+</ul>
+<pre data-file="app/infrastructure/config.py"><code class="language-python">def _validate_bearer_authz(self) -&gt; None:
+    """Tokens that open protected sites get the strictest client requirements."""
+    name = f"oidc client {self.client_id!r} ({BEARER_AUTHZ_SCOPE})"
+    if not self.audience:
+        raise ValueError(f"{name}: audience is required")
+    if "authorization_code" in self.grant_types:
+        if not self.require_pkce or self.pkce_challenge_method != "S256":
+            raise ValueError(...)
+        if self.consent_mode != "explicit":
+            raise ValueError(f"{name}: consent_mode must be explicit")
+        if not self.require_pushed_authorization_requests:
+            raise ValueError(...)</code></pre>
+
+<p>
+  <code>ClientRegistry</code>는 이 설정 목록을 <code>client_id → config</code> 딕셔너리로 색인한 얇은 객체다. 설정 객체 하나당 인스턴스 하나를 캐시하는데,
+  <code>id(config)</code>만으로 캐시하지 않고 <code>registry._config is config</code>까지 확인한다. 가비지 컬렉션된 설정 객체의 <code>id()</code>가
+  새 설정 객체에 재사용될 수 있기 때문이다(테스트에서 설정을 갈아 끼울 때 실제로 일어난다). 또한 생성자에서 모든 클라이언트의 공개 키를 미리 파싱해
+  "잘못된 PEM은 첫 토큰 요청이 아니라 기동 시 실패"하게 만든다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="discovery">디스커버리 문서와 issuer</h2>
+
+<p>
+  RP(Relying Party, 클라이언트)는 엔드포인트 URL을 하드코딩하지 않고 <code>/.well-known/openid-configuration</code>
+  (<span class="chip rfc">OIDC Discovery 1.0</span>)이나 <code>/.well-known/oauth-authorization-server</code>(<span class="chip rfc">RFC 8414</span>)에서 읽는다.
+  이 저장소는 두 경로에 같은 문서를 낸다. 눈여겨볼 점은 문서가 <strong>설정에서 계산</strong>된다는 것이다.
+</p>
+<ul>
+  <li><code>grant_types_supported</code>: 등록된 모든 클라이언트의 그랜트 합집합.</li>
+  <li><code>code_challenge_methods_supported</code>: <code>enable_pkce_plain_challenge</code>가 꺼져 있으면 <code>["S256"]</code>만.</li>
+  <li><code>id_token_signing_alg_values_supported</code>: <code>KeyManager</code>의 서명 키 알고리즘.</li>
+  <li><code>scopes_supported</code>/<code>claims_supported</code>: 표준 + 커스텀 스코프·클레임.</li>
+  <li><code>request_parameter_supported: false</code>, <code>request_uri_parameter_supported: false</code> — Request Object(JAR)는 지원하지 않는다. PAR의 <code>request_uri</code>는 별개다.</li>
+  <li><code>authorization_response_iss_parameter_supported: true</code> — <span class="chip rfc">RFC 9207</span>. 아래에서 설명한다.</li>
+</ul>
+
+<h3 id="issuer">issuer는 Host 헤더가 아니라 쿠키 도메인 설정에서 온다</h3>
+<p>
+  OIDC에서 issuer는 단순한 표시 문자열이 아니다. ID 토큰의 <code>iss</code>, 디스커버리에 실린 모든 엔드포인트 URL, 그리고
+  <code>private_key_jwt</code> 클라이언트 assertion이 받아들여질 <code>aud</code> 값이 모두 issuer에서 파생된다.
+  흔한 구현은 issuer를 요청의 <code>Host</code> 헤더로 만드는데, 그러면 공격자가 <code>Host: evil.example</code>을 보내
+  디스커버리 문서의 URL을 조작하거나(캐시 오염과 결합되면 치명적), 자신이 고른 audience로 서명된 assertion이 통과하는 issuer를 고를 수 있다.
+</p>
+<pre data-file="app/entrypoints/api/oidc/dependencies.py"><code class="language-python">def get_issuer(cookie: SessionCookie) -&gt; str:
+    """The issuer is the portal URL of the cookie domain serving this host.
+
+    A host outside every cookie domain is refused rather than echoed back: an issuer
+    taken from the Host header would let a caller choose the audience accepted for
+    ``private_key_jwt`` assertions and the URLs published by discovery.
+    """
+    return cookie.authelia_url</code></pre>
+<p>
+  <code>SessionCookie</code> 의존성은 요청 호스트를 설정된 쿠키 도메인 중 하나에 매핑하고, 어느 도메인에도 속하지 않으면
+  <code>HostNotConfiguredError</code>(400)로 거절한다. 즉 issuer 후보는 <strong>관리자가 설정 파일에 적은 <code>authelia_url</code> 목록</strong>으로 닫혀 있다.
+  호스트 헤더는 "목록 중 어느 것인가"를 고르는 데만 쓰이고, 값 자체가 응답에 반사되지 않는다.
+</p>
+
+<figure>
+<svg viewBox="0 0 860 250" role="img" aria-label="issuer 결정 비교">
+  <rect class="box-red" x="10" y="10" width="410" height="230" rx="10"/>
+  <text class="t-b" x="26" y="38">흔한 구현: Host 반사</text>
+  <rect class="box" x="26" y="56" width="180" height="36" rx="6"/>
+  <text class="t-m" x="36" y="79">Host: evil.example</text>
+  <path class="ln-red" d="M206 74 H250" marker-end="url(#arrow-red)"/>
+  <rect class="box" x="250" y="56" width="156" height="36" rx="6"/>
+  <text class="t-m" x="258" y="79">issuer = evil…</text>
+  <text class="t-s" x="26" y="122">→ discovery의 endpoint URL이 공격자 도메인</text>
+  <text class="t-s" x="26" y="146">→ client assertion aud = evil… 가 통과</text>
+  <text class="t-s" x="26" y="170">→ 캐시 오염과 결합 시 모든 RP가 오염</text>
+  <text class="t-s" x="26" y="210">입력 → 출력으로 그대로 흐르는 값</text>
+
+  <rect class="box-green" x="440" y="10" width="410" height="230" rx="10"/>
+  <text class="t-b" x="456" y="38">authelia-py: 설정 목록 중 선택</text>
+  <rect class="box" x="456" y="56" width="150" height="36" rx="6"/>
+  <text class="t-m" x="464" y="79">Host: auth.ex.com</text>
+  <path class="ln-green" d="M606 74 H640" marker-end="url(#arrow-green)"/>
+  <rect class="box" x="640" y="50" width="196" height="96" rx="6"/>
+  <text class="t-s" x="650" y="72">session.cookies (설정)</text>
+  <text class="t-m" x="650" y="96">✓ https://auth.ex.com</text>
+  <text class="t-m" x="650" y="118">  https://auth.ex.org</text>
+  <text class="t-m" x="650" y="138">  (그 외 Host → 400)</text>
+  <text class="t-s" x="456" y="180">Host는 "어느 항목인가"를 고르는 키일 뿐,</text>
+  <text class="t-s" x="456" y="202">응답에 실리는 issuer는 항상 설정값</text>
+</svg>
+<figcaption>issuer의 값 공간을 설정으로 닫아 두면, Host 헤더 조작은 기껏해야 400을 받을 뿐이다.</figcaption>
+</figure>
+
+<!-- ============================================================ -->
+<h2 id="big-picture">인가 코드 흐름 한눈에 보기</h2>
+
+<p>
+  세부로 들어가기 전에, 로그인과 동의가 모두 필요한 "가장 긴" 경로를 한 번 따라가 보자. 인가 엔드포인트는 같은 요청을 최대 세 번 받는다:
+  처음 도착했을 때(로그인 필요), 로그인 후 돌아왔을 때(동의 필요), 동의 후 돌아왔을 때(코드 발급).
+  각 재진입 사이에 요청 상태를 어디에 보관하는지가 설계의 핵심 질문이다.
+</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant B as 브라우저
+  participant C as RP 클라이언트
+  participant A as /api/oidc/authorization
+  participant P as 포털 (로그인·2FA)
+  participant K as /consent
+  C-&gt;&gt;B: 302 authorize?client_id, redirect_uri, scope, state, nonce, code_challenge
+  B-&gt;&gt;A: GET authorize (1회차)
+  A-&gt;&gt;A: parse 후 authorize, 세션 없음이면 LOGIN
+  A--&gt;&gt;B: 302 포털 /?rd=원래 authorize URL
+  B-&gt;&gt;P: 로그인 + 2FA
+  P--&gt;&gt;B: 302 rd (authorize URL 그대로)
+  B-&gt;&gt;A: GET authorize (2회차, 세션 쿠키 있음)
+  A-&gt;&gt;A: 인증 수준 충족, 동의 필요이면 consent 세션 저장
+  A--&gt;&gt;B: 302 /consent?id=challenge
+  B-&gt;&gt;K: GET 동의 화면 후 POST accept (CSRF)
+  K--&gt;&gt;B: 303 authorize?원래 파라미터 + consent_id
+  B-&gt;&gt;A: GET authorize (3회차)
+  A-&gt;&gt;A: consent 소모 후 코드 발급 (DB에는 HMAC digest)
+  A--&gt;&gt;B: 302 redirect_uri?code, state, iss (또는 form_post)
+  B-&gt;&gt;C: code 전달
+  C-&gt;&gt;A: (10장) POST /token code + code_verifier
+</pre>
+<figcaption>요청 상태는 서버 세션이 아니라 <strong>authorize URL 자체</strong>(재개 파라미터)와 DB의 동의 세션에 실린다. PAR을 쓰면 URL에는 <code>client_id</code>와 <code>request_uri</code>만 남는다.</figcaption>
+</figure>
+
+<div class="callout tip">
+  <span class="callout-title">왜 서버 세션에 "진행 중인 인가 요청"을 저장하지 않았나</span>
+  사용자가 탭 두 개에서 서로 다른 앱으로 동시에 로그인하면 세션 하나에 보관한 "현재 요청"이 덮어써진다. URL에 상태를 싣는 방식은
+  탭마다 독립적이고, 포털의 기존 <code>rd</code>(복귀 URL) 메커니즘을 그대로 재사용한다. 대가는 URL을 공격자가 조작할 수 있다는 것이고,
+  그래서 재진입마다 <strong>전체 검증을 처음부터 다시</strong> 수행하며, 서버가 만든 표식(<code>auth_after</code>)에는 서명을 붙인다.
+</div>
+
+<!-- ============================================================ -->
+<h2 id="state-machine">인가 엔드포인트 상태 머신</h2>
+
+<p>엔트리포인트 함수는 놀라울 만큼 짧다. 복잡도는 서비스로 밀려나 있고, 라우트는 결과의 "모양"에 따라 HTTP 응답을 고를 뿐이다.</p>
+
+<pre data-file="app/entrypoints/api/oidc/endpoints.py"><code class="language-python">@router.api_route(AUTHORIZATION_PATH, methods=["GET", "POST"], response_model=None)
+async def authorization(request, service, session, sessions, cookie) -&gt; Response:
+    params = {k: v for k, v in request.query_params.items()}
+    if request.method == "POST":
+        params.update(await _form(request))
+    try:
+        parsed = await service.parse(params)
+    except OAuth2Error as exc:
+        if isinstance(exc.response, AuthorizationResponseSchema):
+            return deliver(request, exc.response)          # 클라이언트로 에러 전달
+        logger.info("oidc: rejected authorization request: %s", exc)
+        return render(request, "web/oidc_error.html", {...}, status_code=400)  # 사용자에게만
+    try:
+        outcome = await service.authorize(parsed, _authenticated_user(session))
+    except OAuth2Error as exc:
+        return deliver(request, service.error_response(parsed, exc))
+
+    match outcome.kind:
+        case AuthorizeOutcomeKind.LOGIN:
+            response = RedirectResponse(portal_login_url(cookie, outcome.url), status_code=302)
+            if outcome.force_reauthentication and not session.is_anonymous:
+                await sessions.destroy(session)
+                clear_session_cookie(response, cookie)
+            return response
+        case AuthorizeOutcomeKind.CONSENT:
+            return RedirectResponse(f"{cookie.authelia_url}/consent?id={outcome.consent_id}", 302)
+        case _:
+            return deliver(request, outcome.response)</code></pre>
+
+<p>
+  GET과 POST를 모두 받는 것은 <span class="chip rfc">OIDC Core §3.1.2.1</span>의 요구다(인가 서버는 두 방식을 모두 지원해야 한다).
+  서비스 쪽 흐름을 상태 머신으로 그리면 다음과 같다.
+</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  S([요청 도착]) --&gt; C1{"client_id 등록됨?"}
+  C1 -- 아니오 --&gt; E1["에러 페이지 400 (리다이렉트 금지)"]
+  C1 -- 예 --&gt; R0{"request_uri 있음?"}
+  R0 -- 예 --&gt; R1{"PAR 레코드 유효? 같은 client?"}
+  R1 -- 아니오 --&gt; E1
+  R1 -- 예 --&gt; RU
+  R0 -- 아니오 --&gt; RU{"redirect_uri 정확 일치?"}
+  RU -- 아니오 --&gt; E1
+  RU -- 예 --&gt; V["파라미터 검증: grant, response_type, response_mode, request 객체, PAR 강제, scope, audience, PKCE, prompt, max_age, auth_after 서명"]
+  V -- 실패 --&gt; E2["redirect_uri로 에러 전달 (error, state, iss)"]
+  V -- 통과 --&gt; L{"세션 수준 ≥ authorization_policy?"}
+  L -- "아니오, prompt=none" --&gt; E3["login_required"]
+  L -- 아니오 --&gt; LOGIN["LOGIN: 포털로 302 (rd=authorize URL)"]
+  L -- 예 --&gt; RA{"재인증 필요? prompt=login, max_age, auth_after"}
+  RA -- "예, prompt=none" --&gt; E3
+  RA -- 예 --&gt; RELOG["LOGIN + 세션 파기 + 서명된 auth_after"]
+  RA -- 아니오 --&gt; CS{"동의 해석"}
+  CS -- "consent_id 유효" --&gt; CODE
+  CS -- "implicit 또는 사전 동의 일치" --&gt; CODE
+  CS -- "필요, prompt=none" --&gt; E4["consent_required"]
+  CS -- 필요 --&gt; CONSENT["CONSENT: /consent?id= 로 302"]
+  CODE["코드 발급 (PAR 소모)"] --&gt; D["deliver: query / fragment / form_post"]
+  E3 --&gt; E2
+  E4 --&gt; E2
+</pre>
+<figcaption>빨간 경로 두 종류: 신뢰 경계(client + redirect_uri)가 확정되기 전의 에러는 사용자 화면으로, 확정된 후의 에러는 클라이언트의 redirect_uri로 간다.</figcaption>
+</figure>
+
+<h3 id="validate-order">검증 순서가 곧 보안 설계다</h3>
+<p><code>_validate_parameters</code>가 확인하는 항목을 순서대로 나열하면 다음과 같다. 순서 자체에 의미가 있다.</p>
+<ol>
+  <li><strong>클라이언트가 <code>authorization_code</code> 그랜트를 허용하는가</strong> → <code>unauthorized_client</code></li>
+  <li><strong><code>response_type == "code"</code>이고 클라이언트에 허용되는가</strong> → <code>unsupported_response_type</code>. 암시적 흐름(<code>token</code>, <code>id_token</code>)은 아예 지원하지 않는다. OAuth 2.0 Security BCP(<span class="chip rfc">RFC 9700</span>)가 암시적 그랜트를 사실상 폐기한 흐름과 같다.</li>
+  <li><strong><code>response_mode</code>가 알려진 값이고 클라이언트에 허용되는가</strong></li>
+  <li><strong><code>request</code> 파라미터(Request Object)가 없는가</strong> — 미지원이므로 조용히 무시하지 않고 명시적으로 거부한다. 서명된 Request Object를 무시하면 RP는 "보호받고 있다"고 착각한다.</li>
+  <li><strong>PAR 강제</strong>: 전역(<code>pushed_authorizations.enforce</code>) 또는 클라이언트(<code>require_pushed_authorization_requests</code>) 설정 시 일반 요청 거부</li>
+  <li><strong>스코프·audience가 화이트리스트 안인가</strong> → <code>invalid_scope</code> / <code>invalid_request</code></li>
+  <li><strong>PKCE</strong> (아래 절)</li>
+  <li><strong><code>prompt</code></strong>: <code>none</code>, <code>login</code>, <code>consent</code>, <code>select_account</code>만, 그리고 <code>none</code>은 단독으로만</li>
+  <li><strong><code>max_age</code></strong>: 음이 아닌 정수</li>
+  <li><strong><code>auth_after</code> 서명 검증</strong>: 서명이 틀리면 에러가 아니라 <em>무시</em>(None) — 아래 절</li>
+</ol>
+
+<div class="callout note">
+  <span class="callout-title">select_account</span>
+  <code>select_account</code>는 파싱 단계에서 허용되지만 디스커버리의 <code>prompt_values_supported</code>에는 광고하지 않고, 서비스에서 특별히 처리하지도 않는다.
+  알려진 값을 거부해서 호환성을 깨기보다는 받아 두고 무시하는 선택이다. 이 저장소의 계정 선택은 OIDC 파라미터가 아니라
+  포털의 계정 선택기(<a href="05-session-web-security.html">5장</a>)가 맡는다.
+</div>
+
+<!-- ============================================================ -->
+<h2 id="trust-boundary">에러를 어디로 보낼 것인가: 신뢰 경계와 redirectable</h2>
+
+<p>
+  <span class="chip rfc">RFC 6749 §4.1.2.1</span>은 이렇게 규정한다. "리다이렉트 URI가 없거나·유효하지 않거나·일치하지 않거나, 클라이언트 식별자가
+  없거나·유효하지 않으면, 인가 서버는 리소스 소유자에게 에러를 알려야 하며 <strong>잘못된 리다이렉트 URI로 자동 리다이렉트해서는 안 된다</strong>."
+</p>
+<p>
+  이유는 오픈 리다이렉트다. 만약 <code>redirect_uri</code> 검증에 실패했을 때 그 URI로 <code>?error=invalid_request</code>를 붙여 리다이렉트한다면,
+  신뢰받는 인증 서버 도메인이 <code>https://auth.example.com/api/oidc/authorization?client_id=x&amp;redirect_uri=https://phish.example</code>
+  같은 링크로 아무 곳에나 사용자를 보내는 도구가 된다. 피싱 메일의 링크가 "진짜 회사 로그인 도메인"으로 시작하게 되는 셈이다.
+</p>
+
+<figure>
+<svg viewBox="0 0 860 300" role="img" aria-label="redirectable 경계">
+  <rect class="box-red" x="10" y="40" width="390" height="250" rx="10"/>
+  <text class="t-b" x="26" y="30">신뢰 경계 확정 전 (redirectable=False)</text>
+  <text class="t" x="26" y="72">• client_id 미등록</text>
+  <text class="t" x="26" y="100">• redirect_uri 미등록 / 불일치</text>
+  <text class="t" x="26" y="128">• request_uri 형식 오류·만료·타 클라이언트</text>
+  <rect class="box" x="26" y="160" width="358" height="56" rx="6"/>
+  <text class="t-b" x="40" y="184">→ web/oidc_error.html (HTTP 400)</text>
+  <text class="t-s" x="40" y="204">사용자에게만 보여 주고 어디로도 보내지 않는다</text>
+  <text class="t-s" x="26" y="250">redirect_uri는 아직 "공격자가 고른 문자열"이다</text>
+
+  <path class="ln-accent" d="M410 165 H450" marker-end="url(#arrow-accent)"/>
+  <text class="t-accent" x="404" y="150">경계</text>
+
+  <rect class="box-green" x="460" y="40" width="390" height="250" rx="10"/>
+  <text class="t-b" x="476" y="30">확정 후 (redirectable=True)</text>
+  <text class="t" x="476" y="72">• invalid_scope, unsupported_response_type</text>
+  <text class="t" x="476" y="100">• PKCE 누락, prompt 오류 …</text>
+  <text class="t" x="476" y="128">• login_required, consent_required, access_denied</text>
+  <rect class="box" x="476" y="160" width="358" height="56" rx="6"/>
+  <text class="t-b" x="490" y="184">→ redirect_uri ? error, state, iss</text>
+  <text class="t-s" x="490" y="204">response_mode에 따라 query/fragment/form_post</text>
+  <text class="t-s" x="476" y="250">등록된 URI이므로 클라이언트가 처리하도록 돌려준다</text>
+</svg>
+<figcaption><code>OAuth2Error.redirectable</code>는 "이 에러를 클라이언트에 돌려보내도 되는가"를 표현한다. 엔트리포인트는 <code>exc.response</code> 유무만 본다.</figcaption>
+</figure>
+
+<p>
+  구현은 두 단계다. <code>parse()</code>가 클라이언트를 못 찾으면 <code>InvalidRequestError(..., redirectable=False)</code>를 던진다.
+  <code>_validate()</code>는 먼저 redirect_uri를 확정한 다음, 이후의 모든 검증을 <code>try</code>로 감싸 실패 시 예외에 <code>response</code>(클라이언트로 갈 에러 응답)를 붙인다.
+</p>
+<pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">def _validate(self, client, params, resume, *, pushed_request=None, pushing=False):
+    redirect_uri = params.get("redirect_uri") or ""
+    if not redirect_uri and len(client.redirect_uris) == 1:
+        redirect_uri = client.redirect_uris[0]
+    if redirect_uri not in client.redirect_uris:
+        raise InvalidRequestError(
+            "The redirect_uri is not registered for this client.",
+            redirectable=False,
+        )
+    mode = params.get("response_mode") or "query"
+    if mode not in _RESPONSE_MODES or mode not in client.response_modes:
+        mode = "query"  # errors about the mode itself go back by query
+    try:
+        return self._validate_parameters(client, params, resume, redirect_uri=redirect_uri, ...)
+    except OAuth2Error as exc:
+        exc.response = self.error_response(redirect_uri, exc, params.get("state"), mode)
+        raise</code></pre>
+
+<p>세 가지 디테일이 있다.</p>
+<ul>
+  <li><strong>정확 일치</strong>: <code>redirect_uri not in client.redirect_uris</code>는 문자열 동등 비교다. 접두사·와일드카드·정규식 매칭은 수많은 토큰 탈취 사고의 원인이었고, <span class="chip rfc">RFC 9700</span>은 정확 일치를 요구한다(네이티브 앱의 loopback 포트 예외는 이 저장소에서 지원하지 않는다).</li>
+  <li><strong>생략 허용</strong>: 등록된 URI가 하나뿐이면 <code>redirect_uri</code>를 생략해도 된다(<span class="chip rfc">RFC 6749 §3.1.2.3</span>). 둘 이상이면 필수.</li>
+  <li><strong>모드 자체가 틀렸을 때</strong>: "fragment는 허용 안 됨"이라는 에러를 fragment로 보내면 모순이므로, 잘못된 모드의 에러는 <code>query</code>로 보낸다.</li>
+</ul>
+
+<h3 id="error-language">에러 메시지는 영어로 둔다</h3>
+<p>
+  포털 화면은 모두 번역 대상이지만(<code>N_()</code>, 11장), <code>error_description</code>은 의도적으로 영어 그대로다.
+  <code>error_description</code>은 사람이 아니라 <strong>RP 개발자</strong>를 위한 디버깅 정보이고(<span class="chip rfc">RFC 6749 §4.1.2.1</span>: "human-readable ASCII"),
+  RP 로그에 섞여 검색되는 값이다. 사용자 언어에 따라 바뀌면 로그 검색과 이슈 공유가 어려워진다. 다만 사용자에게 직접 보이는 에러 페이지
+  <code>oidc_error.html</code>의 주변 문구는 번역된다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="pkce">PKCE: 인가 코드에 "소유 증명"을 붙이기</h2>
+
+<div class="callout history">
+  <span class="callout-title">역사 — 같은 커스텀 스킴을 등록한 악성 앱</span>
+  <p>
+    OAuth 2.0(<span class="chip rfc">RFC 6749</span>, 2012)의 인가 코드 그랜트는 "코드가 유출되어도 client_secret이 없으면 교환할 수 없다"는 가정에 기대고 있었다.
+    그런데 모바일 앱은 시크릿을 숨길 수 없는 <em>공개 클라이언트</em>였고, 리다이렉트 URI로 <code>com.example.app://callback</code> 같은 커스텀 스킴을 썼다.
+    Android·iOS는 같은 스킴을 여러 앱이 등록하는 것을 막지 않았으므로, 악성 앱이 같은 스킴을 등록해 두면 OS가 인가 코드를 악성 앱에 넘겨줄 수 있었다.
+    시크릿이 없으니 코드만 있으면 토큰을 받을 수 있었다.
+  </p>
+  <p>
+    이를 막기 위해 Nat Sakimura, John Bradley 등이 제안한 것이 <strong>PKCE</strong>(Proof Key for Code Exchange, "픽시"로 읽는다)이며,
+    2015년 9월 <span class="chip rfc">RFC 7636</span>으로 발행됐다. 이후 PKCE는 공개 클라이언트뿐 아니라 기밀 클라이언트의 코드 주입(injection) 공격 방어에도 유효하다는 것이 알려져,
+    <span class="chip rfc">RFC 9700</span>(OAuth 2.0 Security BCP)과 OAuth 2.1 초안은 사실상 <strong>모든 클라이언트에 PKCE</strong>를 권장·요구한다.
+  </p>
+</div>
+
+<figure>
+<svg viewBox="0 0 860 330" role="img" aria-label="PKCE 원리">
+  <text class="t-b" x="20" y="28">① 클라이언트: 비밀(verifier)을 만들고 해시(challenge)만 보낸다</text>
+  <rect class="box-violet" x="20" y="44" width="250" height="60" rx="6"/>
+  <text class="t-s" x="32" y="66">code_verifier (43~128자, 비밀)</text>
+  <text class="t-m" x="32" y="90">dBjftJeZ4CVP-mB92K27uhb…</text>
+  <path class="ln-accent" d="M270 74 H330" marker-end="url(#arrow-accent)"/>
+  <text class="t-s" x="282" y="64">SHA-256</text>
+  <rect class="box" x="330" y="44" width="160" height="60" rx="6"/>
+  <text class="t-s" x="342" y="66">32바이트 다이제스트</text>
+  <text class="t-m" x="342" y="90">0x13 0xd3 …</text>
+  <path class="ln-accent" d="M490 74 H550" marker-end="url(#arrow-accent)"/>
+  <text class="t-s" x="496" y="64">b64url</text>
+  <rect class="box-accent" x="550" y="44" width="290" height="60" rx="6"/>
+  <text class="t-s" x="562" y="66">code_challenge (43자, 공개)</text>
+  <text class="t-m" x="562" y="90">E9Melhoa2OwvFrEMTJguCHaoeK1t8…</text>
+
+  <text class="t-b" x="20" y="146">② authorize 요청에 challenge + method=S256 → 서버는 코드 레코드에 저장</text>
+  <rect class="box" x="20" y="160" width="820" height="40" rx="6"/>
+  <text class="t-m" x="32" y="185">oauth2_tokens.extra = {"code_challenge": "E9Mel…", "code_challenge_method": "S256", "redirect_uri": …}</text>
+
+  <text class="t-b" x="20" y="238">③ /token 교환 시 verifier 제출 → 서버가 다시 해시해 비교</text>
+  <rect class="box-red" x="20" y="252" width="400" height="66" rx="6"/>
+  <text class="t-b" x="32" y="276">코드를 가로챈 악성 앱</text>
+  <text class="t-s" x="32" y="298">code는 있지만 verifier가 없다 → invalid_grant</text>
+  <rect class="box-green" x="440" y="252" width="400" height="66" rx="6"/>
+  <text class="t-b" x="452" y="276">정상 클라이언트</text>
+  <text class="t-s" x="452" y="298">b64url(SHA256(verifier)) == challenge → 토큰 발급</text>
+</svg>
+<figcaption>front-channel로는 해시만 흐르고, 원본 비밀은 back-channel(토큰 요청)로만 한 번 흐른다. 가로챈 쪽은 코드와 해시만 가진다.</figcaption>
+</figure>
+
+<h3 id="pkce-policy">언제 PKCE를 요구하는가</h3>
+<p>요구 여부는 전역 정책과 클라이언트 설정의 OR로 결정된다.</p>
+<pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">def _validate_pkce(self, client, params) -&gt; tuple[str | None, str | None]:
+    challenge = params.get("code_challenge") or None
+    method = params.get("code_challenge_method") or None
+    enforce = self._config.enforce_pkce
+    required = (
+        client.require_pkce
+        or enforce == "always"
+        or (enforce == "public_clients_only" and client.public)
+        or bool(client.pkce_challenge_method)
+    )
+    if challenge is None:
+        if method is not None:
+            raise InvalidRequestError("code_challenge_method without code_challenge.")
+        if required:
+            raise InvalidRequestError("PKCE (code_challenge) is required for this client.")
+        return None, None
+    method = method or "plain"
+    if method not in ("S256", "plain"):
+        raise InvalidRequestError("Unsupported code_challenge_method.")
+    if method == "plain" and not self._config.enable_pkce_plain_challenge:
+        raise InvalidRequestError("The plain PKCE challenge method is not allowed.")
+    if client.pkce_challenge_method and method != client.pkce_challenge_method:
+        raise InvalidRequestError(...)
+    if not _PKCE_VERIFIER.match(challenge):
+        raise InvalidRequestError("Malformed code_challenge.")
+    return challenge, method</code></pre>
+
+<ul>
+  <li><strong>기본값 <code>public_clients_only</code></strong>: 공개 클라이언트는 PKCE 없이는 아예 진행할 수 없다(<code>test_public_client_requires_pkce</code>).</li>
+  <li><strong><code>plain</code> 기본 거부</strong>: <span class="chip rfc">RFC 7636 §4.2</span>는 메서드 생략 시 <code>plain</code>을 기본으로 정했지만, plain은 challenge = verifier라
+      front-channel이 관측되는 위협 모델에서는 의미가 없다. <code>enable_pkce_plain_challenge</code>를 켜지 않는 한 거부되고, 디스커버리에도 S256만 광고한다(<code>test_plain_pkce_rejected_by_default</code>).</li>
+  <li><strong>메서드 없는 challenge</strong>: RFC대로 plain으로 해석된 뒤 위 규칙에 걸려 거부된다. 즉 "메서드를 빼먹은 실수"가 조용히 약한 보안으로 떨어지지 않는다.</li>
+  <li><strong>method만 있고 challenge가 없으면</strong> 에러 — 클라이언트 버그를 조기에 드러낸다.</li>
+  <li><strong>형식 검사</strong>: <code>^[A-Za-z0-9\-._~]{43,128}$</code>. 원래 verifier 문법(<span class="chip rfc">RFC 7636 §4.1</span>)이지만, S256 challenge(43자 base64url)와 plain challenge 모두 이 문법을 만족하므로 한 정규식으로 검사한다.</li>
+</ul>
+<p>
+  검증의 나머지 절반(verifier를 받아 해시 비교)은 토큰 엔드포인트의 <code>_verify_pkce</code>에 있다. 비교에는 <code>hmac.compare_digest</code> 기반
+  <code>constant_time_equals</code>를 쓴다. 자세한 흐름은 <a href="10-oidc-token.html#code-exchange">10장</a>에서 본다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="par">PAR: 인가 요청을 먼저 "밀어 넣기"</h2>
+
+<div class="callout history">
+  <span class="callout-title">역사 — front-channel 파라미터의 세 가지 문제</span>
+  <p>
+    인가 요청의 모든 파라미터는 브라우저 URL에 실린다. 이는 세 가지 문제를 낳는다. (1) <strong>무결성</strong>: 사용자의 브라우저(또는 브라우저의 악성 확장, 중간자)가
+    <code>scope</code>나 <code>redirect_uri</code>를 바꿔도 인가 서버는 알 수 없다. (2) <strong>기밀성</strong>: URL은 브라우저 히스토리, 프록시 로그, Referer에 남는다.
+    (3) <strong>길이</strong>: <code>authorization_details</code> 같은 풍부한 요청은 URL 길이 제한에 걸린다.
+  </p>
+  <p>
+    첫 번째 해법은 요청 전체를 서명된 JWT로 보내는 Request Object(JAR, <span class="chip rfc">RFC 9101</span>)였지만 여전히 front-channel을 탄다.
+    오픈뱅킹 보안 프로파일(FAPI) 작업 속에서 "요청을 back-channel로 먼저 보내고 참조만 넘기자"는 아이디어가 정리되어 2021년 9월
+    <strong>Pushed Authorization Requests</strong> <span class="chip rfc">RFC 9126</span>이 되었다. 클라이언트는 인가 서버에 직접(클라이언트 인증과 함께) 요청을 POST하고,
+    일회용 <code>request_uri</code>를 받아 브라우저에는 그것만 실어 보낸다.
+  </p>
+</div>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant C as RP (서버)
+  participant P as POST /api/oidc/pushed-authorization-request
+  participant DB as oauth2_tokens
+  participant B as 브라우저
+  participant A as /api/oidc/authorization
+  C-&gt;&gt;P: 클라이언트 인증 + 전체 파라미터 (scope, redirect_uri, code_challenge ...)
+  P-&gt;&gt;P: _validate pushing=True (authorize와 동일 검증)
+  P-&gt;&gt;DB: kind=par, signature=HMAC(request_uri), extra.params, 만료 5분
+  P--&gt;&gt;C: 201 request_uri=urn:ietf:params:oauth:request_uri:..., expires_in=300
+  C--&gt;&gt;B: 302 authorize?client_id=...&amp;request_uri=...
+  B-&gt;&gt;A: GET authorize (client_id + request_uri 뿐)
+  A-&gt;&gt;DB: digest로 조회, kind/client/만료/미사용 확인
+  A-&gt;&gt;A: 저장된 params로 검증 재수행
+  Note over A: 로그인·동의로 재진입해도 URL엔 client_id, request_uri, auth_after만
+  A-&gt;&gt;DB: 코드 발급 직전 mark_used (1회 소모)
+  A--&gt;&gt;B: 302 redirect_uri?code, state, iss
+</pre>
+<figcaption>PAR의 저장소는 별도 테이블이 아니라 <code>oauth2_tokens</code>의 <code>kind="par"</code> 레코드다. 소모(mark_used)·만료·정리 로직을 그대로 재사용한다.</figcaption>
+</figure>
+
+<h3 id="par-push">push(): 검증은 미리, 저장은 digest로</h3>
+<pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">async def push(self, client, params) -&gt; PushedRequestSchema:
+    """Store a validated authorization request; the client then sends request_uri."""
+    params = {k: v for k, v in params.items() if k not in _CLIENT_AUTH_PARAMS}
+    if params.get("client_id") not in (None, "", client.client_id):
+        raise InvalidRequestError("client_id does not match the client.")
+    params["client_id"] = client.client_id
+    self._validate(client, params, params, pushing=True)
+    request_uri = PAR_PREFIX + random_token(32)
+    now = utcnow()
+    lifespan = self._config.pushed_authorizations.context_lifespan
+    await self._repo.create_token(
+        TokenRecordSchema(
+            signature=token_digest(request_uri, self._secret),
+            kind=TokenKind.PUSHED_REQUEST,
+            grant_id=str(uuid.uuid4()),
+            client_id=client.client_id,
+            extra={"params": params},
+            issued_at=now,
+            expires_at=now + lifespan,
+        )
+    )
+    return PushedRequestSchema(request_uri=request_uri, expires_in=int(lifespan.total_seconds()))</code></pre>
+<ul>
+  <li><strong>클라이언트 인증 필수</strong>: 라우트가 먼저 <code>ClientAuthenticator.authenticate(form, authorization, PAR_PATH)</code>를 호출한다. 공개 클라이언트는 <code>none</code> 방식으로 "인증"된다(<code>test_par_public_client</code>).</li>
+  <li><strong>클라이언트 인증 파라미터 제거</strong>: <code>client_secret</code>·<code>client_assertion</code>은 저장 전에 지운다. DB에 시크릿이 남으면 안 된다.</li>
+  <li><strong>push 시점 검증</strong>: <code>pushing=True</code>로 authorize와 같은 검증을 돌려, 잘못된 요청은 RP 서버가 즉시 400 JSON으로 받는다. 사용자 브라우저를 거쳐서야 발견되는 것보다 디버깅이 쉽다. PAR 안에 다시 <code>request_uri</code>를 넣는 것은 금지.</li>
+  <li><strong>request_uri는 bearer 비밀</strong>: 형식은 RFC가 예시한 <code>urn:ietf:params:oauth:request_uri:</code> 접두사 + 32바이트 난수. DB에는 HMAC digest만 저장한다.</li>
+  <li><strong>수명</strong>: <code>context_lifespan</code>(기본 5분). RFC 9126은 짧은 수명을 권장하지만, 이 값은 "로그인 + 2FA + 동의"를 모두 견뎌야 하므로 너무 짧으면 사용자가 2FA 기기를 찾다가 실패한다. 설정 주석이 이 트레이드오프를 명시한다.</li>
+</ul>
+
+<h3 id="par-resume">재진입 시에는 참조만 실어 나른다</h3>
+<p>
+  <code>parse()</code>에서 <code>request_uri</code>가 있으면 저장된 파라미터를 불러오되, URL에서 받아들이는 것은 내부 재개 파라미터
+  <code>auth_after</code>와 <code>consent_id</code> 두 개뿐이다(<code>_RESUME_PARAMS</code>). 브라우저가 <code>scope=admin</code>을 덧붙여도 무시된다.
+  그리고 로그인·동의로 보낼 "돌아올 URL"(<code>resume</code>)에는 <code>client_id</code>, <code>request_uri</code>, (있다면) <code>auth_after</code>만 담는다.
+</p>
+<pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">pushed_params, pushed = await self._load_pushed(client, request_uri)
+overrides = {k: params[k] for k in _RESUME_PARAMS if params.get(k)}
+resume = {"client_id": client.client_id, "request_uri": request_uri}
+if "auth_after" in overrides:
+    resume["auth_after"] = overrides["auth_after"]
+return self._validate(client, {**pushed_params, **overrides}, resume, pushed_request=pushed)</code></pre>
+
+<p>
+  <code>_load_pushed</code>는 접두사, 레코드 존재, <code>kind is PUSHED_REQUEST</code>, <strong>같은 client_id</strong>, 활성(미사용·미폐기·미만료)을 모두 확인하고,
+  하나라도 틀리면 <code>InvalidRequestURIError(redirectable=False)</code>다. 다른 클라이언트의 request_uri를 자기 client_id로 쓰는 공격은
+  <code>test_par_request_uri_is_bound_to_the_client</code>가 검증한다.
+</p>
+
+<div class="callout warn">
+  <span class="callout-title">왜 소모 시점이 "코드 발급 직전"인가</span>
+  RFC 9126 §4는 request_uri를 일회용으로 쓸 것을 권장한다. 그러나 authorize에 처음 도착했을 때 바로 소모해 버리면,
+  로그인과 동의로 두 번 더 재진입하는 이 구현에서는 두 번째 진입부터 실패한다. 그래서 <code>_issue_code()</code>가 코드를 만들기 직전에
+  <code>mark_used</code>로 원자적으로 소모하고, 이미 소모되었으면 <code>invalid_request_uri</code>로 실패한다. 한 request_uri로 코드는 최대 하나.
+</div>
+
+<!-- ============================================================ -->
+<h2 id="authn-level">로그인 판정과 재인증: prompt · max_age · auth_after</h2>
+
+<h3 id="level">인증 수준</h3>
+<p>
+  <code>authorize()</code>는 먼저 포털 세션의 인증 수준을 본다. 클라이언트의 <code>authorization_policy</code>가 <code>two_factor</code>(기본값)면 수준 2,
+  <code>one_factor</code>면 1이 필요하다. 미달이면 <code>prompt=none</code>일 때 <code>login_required</code>, 아니면 LOGIN 결과(포털로 302)다.
+  포털에서 1FA만 마친 사용자가 two_factor 클라이언트로 오면 포털은 2FA 화면을 띄우고, 끝나면 <code>rd</code>의 authorize URL로 돌려보낸다(<code>test_two_factor_client_requires_second_factor</code>).
+</p>
+
+<h3 id="reauth">재인증 판정</h3>
+<pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">@staticmethod
+def _needs_reauthentication(request, user, now) -&gt; bool:
+    logged_in_at = user.first_factor_at
+    if logged_in_at is None:
+        return True
+    if request.auth_after is not None and request.auth_after &lt;= epoch(now) + 60:
+        # Resuming after a forced re-login: the login must be newer than the marker.
+        return epoch(logged_in_at) &lt; request.auth_after
+    if "login" in request.prompt:
+        return True
+    if request.max_age is not None:
+        return (now - logged_in_at).total_seconds() &gt; request.max_age
+    return False</code></pre>
+<p>
+  여기에는 미묘한 문제가 하나 있다. <code>prompt=login</code>(<span class="chip rfc">OIDC Core §3.1.2.1</span>: "다시 인증하라")을 받은 서버는 사용자를 포털로 보내 재로그인시킨다.
+  그런데 재로그인 후 돌아온 URL에도 여전히 <code>prompt=login</code>이 있다면? 또다시 재로그인을 요구하는 무한 루프가 된다.
+  <code>max_age=0</code>도 마찬가지다. 그래서 재로그인으로 보낼 때 URL에서 <code>prompt=login</code>과 <code>max_age</code>를 지우고,
+  대신 "이 시각 이후의 로그인이어야 한다"는 표식 <code>auth_after</code>를 붙인다.
+</p>
+<pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">if self._needs_reauthentication(request, user, now):
+    if "none" in request.prompt:
+        raise LoginRequiredError("A fresh authentication is required.")
+    params = {k: v for k, v in request.params.items() if k != "max_age"}
+    prompt = [p for p in request.prompt if p != "login"]
+    if prompt:
+        params["prompt"] = " ".join(prompt)
+    else:
+        params.pop("prompt", None)
+    params["auth_after"] = self._signed_auth_after(client.client_id, epoch(now))
+    return AuthorizeOutcomeSchema(
+        kind=AuthorizeOutcomeKind.LOGIN,
+        url=self.authorization_url(params),
+        force_reauthentication=True,
+    )</code></pre>
+<p>
+  <code>force_reauthentication=True</code>를 받은 엔트리포인트는 현재 세션을 파기하고 쿠키를 지운 뒤 포털로 보낸다. 세션을 남겨 두면 포털은 "이미 로그인됨"으로 보고 그냥 통과시킬 것이기 때문이다.
+</p>
+
+<h3 id="auth-after-forgery">auth_after를 왜 서명하는가: 위조 공격</h3>
+<p>
+  <code>auth_after</code>는 URL에 실려 브라우저를 왕복한다. 서명이 없다면 다음 공격이 가능하다.
+</p>
+
+<figure>
+<svg viewBox="0 0 860 360" role="img" aria-label="auth_after 위조 공격과 방어">
+  <rect class="box-red" x="10" y="10" width="410" height="340" rx="10"/>
+  <text class="t-b" x="26" y="38">서명이 없다면</text>
+  <rect class="box" x="26" y="54" width="378" height="50" rx="6"/>
+  <text class="t-s" x="38" y="74">RP가 민감 작업 전 재인증 요구</text>
+  <text class="t-m" x="38" y="94">authorize?…&amp;prompt=login</text>
+  <path class="ln-red" d="M215 104 V122" marker-end="url(#arrow-red)"/>
+  <rect class="box" x="26" y="124" width="378" height="66" rx="6"/>
+  <text class="t-s" x="38" y="144">공격자(또는 세션을 빌린 사람)가 URL 수정</text>
+  <text class="t-m" x="38" y="166">…&amp;prompt=login&amp;auth_after=0</text>
+  <text class="t-s" x="38" y="184">"0 이후 로그인"은 모든 세션이 만족</text>
+  <path class="ln-red" d="M215 190 V208" marker-end="url(#arrow-red)"/>
+  <rect class="box" x="26" y="210" width="378" height="50" rx="6"/>
+  <text class="t-s" x="38" y="230">auth_after 분기가 prompt=login보다 먼저 평가</text>
+  <text class="t-b" x="38" y="250">→ 재인증 없이 코드 발급</text>
+  <text class="t-s" x="26" y="290">auth_time이 오래된 ID 토큰이 "방금 재인증"</text>
+  <text class="t-s" x="26" y="312">처럼 쓰인다 (RP가 auth_time 검사를 빠뜨렸다면)</text>
+
+  <rect class="box-green" x="440" y="10" width="410" height="340" rx="10"/>
+  <text class="t-b" x="456" y="38">HMAC 서명</text>
+  <rect class="box" x="456" y="54" width="378" height="80" rx="6"/>
+  <text class="t-s" x="468" y="74">서버가 만드는 값</text>
+  <text class="t-m" x="468" y="98">auth_after = "{epoch}.{sig}"</text>
+  <text class="t-m" x="468" y="120" style="font-size:11px">sig = HMAC(secret, "auth_after:{client}:{epoch}")[:32]</text>
+  <path class="ln-green" d="M645 134 V152" marker-end="url(#arrow-green)"/>
+  <rect class="box" x="456" y="154" width="378" height="66" rx="6"/>
+  <text class="t-s" x="468" y="176">위조값 "0" 또는 다른 client의 표식</text>
+  <text class="t-s" x="468" y="198">→ compare_digest 실패 → None 으로 무시</text>
+  <path class="ln-green" d="M645 220 V238" marker-end="url(#arrow-green)"/>
+  <rect class="box" x="456" y="240" width="378" height="50" rx="6"/>
+  <text class="t-s" x="468" y="260">원래 prompt=login이 그대로 평가됨</text>
+  <text class="t-b" x="468" y="280">→ 포털 재로그인으로</text>
+  <text class="t-s" x="456" y="322">test_forged_auth_after_does_not_skip_prompt_login</text>
+</svg>
+<figcaption>서명 실패 시 에러가 아니라 "무시"한다. 공격자에게 오라클을 주지 않으면서 원래 요구(prompt=login / max_age)가 살아난다.</figcaption>
+</figure>
+
+<pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python"># ``auth_after`` marks "the user was sent to log in again at this time". It is signed:
+# an unsigned value could be set to 0 to skip prompt=login / max_age.
+
+def _auth_after_signature(self, client_id: str, value: int) -&gt; str:
+    return token_digest(f"auth_after:{client_id}:{value}", self._secret)[:32]
+
+def _verified_auth_after(self, client_id, params) -&gt; int | None:
+    raw = params.get("auth_after") or ""
+    value, _, signature = raw.partition(".")
+    if not value.isdigit() or not hmac.compare_digest(
+        signature, self._auth_after_signature(client_id, int(value))
+    ):
+        if raw:
+            logger.info("oidc: ignoring an unsigned or altered auth_after")
+        return None
+    return int(value)</code></pre>
+
+<p>몇 가지 설계 포인트를 짚어 두자.</p>
+<ul>
+  <li><strong>도메인 분리</strong>: 서명 입력에 <code>"auth_after:"</code> 접두사를 붙인다. 같은 <code>OIDC_HMAC_SECRET</code>으로 토큰 digest도 만들기 때문에, 서로 다른 용도의 HMAC 값이 교차 재사용되지 않도록 문맥을 박아 넣는다.</li>
+  <li><strong>클라이언트 바인딩</strong>: 서명에 <code>client_id</code>가 들어가므로 A 앱의 재인증 표식을 B 앱 요청에 붙여 쓸 수 없다.</li>
+  <li><strong>미래 표식 무시</strong>: <code>auth_after &lt;= now + 60</code>일 때만 의미가 있다. 60초는 다중 인스턴스 간 시계 오차 허용치다.</li>
+  <li><strong>"이후"의 의미</strong>: <code>epoch(logged_in_at) &lt; auth_after</code>면 재인증 필요. 같은 초에 다시 로그인한 경우는 통과한다(초 단위 epoch이므로).</li>
+  <li><strong>세션 기준 시각</strong>: <code>first_factor_at</code>을 쓴다. "다시 비밀번호를 입력했는가"가 prompt=login의 의도이기 때문이다.</li>
+</ul>
+
+<div class="callout std">
+  <span class="callout-title">표준과의 관계</span>
+  <code>auth_after</code>는 표준 파라미터가 아니라 이 구현의 내부 재개 파라미터다. 표준이 요구하는 것은 결과(재인증했는가, ID 토큰의 <code>auth_time</code>이 정확한가)이고,
+  그 결과를 리다이렉트 왕복 속에서 어떻게 기억할지는 구현의 몫이다. 서버 상태 대신 서명된 URL 상태를 쓴 것은 앞서 본 "탭 독립성" 원칙의 연장이다.
+</div>
+
+<!-- ============================================================ -->
+<h2 id="consent">동의(Consent)</h2>
+
+<p>
+  동의는 "이 앱이 당신의 이메일과 그룹을 읽어도 되는가"를 사용자에게 묻는 단계다. OAuth의 본래 목적이 "사용자가 자기 권한의 일부를 제3자 앱에 위임"하는 것이었으므로,
+  동의는 위임의 법적·윤리적 근거다. 하지만 사내 SSO에서 관리자가 등록한 앱마다 매번 동의를 묻는 것은 사용자 경험을 해친다. 그래서 세 가지 모드가 있다.
+</p>
+
+<div class="cards">
+  <div class="card"><span class="tag">explicit</span><h4>매번 묻는다</h4><p>기본값(기간 설정이 없을 때). 동의 세션을 만들고 <code>/consent</code>로 보낸다. Bearer 인가 스코프 클라이언트는 이 모드만 허용.</p></div>
+  <div class="card"><span class="tag">implicit</span><h4>묻지 않는다</h4><p>요청된 스코프를 그대로 승인. 관리자가 신뢰하는 1st-party 앱용. 사용자 개입 없음.</p></div>
+  <div class="card"><span class="tag">pre-configured</span><h4>기억한다</h4><p>동의 화면에 "기억하기"가 나타나고, 체크하면 기간(기본 7일) 동안 <strong>같거나 더 좁은</strong> 요청은 묻지 않는다.</p></div>
+  <div class="card"><span class="tag">auto</span><h4>설정에서 결정</h4><p><code>pre_configured_consent_duration</code>이 있으면 pre-configured, 없으면 explicit.</p></div>
+</div>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["_resolve_consent"] --&gt; B{"consent_id 있음?"}
+  B -- 예 --&gt; C{"같은 user, 같은 client, 미만료, 응답됨?"}
+  C -- 아니오 --&gt; X1["access_denied"]
+  C -- 예 --&gt; D{"granted?"}
+  D -- 아니오 --&gt; X1
+  D -- 예 --&gt; E{"use_consent 원자적 소모 성공?"}
+  E -- 아니오 --&gt; X2["access_denied (이미 사용)"]
+  E -- 예 --&gt; OK1["granted_scopes, granted_audience로 발급"]
+  B -- 아니오 --&gt; F{"consent_mode"}
+  F -- implicit --&gt; OK2["요청 스코프 그대로"]
+  F -- "pre-configured이고 prompt≠consent" --&gt; G{"유효한 사전 동의 중 요청 ⊆ 저장값?"}
+  G -- 예 --&gt; OK2
+  G -- 아니오 --&gt; H
+  F -- explicit --&gt; H{"prompt=none?"}
+  H -- 예 --&gt; X3["consent_required"]
+  H -- 아니오 --&gt; I["동의 세션 저장 (10분), CONSENT"]
+</pre>
+<figcaption>재진입 시 발급되는 스코프는 URL이 아니라 <strong>동의 레코드에 저장된 granted_scopes</strong>다. URL의 scope를 바꿔도 동의 범위를 넓힐 수 없다.</figcaption>
+</figure>
+
+<h3 id="consent-session">동의 세션의 생애</h3>
+<p>
+  동의가 필요하면 <code>oauth2_consent_sessions</code>에 레코드를 만든다. <code>challenge_id</code>는 UUID4, <code>form_data</code>에는 재개용 파라미터(<code>request.params</code>)를,
+  <code>requested_scopes</code>/<code>requested_audience</code>에는 화면에 보여 줄 범위를 담는다. 수명은 10분(<code>CONSENT_LIFESPAN</code>).
+</p>
+<table>
+  <tr><th>단계</th><th>컬럼 변화</th><th>원자성</th></tr>
+  <tr><td>생성 (authorize 2회차)</td><td><code>created_at</code>, <code>expires_at</code>, requested_*</td><td>INSERT</td></tr>
+  <tr><td>응답 (POST /consent)</td><td><code>responded_at</code>, <code>granted</code>, granted_*</td><td><code>UPDATE … WHERE responded_at IS NULL</code></td></tr>
+  <tr><td>소모 (authorize 3회차)</td><td><code>used_at</code></td><td><code>UPDATE … WHERE used_at IS NULL AND granted IS TRUE</code></td></tr>
+</table>
+<p>
+  모든 상태 전이가 "조건부 UPDATE + rowcount == 1" 패턴이다. 두 탭에서 동시에 "수락"을 누르거나, 같은 <code>consent_id</code> URL을 두 번 열어도
+  정확히 하나만 성공한다. 이 패턴은 코드·리프레시 토큰의 <code>mark_used</code>와 같고, 애플리케이션 락 없이 DB의 행 단위 원자성에 기댄다.
+</p>
+
+<h3 id="consent-page">동의 페이지와 그 방어선</h3>
+<pre data-file="app/entrypoints/api/oidc/consent.py"><code class="language-python">@router.post("/consent", response_model=None)
+async def consent_submit(
+    request: Request,
+    _csrf: CSRFProtected,
+    session: CurrentSession,
+    service: AuthorizeServiceDep,
+    id: Annotated[str, Form(max_length=64)],
+    decision: Annotated[str, Form()],
+    remember: Annotated[str | None, Form()] = None,
+) -&gt; Response:
+    # ...
+    target = await service.respond_consent(
+        id, session.username, accept=decision == "accept", remember=remember in ("on", "true", "1"),
+    )
+    # ...
+    return deliver(request, target, status_code=303)</code></pre>
+<ul>
+  <li><strong>CSRF</strong>: 동의 POST는 double-submit CSRF(<code>CSRFProtected</code>)로 보호된다(<a href="05-session-web-security.html">5장</a>). 없다면 악성 사이트가 로그인된 사용자의 브라우저로 "수락"을 POST해 자기 앱에 권한을 줄 수 있다(<code>test_consent_requires_csrf</code>).</li>
+  <li><strong>소유자 확인</strong>: 동의 세션의 <code>username</code>이 현재 세션 사용자와 다르면 403. 다른 사람에게 받은 동의 링크로 그 사람의 동의를 대신할 수 없다(<code>test_consent_belongs_to_user</code>).</li>
+  <li><strong>303 See Other</strong>: POST 후 GET으로 authorize에 돌아가도록 303을 쓴다. 302는 일부 클라이언트에서 메서드를 유지할 수 있다.</li>
+  <li><strong>거절</strong>: <code>_denied_response</code>가 원래 요청을 다시 파싱해(PAR일 수 있으므로) 그 <code>response_mode</code>로 <code>access_denied</code>를 클라이언트에 보낸다. 재파싱에 실패하면(예: PAR 만료) 등록된 redirect_uri 중 하나로 보낸다 — 여전히 등록된 URI만 쓴다.</li>
+  <li><strong>기억하기</strong>: <code>pre-configured</code> 모드이고 사용자가 체크했을 때만 <code>oauth2_consent_preconfigurations</code>에 (username, client_id, scopes, audience, expires_at)를 저장한다. 화면의 기간 문구는 일 단위 <code>ngettext</code>로 번역된다.</li>
+</ul>
+
+<div class="callout tip">
+  <span class="callout-title">사전 동의의 부분집합 규칙</span>
+  사전 동의는 "요청 ⊆ 저장"일 때만 적용된다. 앱이 나중에 <code>groups</code> 스코프를 추가로 요청하면 저장된 동의로는 부족하므로 다시 묻는다.
+  또한 RP가 <code>prompt=consent</code>를 보내면 사전 동의를 건너뛰고 반드시 묻는다(<span class="chip rfc">OIDC Core §3.1.2.1</span>).
+</div>
+
+<!-- ============================================================ -->
+<h2 id="code-issue">인가 코드 발급과 저장</h2>
+
+<pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">async def _issue_code(self, request, user, scopes, audience, now) -&gt; AuthorizationResponseSchema:
+    if request.pushed_request is not None and not await self._repo.mark_used(
+        request.pushed_request, now
+    ):
+        raise InvalidRequestURIError("The request_uri has already been used.")
+    code = CODE_PREFIX + random_token(32)
+    subject = await self._repo.get_or_create_subject(user.username)
+    auth_time = user.auth_time or user.first_factor_at or now
+    await self._repo.create_token(
+        TokenRecordSchema(
+            signature=token_digest(code, self._secret),
+            kind=TokenKind.CODE,
+            grant_id=str(uuid.uuid4()),
+            client_id=request.client_id,
+            username=user.username,
+            subject=subject,
+            scopes=scopes,
+            audience=audience,
+            extra={
+                "redirect_uri": request.redirect_uri,
+                "nonce": request.nonce,
+                "code_challenge": request.code_challenge,
+                "code_challenge_method": request.code_challenge_method,
+                "auth_time": epoch(auth_time),
+                "amr": user.amr,
+            },
+            issued_at=now,
+            expires_at=now + self._config.lifespans.authorize_code,
+        )
+    )
+    params = {"code": code}
+    if request.state:
+        params["state"] = request.state
+    params["iss"] = self._issuer
+    return AuthorizationResponseSchema(redirect_uri=request.redirect_uri, params=params, mode=request.response_mode)</code></pre>
+
+<figure>
+<svg viewBox="0 0 860 300" role="img" aria-label="코드 저장 구조">
+  <rect class="box-accent" x="10" y="20" width="250" height="64" rx="6"/>
+  <text class="t-s" x="22" y="42">브라우저로 나가는 값 (bearer)</text>
+  <text class="t-m" x="22" y="66">authelia_ac_Xy3…(43자)</text>
+  <path class="ln-accent" d="M260 52 H320" marker-end="url(#arrow-accent)"/>
+  <text class="t-s" x="264" y="42">HMAC-SHA256</text>
+  <rect class="box" x="320" y="20" width="250" height="64" rx="6"/>
+  <text class="t-s" x="332" y="42">OIDC_HMAC_SECRET (env)</text>
+  <text class="t-m" x="332" y="66">→ 64자 hex digest</text>
+  <path class="ln" d="M570 52 H620" marker-end="url(#arrow)"/>
+  <rect class="box-green" x="620" y="20" width="230" height="64" rx="6"/>
+  <text class="t-s" x="632" y="42">oauth2_tokens.signature</text>
+  <text class="t-m" x="632" y="66">UNIQUE, 조회 키</text>
+
+  <rect class="box" x="10" y="110" width="840" height="180" rx="8"/>
+  <text class="t-b" x="24" y="136">oauth2_tokens 행 (kind = code)</text>
+  <text class="t-m" x="24" y="164">grant_id    = 새 UUID  ← 이 코드로 파생될 access/refresh가 공유</text>
+  <text class="t-m" x="24" y="186">username    = john,  subject = 불투명 UUID (user_opaque_identifiers)</text>
+  <text class="t-m" x="24" y="208">scopes/aud  = 동의된 범위 (URL이 아니라 consent 결과)</text>
+  <text class="t-m" x="24" y="230">extra       = redirect_uri, nonce, code_challenge(+method), auth_time, amr</text>
+  <text class="t-m" x="24" y="252">expires_at  = now + lifespans.authorize_code (기본 1분)</text>
+  <text class="t-m" x="24" y="274">used_at / revoked_at = NULL  → 교환 시 원자적으로 채워짐</text>
+</svg>
+<figcaption>코드 원문은 어디에도 저장되지 않는다. DB가 유출되어도 digest로는 코드를 교환할 수 없고, 시크릿 없이는 digest를 역산·대조할 수 없다.</figcaption>
+</figure>
+
+<h3 id="why-hmac">왜 평문 해시가 아니라 HMAC인가</h3>
+<p>
+  코드와 토큰은 32바이트 난수이므로 단순 SHA-256으로도 역상 공격은 불가능하다. 그런데도 HMAC을 쓰는 이유는 <strong>DB만 유출된 상황</strong>을 가정하기 때문이다.
+  키 없는 해시라면 공격자가 다른 경로(로그, 브라우저 히스토리)에서 얻은 토큰 후보를 유출된 DB와 대조해 "이 토큰이 아직 유효한가"를 오프라인으로 확인할 수 있다.
+  HMAC 키(<code>OIDC_HMAC_SECRET</code>)는 DB가 아니라 env/SSM에 있으므로, DB 유출만으로는 그 대조조차 불가능하다. 설정은 이 시크릿이 32자 이상이기를 요구하고,
+  <code>APP_ENV=production</code>에서 OIDC를 켜면 비어 있을 때 부팅을 거부한다. (개발 환경에서 비어 있으면 <code>token_digest</code>는 키 없는 SHA-256으로 동작한다.)
+</p>
+<p>
+  접두사 <code>authelia_ac_</code>(코드), <code>authelia_at_</code>(액세스), <code>authelia_rt_</code>(리프레시)는 기능적 의미가 있다. 시크릿 스캐너가 유출된 토큰을 패턴으로 잡을 수 있고,
+  forward-auth의 Bearer 전략은 <code>authelia_at_</code>으로 시작하지 않는 토큰을 "남의 토큰"으로 보고 건드리지 않는다(<a href="06-forward-auth.html">6장</a>).
+</p>
+
+<h3 id="subject">sub는 사용자명이 아니다</h3>
+<p>
+  <code>get_or_create_subject</code>는 사용자마다 UUID를 하나 만들어 <code>user_opaque_identifiers</code>에 저장하고, 이것을 ID 토큰의 <code>sub</code>로 쓴다.
+  사용자명은 바뀔 수 있고(LDAP rename), 재사용될 수도 있으며(퇴사자 아이디를 신규 입사자가 받는 경우), RP 간 추적 식별자로 쓰이기도 한다.
+  <span class="chip rfc">OIDC Core §2</span>는 <code>sub</code>가 발급자 내에서 고유하고 <strong>재할당되지 않아야</strong> 한다고 요구한다. 동시 생성 경쟁은
+  UNIQUE 제약 위반을 잡아 "이긴 쪽의 값을 다시 읽는" 방식으로 처리한다(<code>test_subject_is_stable</code>). 테이블에 <code>sector</code> 컬럼이 있는 것은
+  pairwise subject(RP별로 다른 sub)를 위한 자리이지만, 현재 디스커버리는 <code>subject_types_supported: ["public"]</code>만 광고한다.
+</p>
+
+<h3 id="iss-param">iss 응답 파라미터 (RFC 9207)</h3>
+<div class="callout history">
+  <span class="callout-title">역사 — Mix-Up 공격</span>
+  하나의 RP가 여러 인가 서버(예: 회사 SSO와 소셜 로그인)를 함께 쓸 때, 공격자가 통제하는 인가 서버가 RP를 속여
+  정직한 인가 서버에서 받은 코드를 공격자 쪽 토큰 엔드포인트로 보내게 만드는 공격이 2016년 무렵 학계(독일 연구진의 OAuth 형식 분석)에서 보고되었다.
+  근본 원인은 "인가 응답이 어느 서버에서 왔는지 RP가 알 수 없다"는 것이었고, 해법으로 응답에 발급자를 실어 보내는
+  <span class="chip rfc">RFC 9207</span>(OAuth 2.0 Authorization Server Issuer Identification, 2022)이 표준화되었다.
+</div>
+<p>
+  이 저장소는 성공 응답과 에러 응답 모두에 <code>iss</code>를 넣고, 디스커버리에 <code>authorization_response_iss_parameter_supported: true</code>를 광고한다.
+  RP는 응답의 <code>iss</code>가 요청을 보낸 인가 서버의 issuer와 같은지 확인하면 된다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="response-mode">응답 전달: query · fragment · form_post</h2>
+
+<p>
+  <span class="chip rfc">RFC 6749</span>는 인가 코드를 redirect_uri의 쿼리 문자열로 돌려준다. 이후 두 개의 OpenID Foundation 스펙이 선택지를 넓혔다.
+  <strong>OAuth 2.0 Multiple Response Type Encoding Practices</strong>(2014)는 <code>response_mode</code> 파라미터와 <code>query</code>/<code>fragment</code>를 정의했고,
+  <strong>OAuth 2.0 Form Post Response Mode</strong>(2015)는 자동 제출 HTML 폼으로 POST하는 <code>form_post</code>를 정의했다.
+</p>
+
+<figure>
+<svg viewBox="0 0 860 300" role="img" aria-label="세 가지 응답 모드 비교">
+  <rect class="box" x="10" y="10" width="270" height="280" rx="10"/>
+  <text class="t-b" x="24" y="38">query</text>
+  <rect class="box-accent" x="24" y="52" width="242" height="54" rx="6"/>
+  <text class="t-m" x="34" y="74">302 Location:</text>
+  <text class="t-m" x="34" y="94">cb?code=…&amp;state=…</text>
+  <text class="t-s" x="24" y="134">+ 가장 단순, 서버가 바로 읽음</text>
+  <text class="t-s" x="24" y="158">− URL이 히스토리·서버 로그·</text>
+  <text class="t-s" x="24" y="178">   Referer에 남는다</text>
+  <text class="t-s" x="24" y="210">에러 전달의 기본 모드</text>
+
+  <rect class="box" x="295" y="10" width="270" height="280" rx="10"/>
+  <text class="t-b" x="309" y="38">fragment</text>
+  <rect class="box-accent" x="309" y="52" width="242" height="54" rx="6"/>
+  <text class="t-m" x="319" y="74">302 Location:</text>
+  <text class="t-m" x="319" y="94">cb#code=…&amp;state=…</text>
+  <text class="t-s" x="309" y="134">+ fragment는 서버로 전송 안 됨</text>
+  <text class="t-s" x="309" y="158">− 브라우저 JS만 읽을 수 있음</text>
+  <text class="t-s" x="309" y="178">   (SPA 전용)</text>
+  <text class="t-s" x="309" y="210">클라이언트가 명시적으로 허용해야</text>
+
+  <rect class="box-green" x="580" y="10" width="270" height="280" rx="10"/>
+  <text class="t-b" x="594" y="38">form_post (기본 허용 1순위)</text>
+  <rect class="box-accent" x="594" y="52" width="242" height="54" rx="6"/>
+  <text class="t-m" x="604" y="74">200 HTML &lt;form method=post</text>
+  <text class="t-m" x="604" y="94"> action=cb&gt; + auto submit</text>
+  <text class="t-s" x="594" y="134">+ 값이 본문으로만 → URL 미노출</text>
+  <text class="t-s" x="594" y="158">− JS 필요(noscript 버튼 제공)</text>
+  <text class="t-s" x="594" y="178">− RP 콜백이 POST + SameSite</text>
+  <text class="t-s" x="594" y="198">   쿠키 정책과 충돌 가능</text>
+  <text class="t-s" x="594" y="230">Cache-Control: no-store</text>
+</svg>
+<figcaption>클라이언트 기본 허용값은 <code>[form_post, query]</code>. fragment는 노출 위험 때문에 명시적으로 추가해야 한다.</figcaption>
+</figure>
+
+<pre data-file="app/entrypoints/api/oidc/responses.py"><code class="language-python">def deliver(request, response: AuthorizationResponseSchema, status_code: int = 302) -&gt; Response:
+    if response.mode == "form_post" and response.params:
+        page = render(
+            request,
+            "web/oidc_form_post.html",
+            {"redirect_uri": response.redirect_uri, "params": response.params},
+        )
+        page.headers.update(_NO_STORE)
+        return page
+    if response.mode == "fragment" and response.params:
+        parts = urlsplit(response.redirect_uri)
+        target = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, urlencode(response.params)))
+    else:
+        target = append_query(response.redirect_uri, response.params)
+    return RedirectResponse(target, status_code=status_code)</code></pre>
+
+<pre data-file="app/templates/web/oidc_form_post.html"><code class="language-html">&lt;form id="oidc-form-post" method="post" action="{{ redirect_uri }}"&gt;
+  {% for name, value in params.items() %}
+  &lt;input type="hidden" name="{{ name }}" value="{{ value }}"&gt;
+  {% endfor %}
+  &lt;p class="lead"&gt;{{ _("Returning to the application…") }}&lt;/p&gt;
+  &lt;noscript&gt;&lt;button type="submit" class="button"&gt;{{ _("Continue") }}&lt;/button&gt;&lt;/noscript&gt;
+&lt;/form&gt;
+...
+&lt;script&gt;document.getElementById("oidc-form-post").submit();&lt;/script&gt;</code></pre>
+
+<ul>
+  <li><strong><code>append_query</code></strong>: redirect_uri에 이미 쿼리가 있으면(<code>cb?tenant=a</code>) 보존하고 뒤에 붙인다. <span class="chip rfc">RFC 6749 §3.1.2</span>은 등록 URI의 쿼리 성분 유지를 요구한다.</li>
+  <li><strong>params가 비었을 때</strong>: 동의 후 authorize로 돌아가는 내부 리다이렉트처럼 <code>params</code>가 없는 응답은 모드와 무관하게 일반 리다이렉트다.</li>
+  <li><strong>Jinja 자동 이스케이프</strong>: <code>state</code>는 RP가 준 임의 문자열이다. 폼 값에 그대로 들어가므로 이스케이프가 없으면 반사형 XSS가 된다. 템플릿 엔진의 자동 이스케이프가 그 방어선이고, 앞서 본 금지 스킴 목록이 <code>action</code> 쪽 방어선이다.</li>
+  <li><strong>no-store</strong>: 코드가 담긴 HTML이 캐시에 남지 않도록 한다.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="errors">에러 모델 정리</h2>
+<p>
+  <span class="chip file">app/domain/oidc/services/errors.py</span>는 RFC 6749의 에러 코드를 예외 클래스 계층으로 옮긴 것이다.
+  각 클래스는 <code>error</code>(코드), <code>status_code</code>(JSON 응답일 때), <code>default_description</code>을 클래스 변수로 가진다.
+  인가 엔드포인트에서는 status_code 대신 <code>redirectable</code>/<code>response</code>가 쓰이고, 토큰 엔드포인트에서는 JSON 본문과 status_code가 쓰인다.
+</p>
+<table>
+  <tr><th>예외</th><th>error</th><th>인가 엔드포인트에서 발생하는 경우</th></tr>
+  <tr><td><code>InvalidRequestError</code></td><td><code>invalid_request</code></td><td>미등록 client/redirect_uri(비리다이렉트), 잘못된 mode·prompt·PKCE, PAR 강제 위반, request 객체</td></tr>
+  <tr><td><code>InvalidRequestURIError</code></td><td><code>invalid_request_uri</code></td><td>PAR 참조 오류(비리다이렉트), 이미 소모된 request_uri</td></tr>
+  <tr><td><code>UnauthorizedClientError</code></td><td><code>unauthorized_client</code></td><td>authorization_code 그랜트 미허용 클라이언트</td></tr>
+  <tr><td><code>UnsupportedResponseTypeError</code></td><td><code>unsupported_response_type</code></td><td><code>code</code> 이외</td></tr>
+  <tr><td><code>InvalidScopeError</code></td><td><code>invalid_scope</code></td><td>화이트리스트 밖 스코프</td></tr>
+  <tr><td><code>LoginRequiredError</code></td><td><code>login_required</code></td><td><code>prompt=none</code>인데 로그인/재인증 필요</td></tr>
+  <tr><td><code>ConsentRequiredError</code></td><td><code>consent_required</code></td><td><code>prompt=none</code>인데 동의 필요</td></tr>
+  <tr><td><code>AccessDeniedError</code></td><td><code>access_denied</code></td><td>사용자 거절, 잘못되거나 재사용된 consent_id</td></tr>
+</table>
+<p>
+  <code>prompt=none</code>은 "화면을 띄우지 말고 조용히 결과만 달라"는 뜻이다. SPA가 숨겨진 iframe으로 세션 유지 여부를 확인할 때 쓴다.
+  어떤 상호작용이든 필요해지는 순간 즉시 에러를 클라이언트로 돌려보내야 하며, 이 구현은 로그인·재인증·동의 세 갈림길 모두에서 그 규칙을 지킨다(<code>test_prompt_none_without_session</code>, <code>test_prompt_none_requires_consent</code>).
+</p>
+
+<!-- ============================================================ -->
+<h2 id="tests">테스트로 읽는 인가 엔드포인트</h2>
+<p>
+  <span class="chip file">tests/test_oidc.py</span>와 <span class="chip file">tests/test_oidc_compat.py</span>는 사실상 이 장의 실행 가능한 명세다. 이 장의 주장과 대응하는 테스트를 모아 두면 다음과 같다.
+</p>
+<table>
+  <tr><th>주장</th><th>테스트</th></tr>
+  <tr><td>미등록 client / redirect_uri는 리다이렉트하지 않고 에러 페이지</td><td><code>test_unknown_client_renders_error</code>, <code>test_redirect_uri_mismatch_renders_error</code></td></tr>
+  <tr><td>스코프 오류는 클라이언트로 리다이렉트</td><td><code>test_invalid_scope_redirects_error</code></td></tr>
+  <tr><td>공개 클라이언트 PKCE 필수, plain 기본 거부</td><td><code>test_public_client_requires_pkce</code>, <code>test_plain_pkce_rejected_by_default</code></td></tr>
+  <tr><td>PAR 흐름, 클라이언트 바인딩, 인증 필수, 전역 강제</td><td><code>test_par_flow</code>, <code>test_par_request_uri_is_bound_to_the_client</code>, <code>test_par_requires_client_authentication</code>, <code>test_par_enforced_globally</code></td></tr>
+  <tr><td>prompt=login은 재로그인, 위조 auth_after로 우회 불가</td><td><code>test_prompt_login_forces_reauthentication</code>, <code>test_forged_auth_after_does_not_skip_prompt_login</code></td></tr>
+  <tr><td>동의 수락/거절/CSRF/소유자/기억</td><td><code>test_explicit_consent_accept</code>, <code>…_reject</code>, <code>test_consent_requires_csrf</code>, <code>test_consent_belongs_to_user</code>, <code>test_preconfigured_consent_is_remembered</code></td></tr>
+  <tr><td>form_post·fragment 응답, 허용 모드</td><td><code>test_form_post_response</code>, <code>test_form_post_error</code>, <code>test_form_post_consent_denied</code>, <code>test_fragment_response</code>, <code>test_response_mode_must_be_allowed</code></td></tr>
+</table>
+
+<div class="summary">
+  <h4>핵심 정리</h4>
+  <ul>
+    <li>인가 엔드포인트는 같은 요청을 최대 세 번(처음 · 로그인 후 · 동의 후) 받으며, 상태는 서버 세션이 아니라 재개 URL과 DB 레코드(동의 세션, PAR)에 실린다. 재진입마다 전체 검증을 다시 한다.</li>
+    <li><code>client_id</code>와 <code>redirect_uri</code>(정확 일치)가 확정되기 전의 에러는 절대 리다이렉트하지 않는다 — <code>redirectable=False</code>. 오픈 리다이렉트 방지.</li>
+    <li>issuer는 Host 헤더가 아니라 설정된 쿠키 도메인의 <code>authelia_url</code>에서만 나온다.</li>
+    <li>PKCE는 공개 클라이언트에 기본 강제, <code>plain</code>은 기본 거부. PAR은 <code>oauth2_tokens</code>의 <code>kind=par</code> 레코드로 저장되고 코드 발급 직전에 원자적으로 소모된다.</li>
+    <li><code>prompt=login</code>/<code>max_age</code>의 무한 루프를 피하기 위한 <code>auth_after</code> 표식은 client에 바인딩된 HMAC으로 서명되고, 서명이 틀리면 무시되어 원래 요구가 살아난다.</li>
+    <li>동의는 explicit/implicit/pre-configured. 발급 스코프는 URL이 아니라 동의 레코드에서 오고, 모든 상태 전이는 조건부 UPDATE로 원자적이다.</li>
+    <li>코드는 <code>authelia_ac_</code> + 32바이트 난수, DB에는 HMAC digest만. 응답에는 <code>state</code>와 <code>iss</code>(RFC 9207)가 실리고, query/fragment/form_post로 전달된다.</li>
+  </ul>
+</div>
+
+<h3 id="qa">스스로 점검</h3>
+<details class="qa">
+  <summary>redirect_uri가 등록되지 않았을 때 에러를 redirect_uri로 보내면 어떤 문제가 생기나?</summary>
+  <p>인증 서버가 임의 URL로 사용자를 보내는 오픈 리다이렉터가 된다. 피싱 링크가 신뢰받는 SSO 도메인으로 시작하게 되므로, RFC 6749 §4.1.2.1은 이 경우 사용자에게만 에러를 보이도록 요구한다. 이 저장소는 <code>redirectable=False</code> → <code>oidc_error.html</code>(400)로 처리한다.</p>
+</details>
+<details class="qa">
+  <summary>PAR 요청의 request_uri를 authorize 첫 진입 시점에 소모하지 않는 이유는?</summary>
+  <p>로그인과 동의 때문에 같은 request_uri로 authorize에 최대 세 번 재진입하기 때문이다. 대신 코드 발급 직전에 <code>mark_used</code>로 원자적으로 소모해, 하나의 request_uri에서 코드가 둘 이상 나오지 않게 한다.</p>
+</details>
+<details class="qa">
+  <summary>auth_after 서명 검증에 실패하면 왜 에러가 아니라 무시하는가?</summary>
+  <p>무시하면 원래의 <code>prompt=login</code>/<code>max_age</code> 요구가 그대로 평가되어 재로그인으로 이어진다. 안전한 기본값으로 떨어지면서 공격자에게 "서명이 틀렸다"는 별도 신호도 주지 않는다. 사용자가 오래된 URL을 다시 연 정상 상황에서도 자연스럽게 재로그인으로 처리된다.</p>
+</details>
+<details class="qa">
+  <summary>동의 후 돌아오는 URL의 scope를 사용자가 <code>openid groups admin</code>으로 바꾸면?</summary>
+  <p>파라미터 검증에서 클라이언트 화이트리스트 밖이면 <code>invalid_scope</code>다. 화이트리스트 안이더라도 consent_id 경로에서는 동의 레코드의 <code>granted_scopes</code>로 코드를 발급하므로 URL의 scope는 반영되지 않는다.</p>
+</details>
+<details class="qa">
+  <summary>form_post 모드에서 <code>javascript:</code> redirect_uri가 위험한 이유는?</summary>
+  <p>form_post 페이지는 포털 오리진에서 렌더링되고 자동 제출된다. action이 <code>javascript:</code>면 그 코드가 포털 오리진 권한으로 실행되어 세션·CSRF 토큰을 탈취할 수 있다. 그래서 설정 검증 단계에서 브라우저 실행 스킴을 거부한다.</p>
+</details>
+
+</main>
+</body>
+</html>

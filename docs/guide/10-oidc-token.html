@@ -1,0 +1,1056 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10. OIDC 구현 ②: 토큰과 리소스 엔드포인트 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="10">
+<main>
+<div class="chapter-eyebrow">CHAPTER 10</div>
+<h1>OIDC 구현 ②: 토큰과 리소스 엔드포인트</h1>
+<p class="lead">
+  인가 엔드포인트가 브라우저를 거쳐 "코드"라는 일회용 교환권을 건넸다면, 나머지 엔드포인트는 모두 back-channel이다.
+  클라이언트 서버가 인가 서버와 직접 TLS로 대화하며 교환권을 토큰으로 바꾸고(token), 토큰으로 사용자 정보를 읽고(userinfo),
+  토큰의 상태를 묻고(introspection), 토큰을 거둬들인다(revocation). 이 장은 그 네 엔드포인트와, 그 앞을 지키는 클라이언트 인증,
+  그리고 토큰의 저장·회전·폐기 모델을 코드로 따라간다.
+</p>
+
+<div class="objectives">
+  <h4>이 장에서 배울 것</h4>
+  <ul>
+    <li>토큰 엔드포인트의 디스패치 구조와 클라이언트 인증 4종(<code>client_secret_basic</code>/<code>post</code>, <code>none</code>, <code>private_key_jwt</code>)</li>
+    <li>RFC 7523 client assertion 검증 절차와 <code>jti</code> 재사용 방지의 구현</li>
+    <li>인가 코드 교환의 검증 단계와 "코드 재사용 시 grant 전체 폐기" 규칙</li>
+    <li><code>grant_id</code>로 묶인 토큰 패밀리, 리프레시 토큰 회전과 재사용 탐지</li>
+    <li>액세스 토큰이 왜 JWT가 아니라 불투명(opaque) 값인지, ID 토큰은 어떻게 구성되는지</li>
+    <li>client_credentials, introspection(RFC 7662), revocation(RFC 7009), userinfo, JWKS, 레이트 리밋, 정리 워커</li>
+    <li>curl로 따라가는 PAR → authorize → token → userinfo → introspect → revoke 전체 흐름</li>
+  </ul>
+</div>
+
+<div class="callout note">
+  <span class="callout-title">이어서 읽기</span>
+  인가 코드가 어떻게 만들어져 <code>oauth2_tokens</code>에 저장되는지는 <a href="09-oidc-authorize.html#code-issue">9장</a>에서 다뤘다.
+  JWT·JWS·JWK 자체의 구조와 역사는 <a href="08-oidc-jose.html">8장</a>, 그랜트 타입의 표준적 의미는 <a href="07-oauth2-history.html">7장</a>을 참고한다.
+</div>
+
+<!-- ============================================================ -->
+<h2 id="endpoints">back-channel 엔드포인트 한눈에 보기</h2>
+
+<table>
+  <tr><th>경로</th><th>메서드</th><th>클라이언트 인증</th><th>표준</th><th>성공 응답</th></tr>
+  <tr><td><code>/api/oidc/token</code></td><td>POST</td><td>필수</td><td><span class="chip rfc">RFC 6749 §3.2</span></td><td>200 JSON (토큰)</td></tr>
+  <tr><td><code>/api/oidc/userinfo</code></td><td>GET/POST</td><td>— (Bearer 토큰)</td><td><span class="chip rfc">OIDC Core §5.3</span></td><td>200 JSON (클레임)</td></tr>
+  <tr><td><code>/api/oidc/introspection</code></td><td>POST</td><td>필수</td><td><span class="chip rfc">RFC 7662</span></td><td>200 JSON (<code>active</code>…)</td></tr>
+  <tr><td><code>/api/oidc/revocation</code></td><td>POST</td><td>필수</td><td><span class="chip rfc">RFC 7009</span></td><td>200 빈 본문</td></tr>
+  <tr><td><code>/api/oidc/pushed-authorization-request</code></td><td>POST</td><td>필수</td><td><span class="chip rfc">RFC 9126</span></td><td>201 JSON (<code>request_uri</code>)</td></tr>
+  <tr><td><code>/jwks.json</code></td><td>GET</td><td>—</td><td><span class="chip rfc">RFC 7517</span></td><td>200 JWK Set</td></tr>
+</table>
+
+<p>
+  모든 back-channel 응답은 공통 규약을 지킨다. 성공 응답에는 <code>Cache-Control: no-store</code>와 <code>Pragma: no-cache</code>를 붙이고
+  (<span class="chip rfc">RFC 6749 §5.1</span>: 토큰이 담긴 응답은 캐시 금지), 실패는 RFC 6749 §5.2 형식의 JSON
+  <code>{"error": …, "error_description": …}</code>로 돌려준다. <code>/api/v1</code>의 JSON 규약(<code>detail</code> 필드)과 다른 이유는
+  이 엔드포인트의 소비자가 포털 JS가 아니라 <strong>표준 OAuth 클라이언트 라이브러리</strong>이기 때문이다.
+</p>
+
+<pre data-file="app/entrypoints/api/oidc/endpoints.py"><code class="language-python">def oauth2_error_response(exc: OAuth2Error, request=None, config=None) -&gt; JSONResponse:
+    headers = dict(_NO_STORE)
+    if exc.status_code == 401:
+        scheme = "Bearer" if exc.error == "invalid_token" else "Basic"
+        headers["WWW-Authenticate"] = f'{scheme} error="{exc.error}"'
+    response = JSONResponse(
+        status_code=exc.status_code,
+        content={"error": exc.error, "error_description": exc.description},
+        headers=headers,
+    )
+    if request is not None and config is not None:
+        _cors(request, response, config)
+    return response</code></pre>
+<p>
+  401에는 <code>WWW-Authenticate</code>가 붙는다. 클라이언트 인증 실패(<code>invalid_client</code>)는 <code>Basic</code> 스킴,
+  액세스 토큰 실패(<code>invalid_token</code>)는 <span class="chip rfc">RFC 6750 §3</span>에 따라 <code>Bearer</code> 스킴이다.
+  <code>_form()</code>은 <code>application/x-www-form-urlencoded</code>(또는 multipart)만 읽고 나머지 Content-Type은 빈 폼으로 취급한다.
+  RFC 6749가 토큰 요청을 폼 인코딩으로 정했기 때문이며, JSON 본문을 보낸 클라이언트는 "파라미터 누락" 에러를 받는다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="token-dispatch">토큰 엔드포인트의 디스패치</h2>
+
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def exchange(self, form: dict[str, str], authorization: str | None) -&gt; IssuedTokensSchema:
+    client = await self._clients.authenticate(form, authorization, TOKEN_PATH)
+    grant_type = form.get("grant_type", "")
+    if grant_type not in ("authorization_code", "refresh_token", "client_credentials"):
+        raise UnsupportedGrantTypeError
+    if grant_type not in client.grant_types:
+        raise UnauthorizedClientError
+    match grant_type:
+        case "authorization_code":
+            return await self._authorization_code(client, form)
+        case "refresh_token":
+            return await self._refresh(client, form)
+        case _:
+            return await self._client_credentials(client, form)</code></pre>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  R["POST /api/oidc/token"] --&gt; CA["ClientAuthenticator.authenticate"]
+  CA -- 실패 --&gt; E1["401 invalid_client"]
+  CA --&gt; G{"grant_type"}
+  G -- "알 수 없음" --&gt; E2["400 unsupported_grant_type"]
+  G -- "클라이언트에 미허용" --&gt; E3["400 unauthorized_client"]
+  G -- authorization_code --&gt; AC["_authorization_code"]
+  G -- refresh_token --&gt; RT["_refresh"]
+  G -- client_credentials --&gt; CC["_client_credentials"]
+  AC --&gt; I["_issue: access (+refresh) (+id_token)"]
+  RT --&gt; I
+  CC --&gt; I2["access만 발급"]
+</pre>
+<figcaption>클라이언트 인증이 언제나 먼저다. "누가 묻는가"를 확정하기 전에는 grant 내용에 관한 어떤 정보도 응답으로 흘리지 않는다.</figcaption>
+</figure>
+
+<p>
+  지원하는 그랜트는 세 가지뿐이다. 암시적 그랜트(implicit)와 리소스 소유자 비밀번호 그랜트(ROPC)는 없다.
+  둘 다 <span class="chip rfc">RFC 9700</span>(OAuth 2.0 Security BCP)이 사용하지 말라고 권고했고, OAuth 2.1 초안에서는 아예 제거되었다.
+  디스커버리의 <code>grant_types_supported</code>도 등록된 클라이언트들의 그랜트 합집합으로 계산된다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="client-auth">클라이언트 인증</h2>
+
+<p>
+  <span class="chip file">app/domain/oidc/services/client_auth.py</span>의 <code>ClientAuthenticator</code>는 토큰·인트로스펙션·리보케이션·PAR 네 엔드포인트가 공유한다.
+  모듈 docstring이 두 가지 원칙을 선언한다. <strong>클라이언트는 등록된 방식만 쓸 수 있고, 실패 사유는 응답에서 구분하지 않는다.</strong>
+</p>
+
+<figure>
+<svg viewBox="0 0 860 380" role="img" aria-label="클라이언트 인증 방식 판정">
+  <rect class="box-accent" x="330" y="10" width="200" height="44" rx="6"/>
+  <text class="t-b" x="350" y="38">요청에 무엇이 있나?</text>
+
+  <path class="ln" d="M380 54 L120 100" marker-end="url(#arrow)"/>
+  <path class="ln" d="M420 54 L330 100" marker-end="url(#arrow)"/>
+  <path class="ln" d="M460 54 L540 100" marker-end="url(#arrow)"/>
+  <path class="ln" d="M490 54 L750 100" marker-end="url(#arrow)"/>
+
+  <rect class="box-violet" x="10" y="100" width="210" height="84" rx="6"/>
+  <text class="t-b" x="22" y="124">client_assertion</text>
+  <text class="t-s" x="22" y="146">+ assertion_type=jwt-bearer</text>
+  <text class="t-s" x="22" y="166">→ private_key_jwt</text>
+
+  <rect class="box" x="230" y="100" width="200" height="84" rx="6"/>
+  <text class="t-b" x="242" y="124">Authorization: Basic</text>
+  <text class="t-s" x="242" y="146">base64(urlenc(id):urlenc(sec))</text>
+  <text class="t-s" x="242" y="166">→ client_secret_basic</text>
+
+  <rect class="box" x="440" y="100" width="200" height="84" rx="6"/>
+  <text class="t-b" x="452" y="124">form.client_secret</text>
+  <text class="t-s" x="452" y="146">본문에 id + secret</text>
+  <text class="t-s" x="452" y="166">→ client_secret_post</text>
+
+  <rect class="box-green" x="650" y="100" width="200" height="84" rx="6"/>
+  <text class="t-b" x="662" y="124">client_id만</text>
+  <text class="t-s" x="662" y="146">공개 클라이언트</text>
+  <text class="t-s" x="662" y="166">→ none</text>
+
+  <rect class="box-red" x="10" y="210" width="420" height="56" rx="6"/>
+  <text class="t-b" x="22" y="234">assertion + (Basic 또는 client_secret) 동시</text>
+  <text class="t-s" x="22" y="254">→ invalid_request "Use exactly one method"</text>
+
+  <rect class="box" x="10" y="290" width="840" height="78" rx="8"/>
+  <text class="t-b" x="24" y="316">공통: _registered(client_id, method)</text>
+  <text class="t-s" x="24" y="340">① 등록된 client인가  ② token_endpoint_auth_method == 사용한 방식인가  ③ (시크릿) verify_secret</text>
+  <text class="t-s" x="24" y="360">어느 단계에서 실패해도 같은 401 invalid_client — 사유는 서버 로그에만</text>
+</svg>
+<figcaption>등록된 방식과 다른 방식을 쓰면 시크릿이 맞아도 실패한다. 공개 클라이언트로 등록된 id를 기밀 클라이언트처럼 쓰거나, 그 반대로 쓰는 다운그레이드를 막는다.</figcaption>
+</figure>
+
+<h3 id="method-binding">방식 바인딩이 막는 공격</h3>
+<p>
+  "등록된 방식만 허용"은 사소해 보이지만 중요한 다운그레이드 방어다. 예를 들어 <code>private_key_jwt</code>로 등록된 서비스의 client_id를 공격자가 알고 있다고 하자.
+  만약 서버가 "어떤 방식이든 성공하면 통과"였다면, 공격자는 시크릿 없이 <code>none</code>(client_id만)으로 시도할 수 있다.
+  공개 클라이언트용 경로가 기밀 클라이언트의 강한 인증을 우회하는 통로가 되는 것이다. <code>_registered()</code>는 사용한 방식이
+  <code>client.token_endpoint_auth_method</code>와 다르면 무조건 실패시킨다.
+</p>
+<pre data-file="app/domain/oidc/services/client_auth.py"><code class="language-python">def _registered(self, client_id: str | None, method: str) -&gt; OIDCClientConfig:
+    client = self._registry.get(client_id)
+    if client is None:
+        logger.info("oidc: unknown client %r", client_id)
+        raise InvalidClientError
+    if client.token_endpoint_auth_method != method:
+        logger.info("oidc: client %r used %s, registered %s",
+                    client.client_id, method, client.token_endpoint_auth_method)
+        raise InvalidClientError
+    return client</code></pre>
+
+<h3 id="secrets">클라이언트 시크릿: 해시 저장과 Basic 인코딩</h3>
+<p>
+  설정의 <code>client_secret</code>은 평문 또는 <code>authelia-py crypto hash</code>로 만든 PHC 해시(<code>$argon2id$…</code>, <code>$pbkdf2-sha512$…</code>)다.
+  <code>verify_secret</code>은 <code>$</code>로 시작하면 사용자 비밀번호와 같은 해시 검증기(<a href="03-first-factor.html">3장</a>)로, 아니면 <code>hmac.compare_digest</code>로 비교한다.
+  해시를 권장하는 이유는 설정 파일(또는 그것을 담은 Git 저장소·SSM 백업)이 유출되어도 시크릿이 바로 쓰이지 않게 하기 위해서다.
+  알 수 없는 해시 형식은 <code>UnsupportedHashError</code>를 로그로 남기고 인증 실패로 처리한다 — 설정 오류가 "통과"로 떨어지지 않는다.
+</p>
+<pre data-file="app/domain/oidc/services/client_auth.py"><code class="language-python">@staticmethod
+def _basic_credentials(authorization: str) -&gt; tuple[str, str]:
+    try:
+        decoded = base64.b64decode(authorization[6:].strip(), validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError) as exc:
+        raise InvalidClientError from exc
+    raw_id, sep, raw_secret = decoded.partition(":")
+    if not sep:
+        raise InvalidClientError
+    # RFC 6749 §2.3.1: both parts are form-urlencoded before base64.
+    return unquote(raw_id), unquote(raw_secret)</code></pre>
+<div class="callout warn">
+  <span class="callout-title">자주 틀리는 표준 디테일: Basic의 URL 인코딩</span>
+  <span class="chip rfc">RFC 6749 §2.3.1</span>은 HTTP Basic에 넣기 전에 client_id와 secret을 각각 <code>application/x-www-form-urlencoded</code>로 인코딩하라고 정했다.
+  일반적인 HTTP Basic(<span class="chip rfc">RFC 7617</span>)과 다른 규칙이라 많은 구현이 놓친다. 시크릿에 <code>:</code>나 <code>%</code>가 들어 있을 때 차이가 드러난다.
+  이 구현은 <code>unquote</code>로 디코딩한다. 또한 Basic의 client_id와 폼의 client_id가 둘 다 있고 서로 다르면 거부한다.
+</div>
+
+<!-- ============================================================ -->
+<h2 id="private-key-jwt">private_key_jwt: 공유 시크릿 없는 클라이언트 인증</h2>
+
+<div class="callout history">
+  <span class="callout-title">역사 — 시크릿을 서버에 두지 않기</span>
+  <p>
+    <code>client_secret</code>은 대칭 비밀이다. 인가 서버도 같은 값을(혹은 검증 가능한 해시를) 가져야 하고, 클라이언트는 그 값을 매 요청에 실어 보낸다.
+    TLS 종단 프록시나 로그에 한 번이라도 찍히면 끝이다. 2015년 5월 발행된 <span class="chip rfc">RFC 7521</span>(Assertion Framework)과
+    <span class="chip rfc">RFC 7523</span>(JWT Profile)은 클라이언트가 <strong>자기 개인 키로 서명한 짧은 수명의 JWT</strong>를 제출해 인증하는 방법을 정의했다.
+    서버는 공개 키만 알면 되고, assertion은 매번 새로 만들어지며 수명이 짧으므로 유출되어도 피해가 제한된다.
+    OIDC Core §9는 이를 <code>private_key_jwt</code>라는 이름으로 채택했고, 금융권 프로파일(FAPI)은 이것이나 mTLS를 사실상 필수로 요구한다.
+  </p>
+</div>
+
+<figure>
+<svg viewBox="0 0 860 470" role="img" aria-label="private_key_jwt 검증 단계">
+  <rect class="box-violet" x="10" y="10" width="300" height="200" rx="8"/>
+  <text class="t-b" x="24" y="36">클라이언트가 만드는 assertion</text>
+  <text class="t-m" x="24" y="62">header  {"alg":"RS256","kid":"svc-1"}</text>
+  <text class="t-m" x="24" y="88">payload {</text>
+  <text class="t-m" x="24" y="108">  "iss": "my-service",</text>
+  <text class="t-m" x="24" y="128">  "sub": "my-service",</text>
+  <text class="t-m" x="24" y="148">  "aud": "{issuer}/api/oidc/token",</text>
+  <text class="t-m" x="24" y="168">  "exp": now+60, "jti": "uuid"</text>
+  <text class="t-m" x="24" y="188">}  + 개인 키 서명</text>
+
+  <path class="ln-accent" d="M310 110 H350" marker-end="url(#arrow-accent)"/>
+
+  <rect class="box" x="350" y="10" width="500" height="450" rx="8"/>
+  <text class="t-b" x="364" y="36">서버의 검증 순서 (_private_key_jwt)</text>
+  <rect class="box-accent" x="364" y="50" width="472" height="44" rx="6"/>
+  <text class="t" x="376" y="77">① 서명 검증 전 payload의 iss로 client_id 추정</text>
+  <rect class="box-accent" x="364" y="102" width="472" height="44" rx="6"/>
+  <text class="t" x="376" y="129">② 등록된 방식이 private_key_jwt인지 (_registered)</text>
+  <rect class="box-accent" x="364" y="154" width="472" height="44" rx="6"/>
+  <text class="t" x="376" y="181">③ 그 클라이언트의 public_keys·허용 alg로 서명 검증</text>
+  <rect class="box-accent" x="364" y="206" width="472" height="44" rx="6"/>
+  <text class="t" x="376" y="233">④ iss = sub = client_id, aud ∈ {issuer, …/token, …/현재}</text>
+  <rect class="box-accent" x="364" y="258" width="472" height="44" rx="6"/>
+  <text class="t" x="376" y="285">⑤ exp 필수 (leeway 30초), jti 필수</text>
+  <rect class="box-amber" x="364" y="310" width="472" height="44" rx="6"/>
+  <text class="t" x="376" y="337">⑥ exp − now ≤ 3600초 (수명 상한)</text>
+  <rect class="box-green" x="364" y="362" width="472" height="44" rx="6"/>
+  <text class="t" x="376" y="389">⑦ jti 1회성: kind=assertion 행 INSERT (UNIQUE)</text>
+  <text class="t-s" x="364" y="430">어느 단계든 실패 → 401 invalid_client (사유는 로그)</text>
+  <text class="t-s" x="364" y="450">재사용된 jti → warning 로그 "replayed an assertion"</text>
+</svg>
+<figcaption>①에서 서명 검증 전에 payload를 읽는 것은 "어느 키로 검증할지" 고르기 위해서일 뿐, 그 값을 신뢰하는 것이 아니다. ③ 이후에 iss/sub가 다시 검증된다.</figcaption>
+</figure>
+
+<pre data-file="app/domain/oidc/services/client_auth.py"><code class="language-python">async def _private_key_jwt(self, form, assertion, endpoint_path) -&gt; OIDCClientConfig:
+    """RFC 7523 §3: iss = sub = client_id, aud = this server, exp, single-use jti."""
+    client_id = _unverified_claims(assertion).get("iss")
+    # ...
+    client = self._registered(client_id, "private_key_jwt")
+    algorithms = (
+        [client.token_endpoint_auth_signing_alg]
+        if client.token_endpoint_auth_signing_alg
+        else sorted({k.algorithm for k in client.public_keys})
+    )
+    keys = self._registry.public_keys(client.client_id)
+    audiences = sorted({self._issuer, self._issuer + TOKEN_PATH, self._issuer + endpoint_path})
+    registry = jwt.JWTClaimsRegistry(
+        leeway=_ASSERTION_LEEWAY_SECONDS,
+        iss={"essential": True, "value": client.client_id},
+        sub={"essential": True, "value": client.client_id},
+        aud={"essential": True, "values": audiences},
+        exp={"essential": True},
+        jti={"essential": True},
+    )
+    try:
+        token = jwt.decode(assertion, keys, algorithms=algorithms)
+        registry.validate(token.claims)
+    except (JoseError, ValueError) as exc:
+        raise InvalidClientError from exc
+    # ... 수명 상한 검사 ...
+    fresh = await self._repo.create_token_once(
+        TokenRecordSchema(
+            signature=token_digest(f"assertion:{client_id}:{jti}", self._secret),
+            kind=TokenKind.CLIENT_ASSERTION,
+            grant_id=str(uuid.uuid4()),
+            client_id=client.client_id,
+            issued_at=now,
+            expires_at=expires_at,
+        )
+    )
+    if not fresh:
+        raise InvalidClientError
+    return client</code></pre>
+
+<h3 id="pkj-design">설계 포인트</h3>
+<ul>
+  <li><strong>알고리즘 화이트리스트</strong>: <code>algorithms</code>는 서버가 정한다. JWT 헤더의 <code>alg</code>를 믿고 검증기를 고르면 <code>alg: none</code>이나
+      RSA 공개 키를 HMAC 키로 쓰게 만드는 고전적 공격(8장)이 가능하다. 허용 알고리즘은 RS256·PS256·ES256(<code>ASSERTION_ALGORITHMS</code>), 클라이언트별로 하나로 고정할 수도 있다.</li>
+  <li><strong>audience 집합</strong>: <span class="chip rfc">RFC 7523 §3</span>은 aud가 인가 서버를 식별해야 한다고만 하고, OIDC Core는 토큰 엔드포인트 URL을 쓰라고 한다.
+      실제 라이브러리들은 둘 중 하나를 쓰므로 issuer, 토큰 엔드포인트, 현재 엔드포인트(인트로스펙션·리보케이션·PAR) URL을 모두 받아들인다. 그리고 이 issuer는
+      <a href="09-oidc-authorize.html#issuer">9장</a>에서 본 대로 Host 헤더가 아니라 설정에서 온다. 그렇지 않다면 공격자가 Host를 바꿔 "다른 서버용으로 만든 assertion"을 통과시킬 수 있다.</li>
+  <li><strong>jti 1회성은 DB 유니크 제약으로</strong>: <code>create_token_once</code>는 INSERT를 시도하고 <code>IntegrityError</code>면 False를 돌려준다.
+      "조회 후 삽입"은 두 요청이 동시에 오면 둘 다 통과하는 TOCTOU 경쟁이 있지만, UNIQUE 제약은 DB가 원자적으로 하나만 성공시킨다.
+      digest 입력에 <code>client_id</code>를 넣어 다른 클라이언트의 jti와 충돌하지 않게 한다.</li>
+  <li><strong>수명 상한 1시간</strong>: jti 레코드는 assertion의 <code>exp</code>까지 보관하고, 그 뒤 정리 워커가 지운다. 클라이언트가 <code>exp</code>를 10년 뒤로 잡으면
+      그 jti를 10년간 기억해야 하므로, 1시간을 넘는 assertion은 거부한다. 재생 방지 저장소의 크기를 한정하는 장치다.</li>
+  <li><strong>기동 시 키 파싱</strong>: <code>ClientRegistry</code>가 생성될 때 모든 클라이언트의 공개 키를 파싱하고, 개인 키가 들어 있으면 오류로 거부한다(<code>client_key_set</code>). 실수로 개인 키를 설정에 붙여 넣는 사고를 막는다.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="code-exchange">인가 코드 교환</h2>
+
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def _authorization_code(self, client, form) -&gt; IssuedTokensSchema:
+    code = form.get("code")
+    if not code:
+        raise InvalidRequestError("Missing code.")
+    now = utcnow()
+    signature = self._digest(code)
+    record = await self._repo.get_token(signature)
+    if record is None or record.kind is not TokenKind.CODE:
+        raise InvalidGrantError
+    if record.client_id != client.client_id:
+        raise InvalidGrantError("The code was issued to another client.")
+    if record.used_at is not None or record.revoked_at is not None:
+        # RFC 6749 §4.1.2: a replayed code revokes everything issued from it.
+        revoked = await self._repo.revoke_grant(record.grant_id, now)
+        logger.warning("oidc: authorization code reuse for client %s; revoked %d token(s)", ...)
+        raise InvalidGrantError("The authorization code has already been used.")
+    if record.expires_at &lt;= now:
+        raise InvalidGrantError("The authorization code has expired.")
+    if form.get("redirect_uri", "") != record.extra.get("redirect_uri"):
+        raise InvalidGrantError("redirect_uri does not match the authorization request.")
+    challenge = record.extra.get("code_challenge")
+    if challenge:
+        method = record.extra.get("code_challenge_method") or "plain"
+        if not _verify_pkce(form.get("code_verifier"), challenge, method):
+            raise InvalidGrantError("PKCE verification failed.")
+    elif form.get("code_verifier"):
+        raise InvalidGrantError("code_verifier sent without a code_challenge.")
+    if not await self._repo.mark_used(signature, now):
+        await self._repo.revoke_grant(record.grant_id, now)
+        raise InvalidGrantError("The authorization code has already been used.")
+    user = await self._users.get_details(record.username)
+    if user is None:
+        raise InvalidGrantError("The user no longer exists.")
+    return await self._issue(client, record, record.scopes, user, now)</code></pre>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant C as RP 서버
+  participant T as TokenService
+  participant DB as oauth2_tokens
+  C-&gt;&gt;T: grant_type=authorization_code, code, redirect_uri, code_verifier (+클라이언트 인증)
+  T-&gt;&gt;DB: SELECT WHERE signature = HMAC(code)
+  alt 없음 또는 kind가 code 아님
+    T--&gt;&gt;C: 400 invalid_grant
+  else 다른 클라이언트의 코드
+    T--&gt;&gt;C: 400 invalid_grant
+  else 이미 사용됨 (재사용)
+    T-&gt;&gt;DB: UPDATE revoked_at WHERE grant_id = 이 코드의 grant
+    T--&gt;&gt;C: 400 invalid_grant (발급된 access, refresh 모두 무효)
+  else 정상
+    T-&gt;&gt;T: 만료, redirect_uri 일치, PKCE 검증
+    T-&gt;&gt;DB: UPDATE used_at WHERE used_at IS NULL (원자적 소모)
+    T-&gt;&gt;T: 사용자 존재 재확인 (UserService)
+    T-&gt;&gt;DB: INSERT access (+ refresh), 같은 grant_id
+    T--&gt;&gt;C: 200 access_token, id_token, refresh_token
+  end
+</pre>
+<figcaption>재사용 탐지는 두 곳에서 일어난다. 이미 <code>used_at</code>이 찍힌 코드(순차 재사용), 그리고 검증을 동시에 통과했지만 <code>mark_used</code>에서 진 요청(동시 재사용).</figcaption>
+</figure>
+
+<h3 id="code-reuse">코드 재사용은 왜 "이미 발급된 토큰까지" 폐기하는가</h3>
+<p>
+  <span class="chip rfc">RFC 6749 §4.1.2</span>: "인가 코드가 두 번 이상 사용되면 인가 서버는 요청을 거부해야 하며(MUST),
+  가능하면(SHOULD) 그 코드로 이전에 발급된 모든 토큰을 폐기해야 한다." 이유는 이렇다. 코드가 두 번 제출되었다는 것은 둘 중 하나가 공격자라는 뜻이다.
+  서버는 누가 정당한지 모른다. 공격자가 먼저 교환에 성공했을 수도 있다. 그러니 그 코드에서 파생된 모든 토큰을 무효화하는 것이 유일하게 안전한 선택이다.
+  정상 사용자는 다시 로그인하면 그만이지만, 공격자는 손에 넣은 토큰을 잃는다(<code>test_code_reuse_revokes_grant</code>).
+</p>
+
+<h3 id="code-checks">나머지 검증의 의미</h3>
+<ul>
+  <li><strong>클라이언트 바인딩</strong>: 코드는 발급받은 클라이언트만 교환할 수 있다. 다른 클라이언트의 코드를 자기 자격 증명으로 교환하는 공격을 막는다.</li>
+  <li><strong>redirect_uri 일치</strong>: <span class="chip rfc">RFC 6749 §4.1.3</span>. authorize 때 쓴 redirect_uri를 토큰 요청에도 똑같이 보내야 한다.
+      authorize에서 생략했다면 빈 문자열이 아니라 저장된 실제 값(단일 등록 URI)과 비교되므로 토큰 요청에는 명시해야 한다(<code>test_redirect_uri_must_match_on_exchange</code>).</li>
+  <li><strong>PKCE 다운그레이드 방지</strong>: challenge 없이 발급된 코드에 verifier를 보내면 오히려 거부한다. 일부 구현은 이를 무시하는데, 그러면
+      "PKCE를 썼다고 믿는 클라이언트"가 실제로는 보호받지 못하는 상황(authorize 요청에서 challenge가 제거된 경우)을 발견할 수 없다. <span class="chip rfc">RFC 9700</span>도 PKCE 다운그레이드 방어로 이 검사를 권고한다.</li>
+  <li><strong>사용자 존재 재확인</strong>: 코드 수명(기본 1분) 사이에 계정이 삭제되었을 수 있다. 토큰은 사용자 정보를 기반으로 발급되므로 최신 상태를 다시 읽는다.</li>
+</ul>
+
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">def _verify_pkce(verifier: str | None, challenge: str, method: str) -&gt; bool:
+    if not verifier:
+        return False
+    if method == "S256":
+        computed = b64url(hashlib.sha256(verifier.encode()).digest())
+        return constant_time_equals(computed, challenge)
+    return constant_time_equals(verifier, challenge)</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="token-model">토큰 저장 모델: 하나의 테이블, 다섯 가지 kind</h2>
+
+<p>
+  이 구현의 가장 특징적인 설계는 <strong>모든 bearer 비밀을 한 테이블</strong> <code>oauth2_tokens</code>에 담는 것이다.
+  <code>TokenKind</code>는 다섯 가지다.
+</p>
+<table>
+  <tr><th>kind</th><th>원문 형식</th><th>수명(기본)</th><th>생성</th><th>소모·폐기</th></tr>
+  <tr><td><code>code</code></td><td><code>authelia_ac_…</code></td><td>1분</td><td>authorize</td><td>교환 시 <code>used_at</code></td></tr>
+  <tr><td><code>access</code></td><td><code>authelia_at_…</code></td><td>1시간</td><td>token</td><td>revocation / grant 폐기</td></tr>
+  <tr><td><code>refresh</code></td><td><code>authelia_rt_…</code></td><td>90분</td><td>token (offline_access)</td><td>회전 시 <code>used_at</code></td></tr>
+  <tr><td><code>par</code></td><td><code>urn:ietf:params:oauth:request_uri:…</code></td><td>5분</td><td>PAR</td><td>코드 발급 시 <code>used_at</code></td></tr>
+  <tr><td><code>assertion</code></td><td>(jti, 원문 없음)</td><td>assertion의 exp</td><td>private_key_jwt</td><td>없음(존재 자체가 "사용됨")</td></tr>
+</table>
+<p>
+  하나의 테이블로 모은 덕분에 "digest로 조회", "원자적 소모(<code>mark_used</code>)", "grant 단위 폐기(<code>revoke_grant</code>)",
+  "만료 정리(<code>purge_expired</code>)"가 kind와 무관하게 같은 코드로 동작한다. 레코드를 읽은 쪽은 반드시 <code>kind</code>를 확인한다.
+  예컨대 리프레시 토큰을 userinfo의 Bearer로 내밀면 digest는 찾아지지만 <code>kind is not ACCESS</code>라서 거부된다. 이 검사가 없으면 토큰 종류 혼동 공격이 생긴다.
+</p>
+
+<figure>
+<svg viewBox="0 0 860 330" role="img" aria-label="grant_id로 묶인 토큰 패밀리">
+  <text class="t-b" x="20" y="28">grant_id = 7f3c… (한 번의 사용자 인가에서 파생된 모든 토큰)</text>
+  <rect class="zone" x="10" y="40" width="840" height="200" rx="10"/>
+  <rect class="box-accent" x="30" y="100" width="150" height="56" rx="6"/>
+  <text class="t-b" x="42" y="124">code</text>
+  <text class="t-s" x="42" y="144">used_at ✓</text>
+  <path class="ln" d="M180 128 H230" marker-end="url(#arrow)"/>
+  <rect class="box-green" x="230" y="60" width="150" height="56" rx="6"/>
+  <text class="t-b" x="242" y="84">access #1</text>
+  <text class="t-s" x="242" y="104">1시간</text>
+  <rect class="box-violet" x="230" y="140" width="150" height="56" rx="6"/>
+  <text class="t-b" x="242" y="164">refresh #1</text>
+  <text class="t-s" x="242" y="184">used_at ✓ (회전)</text>
+  <path class="ln" d="M380 168 H430" marker-end="url(#arrow)"/>
+  <rect class="box-green" x="430" y="60" width="150" height="56" rx="6"/>
+  <text class="t-b" x="442" y="84">access #2</text>
+  <rect class="box-violet" x="430" y="140" width="150" height="56" rx="6"/>
+  <text class="t-b" x="442" y="164">refresh #2</text>
+  <text class="t-s" x="442" y="184">used_at ✓</text>
+  <path class="ln" d="M580 168 H630" marker-end="url(#arrow)"/>
+  <rect class="box-green" x="630" y="60" width="150" height="56" rx="6"/>
+  <text class="t-b" x="642" y="84">access #3</text>
+  <rect class="box-violet" x="630" y="140" width="150" height="56" rx="6"/>
+  <text class="t-b" x="642" y="164">refresh #3</text>
+  <text class="t-s" x="642" y="184">현재 유효</text>
+
+  <rect class="box-red" x="10" y="256" width="840" height="64" rx="8"/>
+  <text class="t-b" x="24" y="282">revoke_grant(grant_id): UPDATE oauth2_tokens SET revoked_at=now WHERE grant_id=? AND revoked_at IS NULL</text>
+  <text class="t-s" x="24" y="306">코드 재사용 · 리프레시 재사용 · 리프레시 토큰 리보케이션 · 사용자 삭제 시 → 패밀리 전체가 한 번에 무효</text>
+</svg>
+<figcaption>access·refresh 레코드는 원래 코드의 <code>grant_id</code>를 그대로 물려받는다. 인덱스가 걸린 컬럼 하나로 "이 인가에서 나온 모든 것"을 지울 수 있다.</figcaption>
+</figure>
+
+<h3 id="opaque">액세스 토큰은 왜 JWT가 아닌가</h3>
+<p>
+  많은 OIDC 프로바이더가 액세스 토큰을 JWT로 발급한다(<span class="chip rfc">RFC 9068</span>, JWT Profile for Access Tokens, 2021). 리소스 서버가
+  인가 서버에 묻지 않고 서명만 검증해 토큰을 받아들일 수 있어 확장성이 좋기 때문이다. authelia-py는 반대로 <strong>불투명(opaque) 토큰</strong>을 택했다:
+  <code>authelia_at_</code> + 32바이트 난수이고, 의미는 전부 DB 레코드에 있다.
+</p>
+<div class="compare">
+  <div class="bad">
+    <h4>JWT 액세스 토큰</h4>
+    <ul>
+      <li>+ 리소스 서버가 오프라인 검증</li>
+      <li>− 폐기가 즉시 반영되지 않음 (exp까지 유효)</li>
+      <li>− 토큰 안의 클레임(그룹 등)이 발급 시점에 고정</li>
+      <li>− 토큰이 크고, 내용이 누구에게나 보임</li>
+    </ul>
+  </div>
+  <div class="good">
+    <h4>불투명 토큰 (이 구현)</h4>
+    <ul>
+      <li>+ revocation·grant 폐기가 즉시 반영</li>
+      <li>+ 사용자 정보는 조회 시점의 최신 값</li>
+      <li>+ 짧고, 원문은 DB에도 없음(digest만)</li>
+      <li>− 검증마다 DB 조회 (introspection / userinfo / forward-auth)</li>
+    </ul>
+  </div>
+</div>
+<p>
+  이 선택은 프로젝트의 성격과 맞닿아 있다. authelia-py의 액세스 토큰을 소비하는 주체는 대부분 <strong>authelia-py 자신</strong>(userinfo, 그리고 forward-auth의 Bearer 전략)이다.
+  같은 DB를 보는 프로세스가 검증하므로 오프라인 검증의 이점이 작고, 즉시 폐기의 이점은 크다. 외부 리소스 서버는 인트로스펙션으로 상태를 물으면 된다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="issue">발급물: 액세스 · 리프레시 · ID 토큰</h2>
+
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def _issue(self, client, source, scopes, user, now) -&gt; IssuedTokensSchema:
+    lifespans = self._config.lifespans
+    access = ACCESS_PREFIX + random_token(32)
+    common = {
+        "grant_id": source.grant_id,
+        "client_id": client.client_id,
+        "username": source.username,
+        "subject": source.subject,
+        "audience": source.audience,
+        "issued_at": now,
+    }
+    await self._repo.create_token(TokenRecordSchema(
+        signature=self._digest(access), kind=TokenKind.ACCESS, scopes=scopes,
+        extra={"auth_time": source.extra.get("auth_time"), "amr": source.extra.get("amr")},
+        expires_at=now + lifespans.access_token, **common))
+    refresh = None
+    if "offline_access" in source.scopes and "refresh_token" in client.grant_types:
+        refresh = REFRESH_PREFIX + random_token(32)
+        await self._repo.create_token(TokenRecordSchema(
+            signature=self._digest(refresh), kind=TokenKind.REFRESH,
+            # Refresh tokens keep the full original grant (narrowing is per call).
+            scopes=source.scopes,
+            extra={k: v for k, v in source.extra.items() if k != "nonce"},
+            expires_at=now + lifespans.refresh_token, **common))
+    id_token = None
+    if "openid" in scopes:
+        id_token = self._id_token(client, source, scopes, user, access, now)
+    return IssuedTokensSchema(access_token=access, expires_in=int(lifespans.access_token.total_seconds()),
+                              scope=" ".join(scopes), refresh_token=refresh, id_token=id_token)</code></pre>
+
+<ul>
+  <li><strong>리프레시 토큰은 두 조건이 모두 필요</strong>: 사용자가 <code>offline_access</code> 스코프에 동의했고(<span class="chip rfc">OIDC Core §11</span>), 클라이언트가 <code>refresh_token</code> 그랜트를 허용받았을 때. 하나라도 없으면 발급하지 않는다(<code>test_no_refresh_without_offline_access</code>).</li>
+  <li><strong>ID 토큰은 <code>openid</code> 스코프가 있을 때만</strong>: 없으면 순수 OAuth 2.0 응답이다.</li>
+  <li><strong>액세스 토큰에 <code>auth_time</code>·<code>amr</code>을 복사</strong>: forward-auth의 Bearer 전략이 "이 토큰의 로그인에 2FA가 포함됐는가"(<code>"mfa" in amr</code>)로 인증 수준을 판단하기 때문이다(<a href="06-forward-auth.html">6장</a>).</li>
+</ul>
+
+<h3 id="id-token">ID 토큰의 구성</h3>
+<figure>
+<svg viewBox="0 0 860 400" role="img" aria-label="ID 토큰 구조">
+  <rect class="box-red" x="10" y="10" width="270" height="110" rx="8"/>
+  <text class="t-b" x="24" y="36">Header</text>
+  <text class="t-m" x="24" y="62">alg: RS256</text>
+  <text class="t-m" x="24" y="84">kid: (서명 키 id)</text>
+  <text class="t-m" x="24" y="106">typ: JWT</text>
+
+  <rect class="box-violet" x="295" y="10" width="555" height="380" rx="8"/>
+  <text class="t-b" x="309" y="36">Payload</text>
+  <text class="t-m" x="309" y="62">iss        issuer (설정의 authelia_url)</text>
+  <text class="t-m" x="309" y="84">sub        불투명 UUID (user_opaque_identifiers)</text>
+  <text class="t-m" x="309" y="106">aud        [client_id, …요청 audience]</text>
+  <text class="t-m" x="309" y="128">azp        client_id</text>
+  <text class="t-m" x="309" y="150">iat / exp  now / now + lifespans.id_token</text>
+  <text class="t-m" x="309" y="172">jti        uuid4</text>
+  <text class="t-m" x="309" y="194">at_hash    b64url(SHA256(access_token)[:16])</text>
+  <text class="t-m" x="309" y="216">auth_time  로그인 시각 (2FA 시각 우선)</text>
+  <text class="t-m" x="309" y="238">amr        ["pwd","otp","mfa", …]</text>
+  <text class="t-m" x="309" y="260">nonce      authorize의 nonce (최초 발급만)</text>
+  <line class="ln dash" x1="309" y1="276" x2="836" y2="276"/>
+  <text class="t-s" x="309" y="298">+ ClaimsResolver.id_token_claims(scopes)</text>
+  <text class="t-m" x="309" y="322">profile → name, preferred_username</text>
+  <text class="t-m" x="309" y="344">email   → email, email_verified, alt_emails</text>
+  <text class="t-m" x="309" y="366">groups  → groups  (+ 정책이 허용한 커스텀 클레임)</text>
+
+  <rect class="box-green" x="10" y="140" width="270" height="110" rx="8"/>
+  <text class="t-b" x="24" y="166">Signature</text>
+  <text class="t-s" x="24" y="190">KeyManager.signing_key("RS256")</text>
+  <text class="t-s" x="24" y="212">RP는 /jwks.json의 kid로</text>
+  <text class="t-s" x="24" y="234">공개 키를 찾아 검증</text>
+</svg>
+<figcaption>예약 클레임(iss, sub, aud, nonce, at_hash …)은 설정 검증 단계에서 커스텀 클레임 이름으로 쓸 수 없도록 막혀 있다(<code>RESERVED_CLAIMS</code>).</figcaption>
+</figure>
+<ul>
+  <li><strong><code>at_hash</code></strong>: <span class="chip rfc">OIDC Core §3.1.3.6</span>. ID 토큰과 함께 받은 액세스 토큰이 바꿔치기되지 않았음을 RP가 확인하게 한다. 서명 알고리즘의 해시(RS256 → SHA-256) 왼쪽 절반을 base64url로 인코딩한다.</li>
+  <li><strong><code>azp</code></strong>(authorized party): <code>aud</code>에 클라이언트 외의 값(요청 audience)이 들어갈 수 있으므로 "이 토큰을 받은 당사자"를 명시한다.</li>
+  <li><strong><code>auth_time</code></strong>: <code>max_age</code>를 요청한 RP는 이 값을 검사해야 한다. 세션의 <code>auth_time</code>은 2FA 시각이 있으면 그것, 없으면 1FA 시각이다.</li>
+  <li><strong><code>nonce</code></strong>: authorize 요청의 nonce를 그대로 돌려준다. RP는 자기 세션에 저장한 nonce와 비교해 ID 토큰 재전송(replay)을 막는다. 리프레시로 재발급하는 ID 토큰에는 넣지 않는다.</li>
+  <li><strong>서명</strong>: <code>joserfc</code>로 서명하고, 헤더의 <code>kid</code>는 키 매니저가 정한 값(설정의 <code>key_id</code> 또는 <span class="chip rfc">RFC 7638</span> 썸프린트)이다.</li>
+</ul>
+
+<h3 id="claims">클레임 정책</h3>
+<p>
+  <span class="chip file">app/domain/oidc/services/claims.py</span>의 <code>ClaimsResolver</code>는 "어떤 스코프가 어떤 클레임을, 어디(ID 토큰 / userinfo)에" 내보낼지 결정한다.
+  표준 스코프(profile/email/groups)는 두 곳 모두에 표준 클레임을 싣는다. 설정으로 정의한 커스텀 스코프(<code>identity_providers.oidc.scopes</code>)의 클레임은
+  기본적으로 userinfo에만 나가고, 클라이언트의 <code>claims_policy.id_token</code>에 나열된 것만 ID 토큰에도 들어간다.
+  ID 토큰은 여러 곳(브라우저, 로그)에 복사되기 쉬우므로 최소 공개를 기본으로 한 것이다. 값은 사용자 속성(파일 백엔드의 추가 속성, LDAP 속성)에서 오고,
+  <code>custom_claims</code>로 "클레임 이름 → 속성 이름" 매핑을 바꿀 수 있다. 빈 값은 생략한다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="refresh">리프레시 토큰: 회전과 재사용 탐지</h2>
+
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def _refresh(self, client, form) -&gt; IssuedTokensSchema:
+    # ...
+    record = await self._repo.get_token(signature)
+    if record is None or record.kind is not TokenKind.REFRESH:
+        raise InvalidGrantError
+    if record.client_id != client.client_id:
+        raise InvalidGrantError("The refresh token was issued to another client.")
+    if record.used_at is not None or record.revoked_at is not None:
+        # Rotation: an old refresh token presented again means it leaked.
+        await self._repo.revoke_grant(record.grant_id, now)
+        logger.warning("oidc: refresh token reuse for client %s", client.client_id)
+        raise InvalidGrantError("The refresh token has been used or revoked.")
+    if record.expires_at &lt;= now:
+        raise InvalidGrantError("The refresh token has expired.")
+    requested = form.get("scope", "").split()
+    if any(s not in record.scopes for s in requested):
+        raise InvalidScopeError("Cannot widen the scope on refresh.")
+    if not await self._repo.mark_used(signature, now):
+        await self._repo.revoke_grant(record.grant_id, now)
+        raise InvalidGrantError("The refresh token has been used or revoked.")
+    user = await self._users.get_details(record.username)
+    if user is None:
+        await self._repo.revoke_grant(record.grant_id, now)
+        raise InvalidGrantError("The user no longer exists.")
+    extra = {**record.extra, "nonce": None}
+    source = record.model_copy(update={"extra": extra})
+    return await self._issue(client, source, requested or record.scopes, user, now)</code></pre>
+
+<div class="callout history">
+  <span class="callout-title">배경 — 회전(rotation)은 왜 필요해졌나</span>
+  RFC 6749(2012)의 리프레시 토큰은 기밀 클라이언트가 서버에 안전하게 보관한다는 가정이었다. 그런데 SPA와 모바일 앱처럼 저장소를 신뢰할 수 없는
+  공개 클라이언트가 리프레시 토큰을 쓰기 시작하자, 유출된 리프레시 토큰은 수명 내내 새 액세스 토큰을 찍어내는 장기 자격 증명이 되었다.
+  해법은 "쓸 때마다 새 것으로 바꾸고, 옛 것이 다시 나타나면 유출로 간주한다"는 회전이었다. <span class="chip rfc">RFC 9700</span>의 리프레시 토큰 보호 절은
+  공개 클라이언트의 리프레시 토큰에 대해 송신자 제약(sender-constraining) 또는 회전을 요구한다.
+</div>
+
+<figure>
+<svg viewBox="0 0 860 300" role="img" aria-label="리프레시 토큰 재사용 탐지 시나리오">
+  <line class="ln" x1="40" y1="60" x2="820" y2="60"/>
+  <text class="t-s" x="40" y="40">시간 →</text>
+
+  <circle cx="100" cy="60" r="8" class="box-violet"/>
+  <text class="t-s" x="60" y="90">RT1 발급</text>
+
+  <circle cx="260" cy="60" r="8" class="box-red"/>
+  <text class="t-s" x="200" y="90">공격자가 RT1 탈취</text>
+
+  <circle cx="420" cy="60" r="8" class="box-green"/>
+  <text class="t-s" x="360" y="90">정상 앱: RT1 → RT2</text>
+  <text class="t-s" x="360" y="110">RT1.used_at 기록</text>
+
+  <circle cx="620" cy="60" r="8" class="box-red"/>
+  <text class="t-s" x="560" y="90">공격자: RT1 제시</text>
+  <text class="t-s" x="560" y="110">used_at ≠ NULL → 재사용!</text>
+
+  <rect class="box-red" x="40" y="140" width="780" height="60" rx="8"/>
+  <text class="t-b" x="56" y="166">revoke_grant → RT2, 그리고 RT2로 받은 액세스 토큰까지 모두 무효</text>
+  <text class="t-s" x="56" y="188">공격자는 아무것도 얻지 못하고, 정상 앱은 다음 갱신에서 invalid_grant → 사용자 재로그인</text>
+
+  <rect class="box-amber" x="40" y="216" width="780" height="70" rx="8"/>
+  <text class="t-b" x="56" y="242">순서가 반대여도 같다</text>
+  <text class="t-s" x="56" y="264">공격자가 먼저 RT1 → RT2'를 받으면, 나중에 정상 앱의 RT1 제시가 재사용으로 탐지되어</text>
+  <text class="t-s" x="56" y="282">공격자의 RT2'가 포함된 grant 전체가 폐기된다. 누가 먼저든 탈취한 토큰의 수명은 "다음 정상 갱신까지"다.</text>
+</svg>
+<figcaption><code>test_refresh_rotation_and_reuse_detection</code>이 이 시나리오를 그대로 검증한다.</figcaption>
+</figure>
+
+<h3 id="refresh-details">세부 규칙</h3>
+<ul>
+  <li><strong>스코프 축소만 허용</strong>: <span class="chip rfc">RFC 6749 §6</span>. 요청 <code>scope</code>는 원래 grant의 부분집합이어야 하며 넓힐 수 없다(<code>test_refresh_cannot_widen_scope</code>).
+      축소는 <em>이번 호출의 액세스 토큰에만</em> 적용되고, 새 리프레시 토큰은 원래의 전체 범위(<code>source.scopes</code>)를 유지한다. 그래야 다음 갱신에서 다른 부분집합을 요청할 수 있다.</li>
+  <li><strong>수명은 슬라이딩</strong>: 새 리프레시 토큰의 만료는 <code>now + lifespans.refresh_token</code>(기본 90분)이다. 꾸준히 갱신하는 클라이언트는 계속 유지되고, 90분 이상 쉬면 재로그인이다.
+      절대 상한(최초 인가로부터 N일)은 따로 두지 않는다.</li>
+  <li><strong>사용자 삭제 시 grant 폐기</strong>: 리프레시 시점에 사용자가 없으면 단순 거부가 아니라 grant 전체를 폐기한다. 이미 발급된 액세스 토큰도 즉시 무효가 된다.</li>
+  <li><strong>ID 토큰 재발급</strong>: <code>openid</code>가 범위에 있으면 새 ID 토큰을 주되 <code>nonce</code>는 빼고, <code>auth_time</code>·<code>amr</code>은 원래 인증의 값을 유지한다. 리프레시는 재인증이 아니기 때문이다.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="client-credentials">client_credentials: 사용자 없는 토큰</h2>
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def _client_credentials(self, client, form) -&gt; IssuedTokensSchema:
+    if client.public:
+        raise UnauthorizedClientError
+    scopes = form.get("scope", "").split()
+    user_scopes = self._claims.user_scopes()
+    if any(s in user_scopes or s not in client.scopes for s in scopes):
+        raise InvalidScopeError
+    audience = form.get("audience", "").split()
+    if any(a not in client.audience for a in audience):
+        raise InvalidRequestError("Requested audience is not allowed for this client.")
+    # ... access 토큰 1개, subject=client_id, extra={"client_credentials": True}</code></pre>
+<p>
+  서비스 간 호출(머신 투 머신)을 위한 그랜트다(<span class="chip rfc">RFC 6749 §4.4</span>). 사용자가 없으므로 세 가지 제약이 따른다.
+</p>
+<ul>
+  <li><strong>기밀 클라이언트만</strong>: 공개 클라이언트가 이 그랜트를 쓰면 누구나 client_id만으로 토큰을 받을 수 있다. 설정 검증과 런타임 양쪽에서 막는다.</li>
+  <li><strong>사용자 스코프 금지</strong>: <code>openid</code>, <code>profile</code>, <code>email</code>, <code>groups</code>, <code>offline_access</code>, 커스텀 사용자 스코프는 요청할 수 없다(<code>test_client_credentials_scope_rules</code>).
+      사용자 정보가 없는 토큰에 사용자 정보 스코프가 붙으면 소비자가 혼란에 빠진다. 따라서 ID 토큰도, 리프레시 토큰도 없다.</li>
+  <li><strong>subject = client_id</strong>: forward-auth Bearer 전략은 이런 토큰을 <code>oauth2:client:&lt;id&gt;</code> 주체로 평가해, 접근 규칙의 <code>subject</code>로 서비스 계정을 지정할 수 있게 한다.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="userinfo">userinfo</h2>
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def userinfo(self, access_token: str | None) -&gt; dict[str, Any]:
+    if not access_token:
+        raise InvalidTokenError("Missing access token.")
+    record = await self._repo.get_token(self._digest(access_token))
+    now = utcnow()
+    if record is None or record.kind is not TokenKind.ACCESS or not record.active(now):
+        raise InvalidTokenError
+    if not record.username or "openid" not in record.scopes:
+        raise InvalidTokenError("The access token was not issued for userinfo.")
+    user = await self._users.get_details(record.username)
+    if user is None:
+        raise InvalidTokenError("The user no longer exists.")
+    client = self._registry.get(record.client_id)
+    return {"sub": record.subject, **self._claims.userinfo_claims(client, record.scopes, user)}</code></pre>
+<ul>
+  <li><strong>토큰 전달 방식</strong>: <code>Authorization: Bearer</code> 헤더(권장) 또는 POST 폼의 <code>access_token</code>(<span class="chip rfc">RFC 6750 §2.2</span>). 쿼리 문자열 방식(§2.3)은 로그 노출 때문에 받지 않는다.</li>
+  <li><strong>openid 스코프 필수</strong>: userinfo는 OIDC 엔드포인트이므로, 순수 OAuth 토큰이나 client_credentials 토큰(<code>username</code> 없음)은 거부한다.</li>
+  <li><strong>항상 최신 정보</strong>: 클레임은 토큰 발급 시점이 아니라 <strong>지금</strong> 사용자 백엔드에서 읽는다. 그룹이 바뀌면 다음 userinfo 호출에 즉시 반영된다. 불투명 토큰 설계의 이점이다.</li>
+  <li><strong>CORS</strong>: SPA가 브라우저에서 직접 호출할 수 있도록 <code>cors_allowed_origins</code>에 등록된 Origin에만 CORS 헤더를 붙인다. 토큰·디스커버리·JWKS도 같다. 포털의 <code>/api/v1</code>에는 CORS를 열지 않는 것과 대조적인데, OIDC 엔드포인트는 쿠키가 아니라 명시적 토큰으로 인증하므로 CSRF 위험이 없다.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="introspection">Introspection과 Revocation</h2>
+
+<h3 id="introspect">Introspection (RFC 7662)</h3>
+<p>
+  <span class="chip rfc">RFC 7662</span>(2015년 10월)는 리소스 서버가 불투명 토큰을 받았을 때 "이 토큰이 지금 유효한가, 누구의 무엇인가"를 인가 서버에 묻는 표준이다.
+  불투명 토큰을 쓰는 이 구현에서 외부 리소스 서버를 위한 사실상 유일한 검증 수단이다.
+</p>
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def introspect(self, form, authorization) -&gt; IntrospectionSchema:
+    caller = await self._clients.authenticate(form, authorization, INTROSPECTION_PATH)
+    # ...
+    if (
+        record is None
+        or record.kind not in (TokenKind.ACCESS, TokenKind.REFRESH)
+        or not record.active(now)
+        or (caller.client_id != record.client_id and caller.client_id not in record.audience)
+    ):
+        return IntrospectionSchema(active=False)
+    return IntrospectionSchema(
+        active=True, scope=" ".join(record.scopes), client_id=record.client_id,
+        sub=record.subject or None, username=record.username or None,
+        exp=epoch(record.expires_at), iat=epoch(record.issued_at),
+        aud=record.audience or None,
+        token_type="Bearer" if record.kind is TokenKind.ACCESS else "refresh_token",
+    )</code></pre>
+<ul>
+  <li><strong>호출자 인증 필수</strong>: RFC 7662 §2.1은 인트로스펙션 엔드포인트를 보호하라고 요구한다. 보호하지 않으면 토큰 스캐닝(유효한 토큰 찾기) 오라클이 된다.</li>
+  <li><strong>누가 물을 수 있나</strong>: 토큰을 발급받은 클라이언트 자신, 또는 토큰의 <code>audience</code>에 이름이 있는 클라이언트(리소스 서버). 그 외에는 토큰이 유효해도 <code>active: false</code>다.
+      RFC 7662 §4는 권한 없는 호출자에게 토큰 정보를 노출하지 않을 것을 권고한다.</li>
+  <li><strong>실패를 구분하지 않는다</strong>: 존재하지 않음·만료·폐기·권한 없음이 모두 <code>{"active": false}</code> 하나다.</li>
+  <li><strong>디스커버리 광고</strong>: <code>introspection_endpoint_auth_methods_supported</code>에는 <code>none</code>을 뺀 세 방식만 광고한다(리소스 서버는 기밀 클라이언트라는 전제).</li>
+</ul>
+
+<h3 id="revoke">Revocation (RFC 7009)</h3>
+<pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def revoke(self, form, authorization) -&gt; None:
+    caller = await self._clients.authenticate(form, authorization, REVOCATION_PATH)
+    # ...
+    record = await self._repo.get_token(self._digest(token))
+    if record is None or record.kind not in (TokenKind.ACCESS, TokenKind.REFRESH):
+        return  # RFC 7009 §2.2: unknown tokens are not an error
+    if record.client_id != caller.client_id:
+        logger.info("oidc: client %s tried to revoke another client's token", caller.client_id)
+        return
+    now = utcnow()
+    if record.kind is TokenKind.REFRESH:
+        await self._repo.revoke_grant(record.grant_id, now)
+    else:
+        await self._repo.revoke_token(record.signature, now)</code></pre>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["POST /api/oidc/revocation token=..."] --&gt; B["클라이언트 인증"]
+  B -- 실패 --&gt; X["401 invalid_client"]
+  B --&gt; C{"레코드 있음, kind가 access 또는 refresh?"}
+  C -- 아니오 --&gt; OK["200 (아무 일도 안 함)"]
+  C -- 예 --&gt; D{"호출자 = 발급 클라이언트?"}
+  D -- 아니오 --&gt; OK
+  D -- 예 --&gt; E{"kind"}
+  E -- refresh --&gt; F["revoke_grant: 같은 grant의 access, refresh 모두"]
+  E -- access --&gt; G["revoke_token: 이 토큰만"]
+  F --&gt; OK
+  G --&gt; OK
+</pre>
+<figcaption>모든 경로가 200으로 끝난다. 응답으로 토큰의 존재 여부나 소유자를 알아낼 수 없다.</figcaption>
+</figure>
+<ul>
+  <li><strong>알 수 없는 토큰도 200</strong>: <span class="chip rfc">RFC 7009 §2.2</span>. 이미 만료되었거나 폐기된 토큰을 클라이언트가 로그아웃 시 정리하는 흔한 상황에서 에러를 내지 않으며, 존재 여부 오라클도 막는다.</li>
+  <li><strong>다른 클라이언트의 토큰은 조용히 무시</strong>: RFC 7009 §2.1은 토큰이 호출 클라이언트에게 발급된 것인지 확인하라고 한다. 에러 대신 200으로 응답하고 로그만 남긴다.</li>
+  <li><strong>연쇄 폐기</strong>: RFC 7009 §2.1은 리프레시 토큰을 폐기하면 같은 grant의 액세스 토큰도 폐기"해야 한다(SHOULD)"고 하고, 액세스 토큰 폐기 시 리프레시 토큰 폐기는 선택이다. 이 구현은 리프레시 → grant 전체, 액세스 → 그 토큰만.</li>
+  <li><strong><code>token_type_hint</code></strong>: 힌트 파라미터는 읽지 않는다. 한 테이블에서 digest로 바로 찾으므로 힌트가 성능상 의미가 없고, RFC 7009도 서버가 힌트를 무시하고 전체를 검색해도 된다고 허용한다.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="jwks">JWKS와 키 매니저</h2>
+<p>
+  RP는 ID 토큰 서명을 <code>/jwks.json</code>의 공개 키로 검증한다. <span class="chip file">app/domain/oidc/services/keys.py</span>의 <code>KeyManager</code>는
+  설정의 <code>jwks</code> 목록을 읽어 서명용과 공개 전용 키를 구분한다.
+</p>
+<figure>
+<svg viewBox="0 0 860 270" role="img" aria-label="무중단 키 교체 3단계">
+  <rect class="box" x="10" y="10" width="270" height="250" rx="10"/>
+  <text class="t-b" x="24" y="36">① 새 키 공개</text>
+  <rect class="box-green" x="24" y="52" width="242" height="40" rx="6"/>
+  <text class="t-m" x="34" y="77">old  signing: true</text>
+  <rect class="box" x="24" y="100" width="242" height="40" rx="6"/>
+  <text class="t-m" x="34" y="125">new  signing: false</text>
+  <text class="t-s" x="24" y="170">JWKS = {old, new}</text>
+  <text class="t-s" x="24" y="192">서명은 old. RP 캐시가</text>
+  <text class="t-s" x="24" y="212">new를 미리 학습</text>
+
+  <rect class="box" x="295" y="10" width="270" height="250" rx="10"/>
+  <text class="t-b" x="309" y="36">② 서명 전환</text>
+  <rect class="box" x="309" y="52" width="242" height="40" rx="6"/>
+  <text class="t-m" x="319" y="77">old  signing: false</text>
+  <rect class="box-green" x="309" y="100" width="242" height="40" rx="6"/>
+  <text class="t-m" x="319" y="125">new  signing: true</text>
+  <text class="t-s" x="309" y="170">JWKS = {old, new}</text>
+  <text class="t-s" x="309" y="192">새 토큰은 new kid,</text>
+  <text class="t-s" x="309" y="212">기존 토큰은 old로 검증</text>
+
+  <rect class="box" x="580" y="10" width="270" height="250" rx="10"/>
+  <text class="t-b" x="594" y="36">③ 옛 키 퇴역</text>
+  <rect class="box-green" x="594" y="100" width="242" height="40" rx="6"/>
+  <text class="t-m" x="604" y="125">new  signing: true</text>
+  <text class="t-s" x="594" y="170">id_token 수명 + RP 캐시</text>
+  <text class="t-s" x="594" y="192">시간이 지난 뒤 old 삭제</text>
+  <path class="ln-accent" d="M280 135 H295" marker-end="url(#arrow-accent)"/>
+  <path class="ln-accent" d="M565 135 H580" marker-end="url(#arrow-accent)"/>
+</svg>
+<figcaption>각 단계는 설정 변경 + 재시작이다. 공개(signing:false)를 서명보다 먼저 해야 RP가 모르는 kid로 서명된 토큰을 받는 순간이 생기지 않는다.</figcaption>
+</figure>
+<ul>
+  <li><strong>불변식</strong>: <code>signing: true</code>인 RS256 키가 최소 하나(OIDC Core가 RS256 지원을 요구), kid 중복 금지, 같은 키 두 번 등록 금지(썸프린트 비교). 모두 기동 시 검사한다(<code>tests/test_oidc_keys.py</code>).</li>
+  <li><strong>kid 기본값</strong>: 설정에 <code>key_id</code>가 없으면 <span class="chip rfc">RFC 7638</span> JWK 썸프린트. 키 내용에서 결정적으로 나오므로 인스턴스 간 일치한다.</li>
+  <li><strong>개발용 임시 키</strong>: 운영이 아니고 키가 없으면 프로세스마다 2048비트 RSA 키를 생성하고 경고를 남긴다. 재시작하면 이전 ID 토큰은 검증 불가.</li>
+  <li><strong>설정 객체별 캐시</strong>: <code>get_key_manager</code>는 <code>(config, manager)</code>를 <code>id(config)</code>로 캐시하고 <code>cached[0] is config</code>로 재확인한다.
+      임시 키가 요청마다 새로 생성되면 안 되기 때문이며, id 재사용 함정은 <code>ClientRegistry</code>와 같은 방식으로 피한다.</li>
+</ul>
+<pre data-file="app/entrypoints/api/oidc/dependencies.py"><code class="language-python"># Per config object so an ephemeral development key stays stable per process. The
+# config is kept alongside: a collected config's id() could be reused by a new one.
+_key_managers: dict[int, tuple[OIDCConfig, KeyManager]] = {}
+
+def get_key_manager(config: OIDCConfigDep) -&gt; KeyManager:
+    cached = _key_managers.get(id(config))
+    if cached is not None and cached[0] is config:
+        return cached[1]
+    manager = KeyManager.from_config(config, allow_ephemeral=settings.app_env != "production")
+    _key_managers[id(config)] = (config, manager)
+    return manager</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="bearer-link">Bearer 인가와의 연결</h2>
+<p>
+  이 장에서 발급한 액세스 토큰은 OIDC 클라이언트만을 위한 것이 아니다. <code>authelia.bearer.authz</code> 스코프를 받은 토큰은
+  forward-auth 엔드포인트에서 <code>Authorization: Bearer authelia_at_…</code>로 보호된 사이트를 여는 자격 증명이 된다(<a href="06-forward-auth.html">6장</a>).
+  CLI 도구나 스크립트가 브라우저 세션 없이 사내 앱에 접근하는 경로다.
+</p>
+<figure>
+<svg viewBox="0 0 860 220" role="img" aria-label="Bearer 인가 검사">
+  <rect class="box-accent" x="10" y="20" width="200" height="56" rx="6"/>
+  <text class="t-b" x="22" y="44">forward-auth</text>
+  <text class="t-s" x="22" y="64">Bearer authelia_at_…</text>
+  <path class="ln" d="M210 48 H250" marker-end="url(#arrow)"/>
+  <rect class="box" x="250" y="10" width="600" height="200" rx="8"/>
+  <text class="t-b" x="264" y="36">BearerAuthzService.authenticate(token, target_url)</text>
+  <text class="t" x="264" y="64">① 활성 access 토큰인가 (같은 oauth2_tokens 조회)</text>
+  <text class="t" x="264" y="90">② 토큰에 authelia.bearer.authz 스코프가 있나</text>
+  <text class="t" x="264" y="116">③ 클라이언트가 아직 등록되어 있고 그 스코프를 허용하나</text>
+  <text class="t" x="264" y="142">④ 대상 URL이 토큰 audience ∩ 클라이언트 audience 아래인가</text>
+  <text class="t" x="264" y="168">⑤ 주체: 사용자(amr에 mfa → 2FA) 또는 oauth2:client:&lt;id&gt;</text>
+  <text class="t-s" x="264" y="196">authelia_at_로 시작하지 않는 Bearer는 "남의 토큰" → 다음 전략으로</text>
+</svg>
+<figcaption>③이 중요하다. 설정에서 클라이언트를 지우거나 스코프를 빼면, 이미 발급된 토큰도 즉시 forward-auth에서 무효가 된다.</figcaption>
+</figure>
+<p>
+  이 스코프를 가진 클라이언트에 PKCE S256·explicit 동의·PAR이 강제되는 이유(<a href="09-oidc-authorize.html#client-invariants">9장</a>)가 여기서 분명해진다.
+  이 토큰은 사용자 대신 사내 앱 전체를 열 수 있으므로, 토큰 발급 경로의 모든 약점을 닫아 두어야 한다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="ops">운영: 레이트 리밋과 정리 워커</h2>
+
+<h3 id="ratelimit">성공은 세지 않는 레이트 리밋</h3>
+<p>
+  <span class="chip file">app/entrypoints/api/rate_limit.py</span>는 순수 ASGI 미들웨어로, 최종 응답 상태 코드를 보고 "면제 상태"면 카운트를 돌려준다.
+  OIDC 엔드포인트의 설정은 다음과 같다.
+</p>
+<table>
+  <tr><th>엔드포인트</th><th>버킷 이름</th><th>면제(카운트 반환)</th><th>의도</th></tr>
+  <tr><td>POST token</td><td><code>openid_connect_token</code></td><td>200</td><td>정상 교환은 무제한, 실패(추측 시도)만 제한</td></tr>
+  <tr><td>GET/POST userinfo</td><td><code>openid_connect_userinfo</code></td><td>200</td><td>토큰 추측만 제한</td></tr>
+  <tr><td>POST revocation</td><td><code>openid_connect_revocation</code></td><td>200</td><td>항상 200이므로 사실상 인증 실패(401)만 셈</td></tr>
+  <tr><td>POST introspection</td><td><code>openid_connect_introspection</code></td><td>없음</td><td>모든 호출을 셈 — 토큰 스캐닝 오라클 억제</td></tr>
+  <tr><td>POST PAR</td><td><code>openid_connect_pushed_authorization</code></td><td>없음</td><td>DB 쓰기를 유발하므로 모든 호출을 셈</td></tr>
+</table>
+<figure>
+<svg viewBox="0 0 860 200" role="img" aria-label="면제 응답 카운트 반환">
+  <rect class="box" x="10" y="20" width="150" height="56" rx="6"/>
+  <text class="t-b" x="22" y="44">요청 도착</text>
+  <text class="t-s" x="22" y="64">IP별 고정 창</text>
+  <path class="ln" d="M160 48 H200" marker-end="url(#arrow)"/>
+  <rect class="box-accent" x="200" y="20" width="170" height="56" rx="6"/>
+  <text class="t-b" x="212" y="44">acquire (+1)</text>
+  <text class="t-s" x="212" y="64">초과 → 429</text>
+  <path class="ln" d="M370 48 H410" marker-end="url(#arrow)"/>
+  <rect class="box" x="410" y="20" width="170" height="56" rx="6"/>
+  <text class="t-b" x="422" y="44">앱 처리</text>
+  <text class="t-s" x="422" y="64">상태 코드 캡처</text>
+  <path class="ln-green" d="M580 40 H640" marker-end="url(#arrow-green)"/>
+  <text class="t-s" x="590" y="30">200</text>
+  <rect class="box-green" x="640" y="10" width="210" height="44" rx="6"/>
+  <text class="t" x="652" y="37">release (−1): 카운트 반환</text>
+  <path class="ln-red" d="M580 62 H640 V110" marker-end="url(#arrow-red)"/>
+  <text class="t-s" x="590" y="90">4xx</text>
+  <rect class="box-red" x="560" y="110" width="290" height="44" rx="6"/>
+  <text class="t" x="572" y="137">카운트 유지 → 실패만 누적</text>
+  <text class="t-s" x="10" y="186">429 본문은 OIDC 형식: {"error":"temporarily_unavailable", …} + Retry-After</text>
+</svg>
+<figcaption>바쁜 RP가 정상 토큰 교환으로 한도를 소진해 서비스가 멈추는 일을 막으면서, 코드·시크릿 추측 공격은 제한한다.</figcaption>
+</figure>
+
+<h3 id="cleanup">정리 워커</h3>
+<p>
+  <code>authelia-py storage cleanup</code>(cron 워커)은 <code>OIDCRepository.purge_expired(now)</code>를 호출해 <code>expires_at &lt; now</code>인
+  토큰(모든 kind), 동의 세션, 사전 동의를 지운다. 폐기·사용된 토큰도 만료 전까지는 남겨 둔다는 점에 주목하자. 재사용 탐지는 "used_at이 찍힌 레코드가 아직 있다"는 사실에 기대므로,
+  사용 즉시 지우면 재사용이 그냥 "알 수 없는 토큰"이 되어 grant 폐기가 일어나지 않는다. assertion의 jti 기록이 exp까지 남아야 하는 것도 같은 이유다.
+  정리 워커는 작업 단위마다 세션을 따로 열어 한 작업의 실패가 다른 작업을 막지 않게 한다.
+</p>
+
+<!-- ============================================================ -->
+<h2 id="e2e">curl로 따라가는 전체 흐름</h2>
+<p>
+  지금까지의 내용을 실제 요청으로 확인해 보자. 아래는 로컬(<code>http://localhost:9091</code>)에 기밀 클라이언트 <code>my-app</code>
+  (<code>client_secret_basic</code>, <code>redirect_uris: [https://app.example.com/oauth2/callback]</code>,
+  <code>scopes: [openid, profile, email, groups, offline_access]</code>, <code>grant_types: [authorization_code, refresh_token]</code>)이 등록되어 있다고 가정한다.
+  authorize 단계만 브라우저로 진행한다.
+</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant S as 셸 (RP 역할)
+  participant A as authelia-py
+  participant B as 브라우저
+  S-&gt;&gt;S: PKCE verifier, challenge 생성
+  S-&gt;&gt;A: POST /api/oidc/pushed-authorization-request (Basic)
+  A--&gt;&gt;S: 201 request_uri
+  S-&gt;&gt;B: authorize?client_id&amp;request_uri 열기
+  B-&gt;&gt;A: 로그인, 2FA, 동의
+  A--&gt;&gt;B: form_post 또는 302 callback?code, state, iss
+  S-&gt;&gt;A: POST /api/oidc/token code + code_verifier (Basic)
+  A--&gt;&gt;S: access_token, id_token, refresh_token
+  S-&gt;&gt;A: GET /api/oidc/userinfo (Bearer)
+  S-&gt;&gt;A: POST /api/oidc/introspection (Basic)
+  S-&gt;&gt;A: POST /api/oidc/token grant_type=refresh_token
+  S-&gt;&gt;A: POST /api/oidc/revocation (Basic) refresh_token
+  S-&gt;&gt;A: POST /api/oidc/introspection 다시 → active false
+</pre>
+<figcaption>실습 시나리오. 콜백 주소가 실제로 없으므로 브라우저 주소창(또는 개발자 도구의 form_post 본문)에서 code를 복사한다.</figcaption>
+</figure>
+
+<pre><code class="language-bash"># 0) 준비
+ISS=http://localhost:9091
+AUTH="my-app:my-secret"                          # client_id:client_secret (평문 예시)
+CB=https://app.example.com/oauth2/callback
+
+# 1) PKCE: verifier(43~128자)와 S256 challenge
+VERIFIER=$(python3 -c "import secrets;print(secrets.token_urlsafe(48))")
+CHALLENGE=$(python3 -c "import sys,hashlib,base64;v=sys.argv[1].encode();\
+print(base64.urlsafe_b64encode(hashlib.sha256(v).digest()).rstrip(b'=').decode())" "$VERIFIER")
+
+# 2) PAR: 파라미터를 back-channel로 먼저 보낸다 (201)
+curl -s -u "$AUTH" "$ISS/api/oidc/pushed-authorization-request" \
+  -d response_type=code -d redirect_uri="$CB" \
+  -d scope="openid profile email groups offline_access" \
+  -d state=xyz -d nonce=n-123 -d response_mode=query \
+  -d code_challenge="$CHALLENGE" -d code_challenge_method=S256
+# {"request_uri":"urn:ietf:params:oauth:request_uri:…","expires_in":300}
+
+# 3) 브라우저로 열기 (client_id + request_uri만)
+#    $ISS/api/oidc/authorization?client_id=my-app&amp;request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3A…
+#    → 로그인·2FA·동의 → $CB?code=authelia_ac_…&amp;state=xyz&amp;iss=http%3A%2F%2Flocalhost%3A9091
+CODE=authelia_ac_...
+
+# 4) 코드 교환 (redirect_uri는 authorize와 동일하게, verifier 포함)
+curl -s -u "$AUTH" "$ISS/api/oidc/token" \
+  -d grant_type=authorization_code -d code="$CODE" \
+  -d redirect_uri="$CB" -d code_verifier="$VERIFIER"
+# {"access_token":"authelia_at_…","token_type":"Bearer","expires_in":3600,
+#  "scope":"openid profile email groups offline_access",
+#  "refresh_token":"authelia_rt_…","id_token":"eyJhbGciOiJSUzI1NiIsImtpZCI6…"}
+AT=authelia_at_...; RT=authelia_rt_...
+
+# 같은 코드로 한 번 더 → 400 invalid_grant, 그리고 위 AT/RT도 폐기된다 (해 보려면 새 흐름에서)
+
+# 5) userinfo
+curl -s -H "Authorization: Bearer $AT" "$ISS/api/oidc/userinfo"
+# {"sub":"6b0c…","name":"John Doe","preferred_username":"john","email":"john@…",
+#  "email_verified":true,"groups":["admins","dev"]}
+
+# 6) introspection (발급 클라이언트 자신이 질의)
+curl -s -u "$AUTH" "$ISS/api/oidc/introspection" -d token="$AT"
+# {"active":true,"scope":"…","client_id":"my-app","sub":"6b0c…","username":"john",
+#  "exp":…,"iat":…,"token_type":"Bearer"}
+
+# 7) refresh (회전): 새 RT를 받고, 옛 RT는 used
+curl -s -u "$AUTH" "$ISS/api/oidc/token" \
+  -d grant_type=refresh_token -d refresh_token="$RT" -d scope="openid profile"
+# 옛 $RT를 다시 쓰면 → invalid_grant + grant 전체 폐기
+
+# 8) revocation: 리프레시 토큰을 폐기하면 같은 grant의 액세스 토큰도 무효
+curl -s -o /dev/null -w "%{http_code}\n" -u "$AUTH" "$ISS/api/oidc/revocation" -d token="$NEW_RT"
+# 200
+curl -s -u "$AUTH" "$ISS/api/oidc/introspection" -d token="$NEW_AT"
+# {"active":false}</code></pre>
+
+<div class="callout tip">
+  <span class="callout-title">ID 토큰 들여다보기</span>
+  <code>python3 -c "import sys,base64,json;p=sys.argv[1].split('.')[1];print(json.dumps(json.loads(base64.urlsafe_b64decode(p+'='*(-len(p)%4))),indent=2))" "$ID_TOKEN"</code>
+  로 payload를 볼 수 있다. <code>iss</code>, <code>aud</code>, <code>nonce</code>(=n-123), <code>at_hash</code>, <code>auth_time</code>, <code>amr</code>을 이 장의 설명과 대조해 보자.
+  서명 검증까지 하려면 <code>/jwks.json</code>에서 헤더의 <code>kid</code>와 같은 키를 찾아 쓴다.
+</div>
+
+<div class="summary">
+  <h4>핵심 정리</h4>
+  <ul>
+    <li>토큰·인트로스펙션·리보케이션·PAR은 모두 클라이언트 인증이 먼저다. 클라이언트는 <strong>등록된 방식만</strong> 쓸 수 있고, 실패 사유는 응답에서 구분하지 않는다.</li>
+    <li><code>private_key_jwt</code>는 서버가 정한 알고리즘, iss=sub=client_id, 설정 기반 audience, 1시간 수명 상한, DB 유니크 제약으로 보장되는 jti 1회성으로 검증한다.</li>
+    <li>모든 bearer 비밀(code/access/refresh/par/assertion)은 <code>oauth2_tokens</code> 한 테이블에 HMAC digest로 저장되고, <code>grant_id</code>로 묶여 함께 폐기된다.</li>
+    <li>코드 재사용과 리프레시 토큰 재사용은 grant 전체 폐기로 이어진다. 소모는 조건부 UPDATE로 원자적이다.</li>
+    <li>액세스 토큰은 불투명 값이다. 즉시 폐기와 최신 사용자 정보를 얻는 대신 검증마다 DB를 조회한다. ID 토큰만 RS256 JWT다.</li>
+    <li>introspection은 발급 클라이언트·audience 클라이언트만 상세를 보고, revocation은 모든 경우 200이며 리프레시 폐기는 grant 전체로 번진다.</li>
+    <li>레이트 리밋은 토큰·userinfo·revocation의 성공 응답을 세지 않아, 추측 시도만 제한한다.</li>
+  </ul>
+</div>
+
+<h3 id="qa">스스로 점검</h3>
+<details class="qa">
+  <summary><code>private_key_jwt</code>로 등록된 클라이언트에 대해 공격자가 <code>client_id</code>만 보내면?</summary>
+  <p><code>none</code> 방식으로 판정되고, <code>_registered(client_id, "none")</code>에서 등록 방식과 달라 <code>invalid_client</code>다. 방식 바인딩이 없다면 공개 클라이언트 경로로 강한 인증을 우회할 수 있었다.</p>
+</details>
+<details class="qa">
+  <summary>사용된 코드 레코드를 교환 즉시 삭제하면 무엇이 깨지나?</summary>
+  <p>재사용 탐지. 두 번째 제출이 "알 수 없는 코드"가 되어 단순 <code>invalid_grant</code>로 끝나고, 공격자가 먼저 받아 간 토큰이 폐기되지 않는다. 그래서 <code>used_at</code>만 찍고 만료 후 정리 워커가 지운다.</p>
+</details>
+<details class="qa">
+  <summary>리프레시 시 scope를 좁혀 요청하면, 새 리프레시 토큰의 범위는?</summary>
+  <p>원래 grant의 전체 범위다. 축소는 이번 액세스 토큰(과 ID 토큰)에만 적용된다. 다음 갱신에서 다른 부분집합을 요청할 수 있게 하기 위함이며, 어느 경우든 원래 범위를 넘을 수는 없다.</p>
+</details>
+<details class="qa">
+  <summary>리소스 서버 B가 A 클라이언트에게 발급된 토큰을 인트로스펙션하려면?</summary>
+  <p>B가 기밀 클라이언트로 등록되어 있고, 토큰의 <code>audience</code>에 B의 client_id가 들어 있어야 한다. 즉 A가 authorize 때 <code>audience=B</code>를 요청했고 A의 클라이언트 설정이 그 audience를 허용해야 한다. 아니면 <code>active: false</code>다.</p>
+</details>
+<details class="qa">
+  <summary>JWT 액세스 토큰을 썼다면 Bearer 인가의 "클라이언트 설정에서 스코프를 빼면 즉시 무효" 성질이 유지될까?</summary>
+  <p>서명만 검증하는 소비자라면 유지되지 않는다. 이 구현은 검증 시 DB 레코드와 현재 클라이언트 설정을 함께 보므로 폐기와 설정 변경이 즉시 반영된다. 불투명 토큰을 택한 핵심 이유 중 하나다.</p>
+</details>
+
+</main>
+</body>
+</html>

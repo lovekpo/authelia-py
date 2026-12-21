@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>07. OAuth의 탄생과 OAuth 2.0 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="07">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 07</div>
+  <h1>OAuth의 탄생과 OAuth 2.0</h1>
+  <p class="lead">
+    OAuth는 위원회가 백지에서 설계한 프로토콜이 아니다. "비밀번호를 넘겨주지 않고 내 데이터에 접근을 허락하는 방법"을 놓고
+    여러 회사가 각자 만든 해법을 합치고, 공격을 맞고, 고치고, 내부 논쟁 끝에 편집자가 떠나기도 한 십수 년의 결과다.
+    이 장은 그 과정을 따라가면서 RFC 6749의 문장 하나하나가 어떤 사고를 막으려고 들어갔는지 읽는다.
+    마지막에는 authelia-py가 이 생태계에서 무엇을 구현했고 무엇을 의도적으로 뺐는지 정리한다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>OAuth 이전의 "비밀번호 공유" 관행과, 회사마다 따로 만든 위임 프로토콜이 왜 한계에 부딪혔는가</li>
+      <li>OAuth 1.0의 서명 설계, 2009년 세션 고정 공격과 1.0a 패치, 그리고 1.0이 모바일 시대에 맞지 않았던 이유</li>
+      <li>WRAP을 거쳐 OAuth 2.0(RFC 6749/6750)이 "프로토콜"이 아니라 "프레임워크"가 된 과정과 Eran Hammer의 비판</li>
+      <li>네 가지 역할, 프런트/백 채널, 그랜트 타입별 흐름과 implicit·ROPC가 퇴출되는 이유</li>
+      <li>위협 모델(RFC 6819)에서 Security BCP(RFC 9700), OAuth 2.1 초안으로 이어진 보안 강화의 논리</li>
+      <li>확장 RFC 지도와, 그중 authelia-py가 구현한 것과 구현하지 않은 것</li>
+    </ul>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="before-oauth">위임 이전의 세계: 비밀번호를 건네주던 시절</h2>
+
+  <p>
+    2000년대 중반의 웹 2.0 서비스들은 서로의 데이터를 필요로 했다. 새 소셜 서비스는 가입자의 지메일·야후 메일 주소록을 읽어
+    "이미 가입한 친구"를 찾아주고 싶어 했고, 사진 인화 서비스는 플리커 앨범을, 트위터 클라이언트는 사용자 대신 트윗을 올리고 싶어 했다.
+    당시 가장 흔한 해법은 지금 보면 놀라울 만큼 단순했다. <strong>사용자에게 상대 서비스의 아이디와 비밀번호를 입력하게 하고,
+    그걸로 대신 로그인하는 것</strong>이다. 화면을 긁어 오는(scraping) 방식이든 HTTP Basic 인증으로 API를 부르는 방식이든 본질은 같았다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="비밀번호 공유 안티패턴과 위임 모델 비교">
+      <text class="t-b" x="20" y="28">① 비밀번호 공유 (password anti-pattern)</text>
+      <rect class="box" x="20" y="50" width="110" height="56" rx="8"/><text class="t" x="52" y="83">사용자</text>
+      <rect class="box-red" x="180" y="50" width="160" height="56" rx="8"/><text class="t" x="196" y="76">제3자 앱</text><text class="t-s" x="196" y="96">비밀번호를 저장</text>
+      <rect class="box" x="20" y="180" width="320" height="56" rx="8"/><text class="t" x="36" y="206">메일 서버 (모든 권한)</text><text class="t-s" x="36" y="226">읽기·쓰기·삭제·비번 변경까지</text>
+      <path class="ln-red" d="M130 78 H178" marker-end="url(#arrow-red)"/><text class="t-s" x="134" y="70">ID/PW</text>
+      <path class="ln-red" d="M260 106 V178" marker-end="url(#arrow-red)"/><text class="t-s" x="268" y="146">ID/PW로 로그인</text>
+      <text class="t-s" x="20" y="270">• 권한 범위를 좁힐 수 없다  • 앱 하나만 끊을 수 없다(비번을 바꿔야 함)</text>
+      <text class="t-s" x="20" y="290">• 앱이 털리면 계정 전체가 털린다  • 사용자에게 "아무 데나 비번 입력"을 학습시킨다</text>
+
+      <line class="ln dash" x1="430" y1="20" x2="430" y2="310"/>
+
+      <text class="t-b" x="460" y="28">② 위임 (OAuth 모델)</text>
+      <rect class="box" x="460" y="50" width="110" height="56" rx="8"/><text class="t" x="492" y="83">사용자</text>
+      <rect class="box-green" x="680" y="50" width="160" height="56" rx="8"/><text class="t" x="696" y="76">제3자 앱</text><text class="t-s" x="696" y="96">토큰만 보유</text>
+      <rect class="box-accent" x="460" y="180" width="170" height="56" rx="8"/><text class="t" x="476" y="206">인가 서버</text><text class="t-s" x="476" y="226">비번은 여기서만 입력</text>
+      <rect class="box" x="680" y="180" width="160" height="56" rx="8"/><text class="t" x="696" y="206">메일 API</text><text class="t-s" x="696" y="226">contacts.read 만</text>
+      <path class="ln-accent" d="M515 106 V178" marker-end="url(#arrow-accent)"/><text class="t-s" x="522" y="146">로그인·동의</text>
+      <path class="ln-green" d="M630 196 Q660 140 700 108" marker-end="url(#arrow-green)"/><text class="t-s" x="640" y="132">토큰</text>
+      <path class="ln-green" d="M760 106 V178" marker-end="url(#arrow-green)"/><text class="t-s" x="768" y="146">Bearer</text>
+      <text class="t-s" x="460" y="270">• 범위(scope)·기간을 제한한 자격 증명  • 앱별로 철회 가능</text>
+      <text class="t-s" x="460" y="290">• 앱은 비밀번호를 끝내 모른다  • 사용자는 "진짜 도메인"에서만 입력</text>
+    </svg>
+    <figcaption>그림 7-1. 비밀번호 공유는 "전부 아니면 전무"의 권한을 넘긴다. 위임 모델의 핵심은 범위가 좁고 철회 가능한 제3의 자격 증명이다.</figcaption>
+  </figure>
+
+  <p>
+    이 방식의 문제는 보안 담당자가 아니어도 보였다. 권한의 범위를 좁힐 수 없고(주소록만 읽어야 할 앱이 메일을 지울 수도 있다),
+    특정 앱 하나만 끊으려면 비밀번호를 바꿔 모든 앱을 끊어야 하고, 앱 하나가 털리면 계정 전체가 털린다.
+    무엇보다 사용자에게 "다른 회사 화면에 비밀번호를 입력해도 괜찮다"고 가르친다는 점이 치명적이었다. 이 학습 효과는
+    그대로 피싱의 토양이 된다. 이 관행은 훗날 <strong>password anti-pattern</strong>이라는 이름을 얻는다.
+  </p>
+
+  <h3>회사마다 만든 위임 프로토콜</h3>
+  <p>
+    큰 회사들은 각자 이 문제를 풀었다. Google은 AuthSub, Yahoo는 BBAuth(Browser-Based Authentication), Flickr는 자체 API 인증,
+    AOL은 OpenAuth, Amazon은 요청 서명 기반의 웹 서비스 인증을 내놓았다. 골격은 놀라울 정도로 비슷했다.
+    사용자를 서비스 제공자 사이트로 보내 로그인과 동의를 받게 하고, 앱에는 비밀번호 대신 토큰을 돌려준다.
+    다만 파라미터 이름, 서명 방식, 토큰 교환 절차가 전부 달랐다. 여러 제공자와 연동하려는 개발자는 프로토콜마다 라이브러리를 새로 만들어야 했고,
+    작은 서비스 제공자는 이런 프로토콜을 설계·검증할 역량이 없었다.
+  </p>
+
+  <div class="callout history">
+    <span class="callout-title">역사 · "OpenID로는 안 되는 것"에서 출발</span>
+    2006년 말 무렵 트위터의 Blaine Cook은 트위터에 OpenID 로그인을 붙이면서 한 가지 문제를 만났다. OpenID는 "이 사용자가 누구인가"를
+    증명해 주지만, 서드파티 트위터 클라이언트가 사용자 <em>대신</em> API를 호출하게 허락하는 수단은 없었다. 당시 트위터 API는 Basic 인증,
+    즉 비밀번호 공유였다. Chris Messina, Ma.gnolia의 Larry Halff, David Recordon 등 OpenID 커뮤니티 사람들이 같은 고민을 나누었고,
+    기존 사내 프로토콜들을 조사해 보니 공통 분모가 분명했다. 그렇다면 이를 하나의 개방형 표준으로 만들자는 것이 2007년 OAuth 논의의 출발점이다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="oauth1">OAuth 1.0: 서명으로 모든 것을 지키려 한 설계</h2>
+
+  <div class="timeline">
+    <div class="ev"><div class="when">2006 말</div><div class="what">트위터·Ma.gnolia에서 API 위임 논의 시작</div><div class="desc">OpenID 커뮤니티 안에서 "인증이 아닌 위임"이라는 별도 문제로 인식된다.</div></div>
+    <div class="ev"><div class="when">2007년 4월 무렵</div><div class="what">OAuth 논의 그룹 형성</div><div class="desc">AuthSub, BBAuth, Flickr 인증 등 기존 방식을 조사해 공통 규격을 도출.</div></div>
+    <div class="ev major"><div class="when">2007-12</div><div class="what">OAuth Core 1.0 최종</div><div class="desc">커뮤니티 규격으로 공개. 구글 등 대형 사업자가 빠르게 채택한다.</div></div>
+    <div class="ev bad"><div class="when">2009-04</div><div class="what">세션 고정(session fixation) 취약점 공표</div><div class="desc">프로토콜 자체의 설계 결함. 구현을 잘해도 막을 수 없었다.</div></div>
+    <div class="ev ok"><div class="when">2009-06</div><div class="what">OAuth Core 1.0 Revision A (1.0a)</div><div class="desc"><code>oauth_callback</code>을 앞 단계로 옮기고 <code>oauth_verifier</code> 도입.</div></div>
+    <div class="ev major"><div class="when">2010-04</div><div class="what">RFC 5849 — The OAuth 1.0 Protocol</div><div class="desc">IETF에서 정보성(Informational) RFC로 발행. 1.0a 내용을 정리한 문서.</div></div>
+  </div>
+
+  <h3>세 다리(three-legged) 흐름</h3>
+  <p>
+    OAuth 1.0의 흐름은 세 번의 왕복으로 이루어진다. 앱(1.0 용어로 <em>Consumer</em>)이 먼저 임시 자격 증명인 <strong>request token</strong>을 받고,
+    사용자를 서비스 제공자로 보내 그 토큰을 "승인"받은 뒤, 승인된 request token을 <strong>access token</strong>으로 교환한다.
+    1.0a 기준 흐름은 다음과 같다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant U as 사용자 브라우저
+  participant C as Consumer 앱
+  participant SP as Service Provider
+  C->>SP: POST /request_token (consumer_key, oauth_callback, 서명)
+  SP-->>C: oauth_token(request), oauth_token_secret
+  C->>U: 302 SP의 /authorize?oauth_token=...
+  U->>SP: 로그인 + 승인
+  SP->>U: 302 callback?oauth_token=...&amp;oauth_verifier=XYZ
+  U->>C: callback 도착
+  C->>SP: POST /access_token (request token, oauth_verifier, 서명)
+  SP-->>C: access token + token secret
+  C->>SP: API 호출 (access token, 매 요청 HMAC-SHA1 서명)
+    </pre>
+    <figcaption>그림 7-2. OAuth 1.0a의 세 다리 흐름. 모든 서버 간 요청은 consumer secret과 token secret으로 서명된다.</figcaption>
+  </figure>
+
+  <h3>왜 서명이었나 — 그리고 그 대가</h3>
+  <p>
+    2007년에는 HTTPS가 지금처럼 당연하지 않았다. 인증서는 비쌌고, TLS 처리 비용이 서버 증설로 이어지던 시절이다.
+    그래서 OAuth 1.0은 <strong>평문 HTTP 위에서도 토큰을 가로챈 사람이 재사용할 수 없도록</strong> 매 요청을 서명하게 했다.
+    access token은 공개 식별자에 가깝고, 실제 비밀은 서버와 앱만 아는 <code>consumer_secret</code>과 <code>token_secret</code>이다.
+    요청에는 <code>oauth_nonce</code>와 <code>oauth_timestamp</code>가 들어가 재전송도 막는다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 290" role="img" aria-label="OAuth 1.0 서명 기준 문자열 생성">
+      <rect class="box" x="20" y="20" width="180" height="40" rx="6"/><text class="t-m" x="34" y="45">HTTP 메서드 (POST)</text>
+      <rect class="box" x="20" y="72" width="180" height="40" rx="6"/><text class="t-m" x="34" y="97">정규화된 base URL</text>
+      <rect class="box" x="20" y="124" width="180" height="56" rx="6"/><text class="t-m" x="34" y="148">파라미터 전부</text><text class="t-s" x="34" y="168">query+body+oauth_*</text>
+      <rect class="box-amber" x="250" y="60" width="230" height="80" rx="8"/>
+      <text class="t-b" x="266" y="88">정렬 · 퍼센트 인코딩</text>
+      <text class="t-s" x="266" y="110">이름→값 순 정렬, RFC 3986</text>
+      <text class="t-s" x="266" y="128">인코딩 후 &amp;로 연결</text>
+      <rect class="box-accent" x="530" y="60" width="140" height="80" rx="8"/>
+      <text class="t-b" x="546" y="92">signature</text><text class="t-b" x="546" y="112">base string</text>
+      <rect class="box-violet" x="710" y="60" width="130" height="80" rx="8"/>
+      <text class="t-b" x="724" y="92">HMAC-SHA1</text><text class="t-s" x="724" y="114">키 = cs&amp;ts</text>
+      <path class="ln" d="M200 40 Q225 40 250 80" marker-end="url(#arrow)"/>
+      <path class="ln" d="M200 92 H248" marker-end="url(#arrow)"/>
+      <path class="ln" d="M200 150 Q225 150 250 120" marker-end="url(#arrow)"/>
+      <path class="ln" d="M480 100 H528" marker-end="url(#arrow)"/>
+      <path class="ln" d="M670 100 H708" marker-end="url(#arrow)"/>
+      <rect class="box-red" x="250" y="200" width="590" height="70" rx="8"/>
+      <text class="t-b" x="266" y="226">현실의 고통</text>
+      <text class="t-s" x="266" y="248">프록시가 파라미터 순서·인코딩을 바꾸면 서명 불일치. 라이브러리마다 미묘한 인코딩 차이.</text>
+      <text class="t-s" x="266" y="264">"signature_invalid" 한 줄 외에 디버깅 단서가 없다. 브라우저·모바일 앱은 secret을 숨길 곳도 없다.</text>
+    </svg>
+    <figcaption>그림 7-3. OAuth 1.0의 서명 기준 문자열. 바이트 하나만 달라도 서명이 깨지므로 상호운용성 문제의 최대 원인이 됐다.</figcaption>
+  </figure>
+
+  <p>
+    서명은 보안 측면에서는 훌륭했지만 개발자 경험은 최악이었다. 기준 문자열(signature base string)을 만들려면 모든 파라미터를 모아
+    정렬하고, RFC 3986 방식으로 정확히 퍼센트 인코딩하고, 특정 순서로 이어 붙여야 한다. 공백을 <code>+</code>로 인코딩했는지
+    <code>%20</code>으로 했는지, 포트 번호 <code>:80</code>을 지웠는지 같은 차이 하나로 서명이 어긋났다.
+    그리고 실패 응답은 대개 "invalid signature" 하나뿐이었다.
+  </p>
+  <p>
+    더 근본적인 한계는 <strong>클라이언트 유형</strong>이었다. 서명에는 <code>consumer_secret</code>이 필요한데, 이 비밀을 숨길 수 있는 건 서버에서 도는 앱뿐이다.
+    데스크톱 앱이나 2008년 이후 폭발한 모바일 앱, 브라우저 자바스크립트는 바이너리나 소스에 secret을 넣는 순간 공개된다.
+    OAuth 1.0은 사실상 "서버 대 서버" 웹 앱을 위한 규격이었고, 비밀을 지킬 수 없는 클라이언트를 1급 시민으로 다루지 않았다.
+  </p>
+
+  <h3>2009년 세션 고정 공격: 프로토콜 자체의 구멍</h3>
+  <p>
+    2009년 4월, OAuth 1.0에 <strong>구현이 아닌 프로토콜 설계 결함</strong>이 공표됐다. 공격 시나리오는 이렇다.
+    공격자가 정상 앱에서 흐름을 시작해 request token을 받고, 승인 URL을 피해자에게 보낸다. 피해자가 자기 계정으로 승인하면,
+    1.0 원판에서는 콜백 URL이 승인 단계 쿼리에 실려 있었고 콜백에 피해자를 특정하는 값이 없었기 때문에,
+    공격자가 원래 쥐고 있던 request token으로 흐름을 마저 진행해 <em>피해자 계정에 묶인</em> access token을 손에 넣을 수 있었다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant A as 공격자
+  participant C as Consumer 앱
+  participant V as 피해자
+  participant SP as Service Provider
+  A->>C: 흐름 시작
+  C->>SP: request token 요청
+  SP-->>C: request token T
+  C-->>A: SP /authorize?oauth_token=T 로 리다이렉트
+  Note over A: 리다이렉트를 따르지 않고 URL만 챙긴다
+  A->>V: 이 링크 눌러 보세요 (authorize?oauth_token=T)
+  V->>SP: 로그인 + 승인 (T는 이제 피해자 계정에 묶임)
+  A->>C: 콜백 URL을 직접 방문 (oauth_token=T)
+  C->>SP: T를 access token으로 교환
+  SP-->>C: 피해자 권한의 access token
+  Note over A,C: 공격자의 앱 세션에 피해자 데이터가 연결된다
+    </pre>
+    <figcaption>그림 7-4. 2009년 OAuth 1.0 세션 고정 공격. "누가 승인했는가"와 "누가 콜백을 완료하는가"가 묶여 있지 않았다.</figcaption>
+  </figure>
+
+  <p>
+    1.0a의 수정은 두 가지였다. 첫째, 콜백 URL을 request token 요청 단계(<code>oauth_callback</code>)에서 서명과 함께 등록하게 해
+    승인 단계에서 바꿔치기할 수 없게 했다. 둘째, 승인 후 콜백에 <strong>추측할 수 없는 <code>oauth_verifier</code></strong>를 실어 보내고
+    토큰 교환 때 이를 요구했다. verifier는 승인한 사람의 브라우저로만 전달되므로, 승인한 사람과 교환을 완료하는 사람이 같아야 한다.
+    이 아이디어, 즉 <em>프런트 채널로 받은 일회용 값을 백 채널 교환에서 증명한다</em>는 패턴은 OAuth 2.0의 authorization code와
+    나중의 PKCE에서 그대로 다시 등장한다.
+  </p>
+
+  <div class="callout note">
+    <span class="callout-title">교훈</span>
+    암호학적으로 완벽한 서명이 있어도 <strong>흐름의 각 단계가 같은 주체에게 묶여 있지 않으면</strong> 프로토콜은 깨진다.
+    OAuth 2.0의 <code>state</code>, PKCE, OIDC의 <code>nonce</code>는 모두 이 "바인딩" 문제에 대한 다른 답이다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="road-to-2">WRAP에서 RFC 6749까지: 프로토콜에서 프레임워크로</h2>
+
+  <p>
+    OAuth 1.0이 퍼지는 동안 업계의 지형이 바뀌었다. 스마트폰 앱이 쏟아졌고, 대형 사업자는 인가 서버와 API 서버를 분리해 운영하고 싶어 했으며,
+    HTTPS 비용은 빠르게 떨어졌다. 2009년 무렵 Microsoft, Google, Yahoo 쪽 사람들이 <strong>OAuth WRAP</strong>(Web Resource Authorization Profiles)을 내놓았다.
+    WRAP의 핵심 아이디어는 세 가지였다.
+  </p>
+  <ol>
+    <li><strong>서명 대신 TLS.</strong> 전송 구간 보호는 HTTPS에 맡기고, 토큰은 "가진 사람이 쓸 수 있는" bearer 토큰으로 단순화한다.</li>
+    <li><strong>짧은 access token + 긴 refresh token.</strong> 자주 쓰이는 토큰은 짧게 살리고, 재발급용 토큰을 따로 둔다. API 서버가 매번 DB를 보지 않고 토큰을 검증할 수 있는 여지가 생긴다.</li>
+    <li><strong>인가 서버와 리소스 서버의 분리.</strong> 토큰을 발급하는 곳과 소비하는 곳을 명확히 나눈다.</li>
+  </ol>
+  <p>
+    같은 시기 IETF에 OAuth 워킹그룹이 만들어져 1.0을 RFC 5849로 정리하는 동시에 차세대 규격을 다루기 시작했다.
+    WRAP과 OAuth 1.0의 경험을 합친 OAuth 2.0 초안은 2010년부터 수십 개의 리비전을 거쳤고, <strong>2012년 10월</strong>
+    <span class="chip rfc">RFC 6749</span> The OAuth 2.0 Authorization Framework와 <span class="chip rfc">RFC 6750</span> Bearer Token Usage가 함께 발행됐다.
+  </p>
+
+  <div class="callout history">
+    <span class="callout-title">역사 · "OAuth 2.0 and the Road to Hell"</span>
+    OAuth 1.0 시절부터 편집자로 일했던 Eran Hammer(당시 Eran Hammer-Lahav)는 2012년 7월 OAuth 2.0 명세의 편집자 자리와 워킹그룹에서
+    물러나며 같은 제목의 글을 공개했다. 요지는 이렇다. 웹 커뮤니티와 엔터프라이즈 진영의 이해가 충돌하는 과정에서 규격이
+    <strong>상호운용 가능한 "프로토콜"이 아니라 무엇이든 끼워 넣을 수 있는 "프레임워크"</strong>가 되었고, 그 결과 구현마다 다른 방언이 생겨
+    보안은 구현자의 역량에 맡겨지게 됐다는 것. 서명을 버리고 bearer 토큰과 TLS에 전적으로 의존하는 결정도 강하게 비판했다.
+    그는 이후 다른 프로젝트로 떠났고, RFC 6749의 최종 편집은 Dick Hardt가 맡았다.
+  </div>
+
+  <p>
+    돌아보면 그 비판은 상당 부분 적중했다. RFC 6749 본문에는 "이 명세는 상호운용성을 보장하지 않는다"는 취지의 문장이 실제로 들어 있고,
+    토큰 형식, 토큰 검증 방법, 클라이언트 등록, 인가 서버 메타데이터 같은 핵심 요소가 전부 범위 밖으로 밀려났다.
+    이 빈자리는 이후 10년 동안 별도 RFC들(7009, 7591, 7662, 8414, 9068…)과 OpenID Connect가 하나씩 채운다.
+    반대로 "bearer + TLS" 결정은 실용적으로는 승리했다. 서명 지옥이 사라지자 채택이 폭발했고,
+    bearer 토큰의 약점(훔치면 쓸 수 있다)은 훗날 mTLS(<span class="chip rfc">RFC 8705</span>)와 DPoP(<span class="chip rfc">RFC 9449</span>) 같은
+    <em>선택적</em> 송신자 제한(sender-constraining)으로 보완하는 길을 택했다.
+  </p>
+
+  <table>
+    <thead><tr><th>관점</th><th>OAuth 1.0a</th><th>OAuth 2.0</th></tr></thead>
+    <tbody>
+      <tr><td>전송 보호</td><td>요청 서명(HMAC-SHA1/RSA-SHA1), HTTP 허용</td><td>TLS 필수, bearer 토큰</td></tr>
+      <tr><td>토큰</td><td>access token + token secret, 장수명</td><td>짧은 access token + refresh token</td></tr>
+      <tr><td>클라이언트 유형</td><td>사실상 기밀(서버) 클라이언트만</td><td>기밀/공개 구분, 네이티브·SPA 고려</td></tr>
+      <tr><td>흐름</td><td>하나(three-legged)</td><td>그랜트 타입 여러 개 + 확장 가능</td></tr>
+      <tr><td>역할 분리</td><td>Service Provider 하나</td><td>인가 서버(AS)와 리소스 서버(RS) 분리</td></tr>
+      <tr><td>명세 성격</td><td>완결된 프로토콜</td><td>확장 지점이 많은 "프레임워크"</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===================================================================== -->
+  <h2 id="roles">OAuth 2.0의 네 역할과 두 채널</h2>
+
+  <p>
+    RFC 6749 §1.1은 네 가지 역할을 정의한다. 이름은 단순하지만 "누가 무엇을 아는가"를 정확히 구분하는 것이 OAuth를 이해하는 출발점이다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="OAuth 2.0 네 가지 역할">
+      <rect class="box-green" x="30" y="40" width="200" height="74" rx="10"/>
+      <text class="t-b" x="46" y="68">Resource Owner</text><text class="t-s" x="46" y="90">자원 소유자 = 보통 최종 사용자</text>
+      <rect class="box-accent" x="330" y="40" width="200" height="74" rx="10"/>
+      <text class="t-b" x="346" y="68">Client</text><text class="t-s" x="346" y="90">자원에 접근하려는 앱</text>
+      <rect class="box-violet" x="630" y="40" width="200" height="74" rx="10"/>
+      <text class="t-b" x="646" y="68">Authorization Server</text><text class="t-s" x="646" y="90">인증·동의 후 토큰 발급</text>
+      <rect class="box-amber" x="630" y="220" width="200" height="74" rx="10"/>
+      <text class="t-b" x="646" y="248">Resource Server</text><text class="t-s" x="646" y="270">토큰을 받고 API 제공</text>
+      <path class="ln" d="M230 66 H328" marker-end="url(#arrow)"/><text class="t-s" x="246" y="58">① 사용하겠다</text>
+      <path class="ln-accent" d="M530 60 H628" marker-end="url(#arrow-accent)"/><text class="t-s" x="546" y="52">② 인가 요청</text>
+      <path class="ln-accent" d="M628 96 H532" marker-end="url(#arrow-accent)"/><text class="t-s" x="546" y="112">④ access token</text>
+      <path class="ln-green dash" d="M130 114 V160 H700 V116" marker-end="url(#arrow-green)"/><text class="t-s" x="300" y="178">③ AS에서 직접 로그인·동의 (클라이언트는 비밀번호를 보지 못함)</text>
+      <path class="ln-accent" d="M430 114 V258 H628" marker-end="url(#arrow-accent)"/><text class="t-s" x="446" y="250">⑤ Authorization: Bearer …</text>
+      <text class="t-s" x="850" y="316" text-anchor="end">authelia-py는 AS. forward-auth Bearer 전략에선 RS 역할도 한다(6장)</text>
+    </svg>
+    <figcaption>그림 7-5. 네 역할. 클라이언트는 RO의 비밀번호를 끝까지 보지 않고, RS는 AS가 발급한 토큰만 믿는다.</figcaption>
+  </figure>
+
+  <h3>프런트 채널과 백 채널</h3>
+  <p>
+    OAuth 흐름을 읽을 때 가장 유용한 렌즈는 <strong>메시지가 어떤 경로로 이동하는가</strong>다.
+    <em>프런트 채널</em>은 브라우저 리다이렉트로 전달되는 메시지다. URL에 실리므로 브라우저 기록, 프록시 로그, <code>Referer</code> 헤더,
+    악성 확장 프로그램, 같은 커스텀 URL 스킴을 등록한 다른 모바일 앱에 노출될 수 있다. 그리고 메시지가 정말 인가 서버에서 왔는지,
+    중간에 바뀌지 않았는지 수신자가 확인할 방법이 약하다. <em>백 채널</em>은 클라이언트 서버가 인가 서버에 TLS로 직접 거는 HTTP 요청이다.
+    클라이언트를 인증할 수 있고, 응답 본문은 브라우저를 거치지 않는다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 260" role="img" aria-label="프런트 채널과 백 채널">
+      <rect class="box" x="20" y="90" width="150" height="70" rx="10"/><text class="t-b" x="56" y="122">브라우저</text><text class="t-s" x="44" y="142">사용자 에이전트</text>
+      <rect class="box-accent" x="350" y="20" width="160" height="70" rx="10"/><text class="t-b" x="376" y="52">클라이언트</text><text class="t-s" x="376" y="72">(서버 측)</text>
+      <rect class="box-violet" x="350" y="170" width="160" height="70" rx="10"/><text class="t-b" x="376" y="202">인가 서버</text><text class="t-s" x="376" y="222">authelia-py</text>
+      <path class="ln-red dash" d="M170 110 Q260 60 348 55" marker-end="url(#arrow-red)"/>
+      <path class="ln-red dash" d="M170 140 Q260 190 348 205" marker-end="url(#arrow-red)"/>
+      <text class="t-s" x="180" y="70">302 리다이렉트</text><text class="t-s" x="180" y="196">302 리다이렉트</text>
+      <path class="ln-green" d="M440 90 V168" marker-end="url(#arrow-green)"/>
+      <path class="ln-green" d="M420 168 V92" marker-end="url(#arrow-green)"/>
+      <text class="t-s" x="450" y="134">TLS 직접 호출</text>
+      <rect class="box-red" x="560" y="20" width="280" height="100" rx="10"/>
+      <text class="t-b" x="576" y="46">프런트 채널 (빨강 점선)</text>
+      <text class="t-s" x="576" y="68">URL에 실림 → 기록·로그·Referer 노출</text>
+      <text class="t-s" x="576" y="88">출처 검증 약함, 변조·주입 가능</text>
+      <text class="t-s" x="576" y="108">→ 짧게 살고 1회용인 값만 보낸다</text>
+      <rect class="box-green" x="560" y="140" width="280" height="100" rx="10"/>
+      <text class="t-b" x="576" y="166">백 채널 (초록 실선)</text>
+      <text class="t-s" x="576" y="188">클라이언트 인증 가능 (secret, JWT)</text>
+      <text class="t-s" x="576" y="208">응답이 브라우저를 거치지 않음</text>
+      <text class="t-s" x="576" y="228">→ 진짜 자격 증명(토큰)은 여기로</text>
+    </svg>
+    <figcaption>그림 7-6. authorization code 그랜트의 설계 원칙: 프런트 채널에는 짧고 일회용인 code만, 토큰은 백 채널로.</figcaption>
+  </figure>
+
+  <h3>기밀 클라이언트와 공개 클라이언트</h3>
+  <p>
+    <span class="chip rfc">RFC 6749 §2.1</span>은 클라이언트를 자격 증명을 안전하게 보관할 수 있는지로 나눈다.
+    <strong>기밀(confidential)</strong> 클라이언트는 서버에서 도는 웹 앱처럼 secret이나 개인키를 숨길 수 있다. <strong>공개(public)</strong> 클라이언트는
+    SPA, 네이티브 앱, CLI처럼 배포물을 사용자가 열어볼 수 있어 비밀을 둘 수 없다. 공개 클라이언트는 토큰 엔드포인트에서 자신을 증명할 수 없으므로,
+    코드를 가로챈 공격자와 정당한 클라이언트를 구분할 다른 수단이 필요하다. 그 수단이 PKCE다.
+    authelia-py 설정의 <code>public: true</code>와 <code>token_endpoint_auth_method: none</code>이 이 구분에 해당한다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2 id="grants">그랜트 타입: 다섯 가지 흐름과 그 운명</h2>
+
+  <p>
+    RFC 6749는 네 가지 그랜트(authorization code, implicit, resource owner password credentials, client credentials)와
+    refresh token 사용법을 정의하고, 확장 그랜트의 여지를 남겼다(§4.5). 각 흐름을 "어떤 시대의 어떤 클라이언트를 위한 것이었나"로 읽으면
+    왜 일부가 퇴출됐는지 자연스럽게 이해된다.
+  </p>
+
+  <h3>Authorization Code — 표준의 중심</h3>
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant B as 브라우저
+  participant C as 클라이언트 서버
+  participant AS as 인가 서버
+  participant RS as 리소스 서버
+  B->>C: 로그인 버튼
+  C->>B: 302 AS/authorize?response_type=code&amp;client_id&amp;redirect_uri&amp;scope&amp;state
+  B->>AS: GET /authorize
+  AS->>B: 로그인 + 동의 화면
+  B->>AS: 자격 증명 + 동의
+  AS->>B: 302 redirect_uri?code=AUTH_CODE&amp;state
+  B->>C: GET /callback?code&amp;state (state 검증)
+  C->>AS: POST /token grant_type=authorization_code, code, redirect_uri + 클라이언트 인증
+  AS-->>C: access_token, refresh_token (JSON)
+  C->>RS: Authorization: Bearer access_token
+  RS-->>C: 보호된 자원
+    </pre>
+    <figcaption>그림 7-7. Authorization Code 그랜트 (<span class="chip rfc">RFC 6749 §4.1</span>). code는 프런트 채널, 토큰은 백 채널.</figcaption>
+  </figure>
+  <p>
+    code는 그 자체로는 아무 데도 못 쓰는 일회용 교환권이다. 짧게 살고(RFC는 최대 10분을 권장, authelia-py 기본은 1분),
+    발급받은 클라이언트만, 같은 <code>redirect_uri</code>를 제시할 때만 교환할 수 있다. RFC 6749 §4.1.2는 한 걸음 더 나아가
+    "code가 두 번 쓰이면 인가 서버는 요청을 거절해야 하고, 그 code로 발급한 토큰을 가능하면 폐기해야 한다(SHOULD)"고 말한다.
+    재사용은 곧 유출의 증거이기 때문이다. authelia-py는 이 문장을 그대로 구현한다.
+  </p>
+  <pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">if record.used_at is not None or record.revoked_at is not None:
+    # RFC 6749 §4.1.2: a replayed code revokes everything issued from it.
+    revoked = await self._repo.revoke_grant(record.grant_id, now)
+    logger.warning(
+        "oidc: authorization code reuse for client %s; revoked %d token(s)",
+        client.client_id,
+        revoked,
+    )
+    raise InvalidGrantError("The authorization code has already been used.")
+# ...
+if form.get("redirect_uri", "") != record.extra.get("redirect_uri"):
+    raise InvalidGrantError(
+        "redirect_uri does not match the authorization request."
+    )</code></pre>
+  <p>
+    여기서 <code>grant_id</code>가 중요하다. code 하나에서 파생된 access token, refresh token, 이후 회전된 refresh token은 모두 같은
+    <code>grant_id</code>를 공유한다. 그래서 "이 code에서 나온 모든 것"을 한 번에 폐기할 수 있다. 또한 <code>mark_used</code>가 실패하면
+    (두 요청이 동시에 같은 code를 쓴 경쟁 상황) 역시 grant 전체를 폐기한다. 동시성 경쟁을 DB의 원자적 갱신으로 판정하는 것이다.
+  </p>
+
+  <h3>Implicit — 브라우저에 토큰을 직접 주던 시절</h3>
+  <p>
+    2010~2012년의 브라우저에는 CORS가 널리 지원되지 않았다. SPA가 다른 도메인의 토큰 엔드포인트에 POST할 수 없었으니,
+    인가 서버가 리다이렉트 URL의 <strong>fragment</strong>에 access token을 바로 실어 주는 implicit 그랜트(§4.2)가 고안됐다.
+    fragment는 서버로 전송되지 않으므로 서버 로그에는 안 남는다는 계산이었다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 250" role="img" aria-label="implicit 그랜트의 토큰 노출 지점">
+      <rect class="box" x="20" y="90" width="150" height="60" rx="8"/><text class="t-b" x="58" y="126">브라우저</text>
+      <rect class="box-violet" x="330" y="20" width="200" height="56" rx="8"/><text class="t" x="346" y="54">인가 서버</text>
+      <rect class="box-accent" x="330" y="170" width="200" height="56" rx="8"/><text class="t" x="346" y="204">SPA (redirect_uri)</text>
+      <path class="ln" d="M170 104 Q250 50 328 48" marker-end="url(#arrow)"/>
+      <path class="ln-red" d="M328 62 Q250 110 172 120" marker-end="url(#arrow-red)"/>
+      <text class="t-m" x="180" y="96">#access_token=…</text>
+      <path class="ln-red" d="M170 136 Q250 190 328 198" marker-end="url(#arrow-red)"/>
+      <rect class="box-red" x="580" y="20" width="260" height="210" rx="10"/>
+      <text class="t-b" x="596" y="46">토큰이 새는 길</text>
+      <text class="t-s" x="596" y="72">• 브라우저 기록·동기화</text>
+      <text class="t-s" x="596" y="96">• 리다이렉트 체인의 fragment 전파</text>
+      <text class="t-s" x="596" y="120">• 페이지에 섞인 서드파티 스크립트</text>
+      <text class="t-s" x="596" y="144">• 악성 확장 프로그램</text>
+      <text class="t-s" x="596" y="168">• 토큰 주입: 수신자가 출처 확인 불가</text>
+      <text class="t-s" x="596" y="192">• 클라이언트 인증·송신자 제한 불가</text>
+      <text class="t-s" x="596" y="216">• refresh token 발급 불가 → 재리다이렉트</text>
+    </svg>
+    <figcaption>그림 7-8. implicit 그랜트는 진짜 자격 증명을 프런트 채널에 태운다. 그림 7-6의 원칙을 정면으로 어긴다.</figcaption>
+  </figure>
+  <p>
+    CORS가 보편화되고 PKCE가 등장하자 implicit을 쓸 이유가 사라졌다. 이제 SPA도 공개 클라이언트로서 authorization code + PKCE를 쓰면 된다.
+    Security BCP(<span class="chip rfc">RFC 9700</span>)는 implicit을 쓰지 말라고(SHOULD NOT) 하고, OAuth 2.1 초안은 아예 제거했다.
+  </p>
+
+  <h3>Resource Owner Password Credentials — 이행기의 타협</h3>
+  <p>
+    ROPC(§4.3)는 클라이언트가 사용자의 아이디·비밀번호를 받아 토큰 엔드포인트에 직접 보내는 흐름이다. OAuth가 없애려던 password anti-pattern을
+    표준 안으로 들여온 셈인데, 기존 Basic 인증 API를 쓰던 1st-party 앱을 토큰 기반으로 옮기는 <em>이행 경로</em>로 남겨 둔 것이다.
+    문제는 이행기가 끝나지 않았다는 것이다. ROPC는 2FA·패스키·SSO 위임을 끼울 수 없고(비밀번호 한 번이 전부), 피싱 저항성을 원천적으로 갖지 못하며,
+    사용자를 다시 "앱에 비밀번호 입력"으로 훈련시킨다. RFC 9700은 MUST NOT, OAuth 2.1은 제거다.
+    2FA가 기본인 authelia-py가 ROPC를 지원하지 않는 것은 자연스러운 결정이다.
+  </p>
+
+  <h3>Client Credentials — 사용자가 없는 흐름</h3>
+  <p>
+    §4.4의 client credentials는 사람이 개입하지 않는 서비스 간 호출용이다. 클라이언트가 자기 자격 증명으로 토큰 엔드포인트에서 바로 토큰을 받는다.
+    여기서 토큰의 주체(subject)는 사용자가 아니라 클라이언트 자신이다. authelia-py는 이 토큰에 사용자용 스코프(<code>openid</code>, <code>profile</code> 등)를
+    허용하지 않고, 공개 클라이언트는 이 그랜트를 쓸 수 없다. forward-auth의 Bearer 전략에서 이 토큰은 <code>oauth2:client:&lt;id&gt;</code>라는
+    주체로 접근 규칙을 평가받는다(6장).
+  </p>
+  <pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def _client_credentials(self, client, form):
+    if client.public:
+        raise UnauthorizedClientError
+    scopes = form.get("scope", "").split()
+    user_scopes = self._claims.user_scopes()
+    if any(s in user_scopes or s not in client.scopes for s in scopes):
+        raise InvalidScopeError
+    # ... audience 검증 후 subject=client.client_id 인 access token 발급
+    # (refresh token은 발급하지 않는다 — 언제든 자격 증명으로 다시 받으면 된다)</code></pre>
+
+  <h3>Refresh Token — 긴 생명을 안전하게</h3>
+  <p>
+    refresh token(§6)은 WRAP에서 넘어온 아이디어다. access token을 짧게(분~시간) 유지해 유출 피해 시간을 줄이고, 사용자를 다시 로그인시키지 않고도
+    새 access token을 받게 한다. refresh token은 토큰 엔드포인트에만 제시되므로(RS에는 절대 가지 않음) 노출면이 작다.
+    다만 공개 클라이언트의 refresh token은 훔치면 그대로 쓸 수 있다. 그래서 Security BCP는 공개 클라이언트의 refresh token을
+    <strong>송신자 제한하거나 회전(rotation)</strong>하라고 요구한다. 회전이란 refresh할 때마다 새 refresh token을 주고 이전 것을 무효화하는 것이다.
+    이전 토큰이 다시 나타나면 공격자와 정당한 클라이언트 중 하나가 훔친 토큰을 쓰고 있다는 뜻이므로 grant 전체를 폐기한다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant C as 정당한 클라이언트
+  participant X as 공격자
+  participant AS as 인가 서버
+  Note over C,X: RT1이 유출되어 둘 다 가지고 있다
+  C->>AS: refresh RT1
+  AS-->>C: AT2 + RT2 (RT1은 used 처리)
+  X->>AS: refresh RT1 (재사용)
+  AS->>AS: used 토큰 재등장 = 유출 신호
+  AS->>AS: grant_id 전체 폐기 (RT2, AT2 포함)
+  AS-->>X: invalid_grant
+  C->>AS: refresh RT2
+  AS-->>C: invalid_grant → 사용자 재로그인
+    </pre>
+    <figcaption>그림 7-9. refresh token 회전과 재사용 탐지. 누가 공격자인지 몰라도 피해를 grant 범위로 가둔다.</figcaption>
+  </figure>
+
+  <pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">if record.used_at is not None or record.revoked_at is not None:
+    # Rotation: an old refresh token presented again means it leaked.
+    await self._repo.revoke_grant(record.grant_id, now)
+    logger.warning("oidc: refresh token reuse for client %s", client.client_id)
+    raise InvalidGrantError("The refresh token has been used or revoked.")
+# ...
+requested = form.get("scope", "").split()
+if any(s not in record.scopes for s in requested):
+    raise InvalidScopeError("Cannot widen the scope on refresh.")</code></pre>
+  <p>
+    스코프 처리도 RFC 6749 §6을 따른다. refresh 요청의 <code>scope</code>는 원래 grant의 부분집합이어야 하고(넓힐 수 없다),
+    생략하면 원래 스코프 그대로다. authelia-py는 "새 refresh token은 항상 원래 grant 전체 스코프를 유지하고, 좁히는 것은 이번 호출의 access token에만" 적용한다.
+    이렇게 해야 한 번 좁혀 받은 뒤 다음 refresh에서 원래 권한을 되찾을 수 있다.
+  </p>
+
+  <table>
+    <thead><tr><th>그랜트</th><th>설계 동기</th><th>현재 위상</th><th>authelia-py</th></tr></thead>
+    <tbody>
+      <tr><td>authorization_code</td><td>서버 웹 앱, 토큰을 백 채널로</td><td>모든 클라이언트의 기본 (+PKCE)</td><td>지원, PKCE·PAR 포함</td></tr>
+      <tr><td>implicit</td><td>CORS 없던 시절의 SPA</td><td>BCP: SHOULD NOT, 2.1: 제거</td><td>미지원 (<code>response_type=code</code>만)</td></tr>
+      <tr><td>password (ROPC)</td><td>Basic 인증 API의 이행</td><td>BCP: MUST NOT, 2.1: 제거</td><td>미지원</td></tr>
+      <tr><td>client_credentials</td><td>서비스 간 호출</td><td>유효</td><td>지원 (사용자 스코프 금지)</td></tr>
+      <tr><td>refresh_token</td><td>짧은 AT + 재발급</td><td>유효, 공개 클라이언트는 회전/송신자 제한</td><td>지원, 항상 회전 + 재사용 탐지</td></tr>
+      <tr><td>device_code (RFC 8628)</td><td>입력 장치 없는 TV·CLI</td><td>확장 그랜트</td><td>미지원</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===================================================================== -->
+  <h2 id="state-csrf">state, redirect_uri, 그리고 "누구의 흐름인가"</h2>
+
+  <p>
+    OAuth 2.0의 콜백은 본질적으로 <strong>외부에서 들어오는 GET 요청</strong>이다. 클라이언트 입장에서는 "이 code가 정말 내가 시작한 흐름의 결과인가"를
+    확인해야 한다. 그렇지 않으면 1.0 세션 고정과 닮은 공격이 생긴다. 공격자가 <em>자기</em> 계정으로 흐름을 진행해 얻은 code를
+    피해자 브라우저가 콜백으로 전달하게 만들면, 피해자는 공격자 계정에 로그인된다(login CSRF). 피해자가 그 상태로 카드 번호를 저장하거나
+    문서를 업로드하면 공격자 계정에 쌓인다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant A as 공격자
+  participant V as 피해자 브라우저
+  participant C as 클라이언트
+  participant AS as 인가 서버
+  A->>AS: 공격자 계정으로 인가 진행
+  AS-->>A: callback?code=ATTACKER_CODE (따라가지 않음)
+  A->>V: img src=client/callback?code=ATTACKER_CODE
+  V->>C: GET /callback?code=ATTACKER_CODE
+  C->>AS: code 교환
+  AS-->>C: 공격자 계정의 토큰
+  Note over V,C: 피해자 세션이 공격자 계정에 연결된다
+  Note over C: 방어 - 시작 시 세션에 무작위 state 저장, 콜백의 state와 일치해야 진행
+    </pre>
+    <figcaption>그림 7-10. state 없는 콜백에 대한 CSRF. <span class="chip rfc">RFC 6749 §10.12</span>가 state를 권고하는 이유.</figcaption>
+  </figure>
+
+  <p>
+    <code>state</code>는 클라이언트가 만든 추측 불가능한 값을 사용자 세션에 묶어 두고 콜백에서 대조하는 CSRF 토큰이다. 인가 서버는 이를 해석하지 않고
+    그대로 돌려줄 뿐이다. authelia-py도 받은 <code>state</code>를 성공 응답과 오류 응답 모두에 그대로 실어 보낸다.
+    나중에 PKCE가 등장하면서 "PKCE를 쓰면 code 주입이 막히므로 state의 CSRF 방어 역할을 대신할 수 있다"는 정리가 Security BCP에 들어갔지만,
+    state는 여전히 애플리케이션 상태 전달용으로 널리 쓰인다.
+  </p>
+
+  <h3>redirect_uri: 정확 일치가 원칙이 된 이유</h3>
+  <p>
+    초기 구현들은 redirect_uri를 "등록된 도메인 아래면 허용"처럼 느슨하게 비교하곤 했다. 그러면 같은 도메인의 오픈 리다이렉트 하나,
+    사용자 콘텐츠를 올릴 수 있는 경로 하나만 있어도 code나 토큰이 공격자에게 흘러갔다. 경로 접두사 매칭, 와일드카드 서브도메인, 쿼리 파라미터 무시가 모두
+    실제 사고로 이어졌다. Security BCP는 <strong>단순 문자열 정확 일치</strong>(localhost 루프백의 포트만 예외)를 요구한다.
+    authelia-py는 등록된 목록과 문자열로 비교하고, 설정 로딩 단계에서 fragment가 있는 URI·호스트 없는 URI·허용되지 않은 스킴을 거부한다.
+  </p>
+  <pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">redirect_uri = params.get("redirect_uri") or ""
+if not redirect_uri and len(client.redirect_uris) == 1:
+    redirect_uri = client.redirect_uris[0]
+if redirect_uri not in client.redirect_uris:
+    raise InvalidRequestError(
+        "The redirect_uri is not registered for this client.",
+        redirectable=False,
+    )</code></pre>
+  <div class="callout warn">
+    <span class="callout-title"><code>redirectable=False</code>의 의미</span>
+    <span class="chip rfc">RFC 6749 §4.1.2.1</span>: client_id가 틀렸거나 redirect_uri가 등록되지 않았다면 오류를 그 URI로 리다이렉트하면 <strong>안 된다</strong>.
+    그 자체가 오픈 리다이렉트가 되기 때문이다. 그래서 authelia-py는 이 두 오류만은 사용자에게 오류 페이지로 보여주고,
+    이후 단계의 오류(스코프, PKCE 등)는 검증된 redirect_uri로 <code>error=</code>를 돌려보낸다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="tokens">토큰: bearer, 그리고 그 너머</h2>
+
+  <p>
+    <span class="chip rfc">RFC 6750</span>은 bearer 토큰을 이렇게 정의한다. "토큰을 가진 어떤 당사자든(bearer) 그것을 사용할 수 있으며,
+    암호학적 키를 소유했음을 증명할 필요가 없다." 현금과 같다. 그래서 RFC 6750은 전달 방법을 세 가지로 정하면서
+    <code>Authorization: Bearer</code> 헤더를 권장하고, 폼 본문은 제한적으로, URI 쿼리 파라미터는 로그·Referer 노출 때문에 사실상 금지에 가깝게 다룬다.
+    실패 시에는 <code>WWW-Authenticate: Bearer error="invalid_token"</code> 형식의 챌린지를 돌려준다.
+  </p>
+
+  <h3>불투명 토큰 vs 자기완결 토큰</h3>
+  <p>
+    RFC 6749는 access token의 형식을 정하지 않는다. 구현은 크게 두 갈래다. <strong>불투명(opaque) 토큰</strong>은 무작위 문자열이고 의미는 AS의 저장소에 있다.
+    RS는 introspection(<span class="chip rfc">RFC 7662</span>)으로 묻거나 AS와 저장소를 공유해야 한다. 즉시 폐기가 쉽다.
+    <strong>자기완결(self-contained) 토큰</strong>은 보통 서명된 JWT로, RS가 AS에 묻지 않고 서명과 만료만 확인한다. 확장성은 좋지만 폐기가 어렵다.
+    이 형식을 표준화한 것이 <span class="chip rfc">RFC 9068</span> JWT Profile for Access Tokens(2021)다.
+  </p>
+  <p>
+    authelia-py는 불투명 토큰을 택했다. <code>authelia_at_</code> 접두사 + 32바이트 난수이며, DB에는 원문이 아니라
+    <code>OIDC_HMAC_SECRET</code>으로 계산한 HMAC 다이제스트만 저장한다. DB가 유출돼도 토큰을 재구성할 수 없고, 폐기는 행 하나를 갱신하면 끝난다.
+    접두사는 비밀 스캐너(예: 깃 저장소 시크릿 탐지)가 토큰을 알아보게 하는 실용적 장치다.
+  </p>
+  <pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">ACCESS_PREFIX = "authelia_at_"
+REFRESH_PREFIX = "authelia_rt_"
+
+def _digest(self, token: str) -&gt; str:
+    return token_digest(token, self._secret)   # HMAC — DB에는 원문이 없다</code></pre>
+
+  <h3>송신자 제한(sender-constrained) 토큰</h3>
+  <p>
+    bearer의 근본적 약점을 줄이는 방법은 토큰을 특정 키에 묶는 것이다. <span class="chip rfc">RFC 8705</span>(2020)는 클라이언트 TLS 인증서의
+    지문을 토큰에 묶고, RS가 같은 인증서로 들어온 요청만 받는다. 인프라 요구가 크다. <span class="chip rfc">RFC 9449</span> DPoP(2023)는 애플리케이션 계층에서
+    같은 일을 한다. 클라이언트가 키쌍을 만들고, 요청마다 메서드·URL·시각을 담은 작은 JWT(DPoP proof)에 서명해 붙인다.
+    아이러니하게도 OAuth 1.0이 서명으로 하려던 일을 더 좁은 범위로, 더 다루기 쉬운 형식으로 되살린 셈이다.
+    authelia-py는 둘 다 구현하지 않는다. refresh 회전과 짧은 수명이 현재의 방어선이다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2 id="security">위협 모델에서 Security BCP로</h2>
+
+  <div class="timeline">
+    <div class="ev major"><div class="when">2012-10</div><div class="what">RFC 6749 / 6750</div><div class="desc">§10 보안 고려사항이 있으나 실전 공격 대응은 추상적.</div></div>
+    <div class="ev"><div class="when">2013-01</div><div class="what">RFC 6819 Threat Model and Security Considerations</div><div class="desc">위협을 체계적으로 열거한 정보성 문서.</div></div>
+    <div class="ev ok"><div class="when">2015-09</div><div class="what">RFC 7636 PKCE</div><div class="desc">공개 클라이언트(모바일)의 code 가로채기 대응으로 출발.</div></div>
+    <div class="ev bad"><div class="when">2016 무렵</div><div class="what">믹스업(mix-up) 공격 등 학계의 형식 분석</div><div class="desc">여러 AS를 쓰는 클라이언트를 속이는 공격이 보고된다.</div></div>
+    <div class="ev"><div class="when">2017-10</div><div class="what">RFC 8252 OAuth 2.0 for Native Apps</div><div class="desc">임베디드 웹뷰 금지, 외부 브라우저 + PKCE.</div></div>
+    <div class="ev major"><div class="when">2025-01</div><div class="what">RFC 9700 Best Current Practice for OAuth 2.0 Security</div><div class="desc">수년간의 초안을 거쳐 BCP로 발행. 사실상 "지금 OAuth를 쓰는 법".</div></div>
+  </div>
+
+  <h3>authorization code 가로채기와 PKCE</h3>
+  <p>
+    PKCE(Proof Key for Code Exchange, "픽시")는 모바일에서 시작됐다. 여러 앱이 같은 커스텀 URL 스킴을 등록할 수 있는 OS에서는 악성 앱이
+    콜백을 가로채 code를 받을 수 있다. 공개 클라이언트라 토큰 엔드포인트에서 클라이언트 인증도 없으니, code만 있으면 교환이 된다.
+    PKCE는 1.0a의 verifier 아이디어를 클라이언트 쪽에서 다시 만든다. 흐름을 시작할 때 클라이언트가 비밀 <code>code_verifier</code>를 만들고
+    그 해시(<code>code_challenge</code>)만 인가 요청에 싣는다. 토큰 교환 때 원본 verifier를 내야 한다. code를 가로챈 쪽은 verifier를 모른다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 270" role="img" aria-label="PKCE 동작 원리">
+      <rect class="box-accent" x="20" y="30" width="236" height="90" rx="10"/>
+      <text class="t-b" x="36" y="56">클라이언트 (흐름 시작)</text>
+      <text class="t-m" x="36" y="80">verifier = 난수 43~128자</text>
+      <text class="t-m" x="36" y="102">challenge = B64URL(SHA256(v))</text>
+      <rect class="box-violet" x="320" y="30" width="220" height="90" rx="10"/>
+      <text class="t-b" x="336" y="56">인가 서버 /authorize</text>
+      <text class="t-s" x="336" y="80">challenge를 code와 함께 저장</text>
+      <text class="t-s" x="336" y="102">(프런트 채널엔 해시만 노출)</text>
+      <rect class="box-violet" x="320" y="160" width="220" height="90" rx="10"/>
+      <text class="t-b" x="336" y="186">인가 서버 /token</text>
+      <text class="t-s" x="336" y="210">SHA256(제시된 verifier)</text>
+      <text class="t-s" x="336" y="230">== 저장된 challenge ?</text>
+      <rect class="box-green" x="20" y="160" width="220" height="90" rx="10"/>
+      <text class="t-b" x="36" y="186">정당한 클라이언트</text>
+      <text class="t-s" x="36" y="210">code + verifier 제시</text>
+      <text class="t-s" x="36" y="230">→ 토큰 발급</text>
+      <rect class="box-red" x="620" y="160" width="220" height="90" rx="10"/>
+      <text class="t-b" x="636" y="186">code를 가로챈 공격자</text>
+      <text class="t-s" x="636" y="210">code는 있지만 verifier 없음</text>
+      <text class="t-s" x="636" y="230">→ invalid_grant</text>
+      <path class="ln-accent" d="M256 75 H318" marker-end="url(#arrow-accent)"/><text class="t-s" x="260" y="66">challenge</text>
+      <path class="ln-green" d="M240 205 H318" marker-end="url(#arrow-green)"/><text class="t-s" x="250" y="196">verifier</text>
+      <path class="ln-red" d="M620 205 H542" marker-end="url(#arrow-red)"/><text class="t-s" x="556" y="196">code만</text>
+    </svg>
+    <figcaption>그림 7-11. PKCE. 해시의 일방향성 덕분에 프런트 채널에서 challenge를 본 사람도 verifier를 만들 수 없다.</figcaption>
+  </figure>
+
+  <p>
+    PKCE는 이후 기대보다 훨씬 큰 역할을 맡았다. 기밀 클라이언트에서도 <strong>code 주입(authorization code injection)</strong>을 막는다는 사실이 알려진 것이다.
+    공격자가 훔친 code를 자기 브라우저 세션의 콜백에 주입하면, 클라이언트는 자기 세션에 저장된(공격자 세션의) verifier로 교환을 시도하므로 실패한다.
+    그래서 RFC 9700은 공개 클라이언트에 PKCE를 MUST, 기밀 클라이언트에도 SHOULD로 요구하고, 해시 방식인 <code>S256</code>을 쓰게 한다.
+    <code>plain</code>은 challenge가 곧 verifier라 프런트 채널 노출에 무력하다.
+  </p>
+  <p>
+    authelia-py는 이를 설정으로 조절한다. <code>enforce_pkce</code>의 기본값은 <code>public_clients_only</code>이고 <code>always</code>로 올릴 수 있다.
+    <code>plain</code>은 <code>enable_pkce_plain_challenge</code>를 켜지 않으면 거부하며, verifier 형식(43~128자의 unreserved 문자)도 검증한다.
+    9장에서 자세히 다룬다.
+  </p>
+
+  <h3>믹스업 공격과 <code>iss</code> 응답 파라미터</h3>
+  <p>
+    클라이언트가 여러 인가 서버(예: 회사 IdP와 외부 소셜 로그인)를 쓸 때, 공격자가 통제하는 AS가 끼어 있으면 클라이언트가 정직한 AS에서 받은 code를
+    공격자 AS의 토큰 엔드포인트로 보내도록 속일 수 있다. 콜백 응답만 봐서는 "이 code가 어느 AS에서 왔는지" 알 수 없기 때문이다.
+    <span class="chip rfc">RFC 9207</span>(2022)은 인가 응답에 <code>iss</code> 파라미터를 넣어 클라이언트가 출처를 확인하게 한다.
+    authelia-py는 모든 인가 응답에 <code>iss</code>를 넣는다.
+  </p>
+  <pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">params = {"code": code}
+if request.state:
+    params["state"] = request.state
+params["iss"] = self._issuer</code></pre>
+
+  <h3>RFC 9700의 요점 정리</h3>
+  <table>
+    <thead><tr><th>권고</th><th>막는 공격</th><th>authelia-py</th></tr></thead>
+    <tbody>
+      <tr><td>redirect_uri 정확 일치</td><td>오픈 리다이렉트를 통한 code·토큰 유출</td><td>문자열 정확 일치</td></tr>
+      <tr><td>PKCE (S256)</td><td>code 가로채기, code 주입</td><td>공개 클라이언트 필수, 설정으로 전체 필수</td></tr>
+      <tr><td>implicit 금지</td><td>토큰 유출·주입</td><td><code>response_type=code</code>만</td></tr>
+      <tr><td>ROPC 금지</td><td>자격 증명 노출, MFA 우회</td><td>미지원</td></tr>
+      <tr><td>refresh token 회전 또는 송신자 제한</td><td>refresh token 탈취</td><td>항상 회전 + 재사용 시 grant 폐기</td></tr>
+      <tr><td>믹스업 대응(<code>iss</code> 또는 AS별 redirect_uri)</td><td>mix-up</td><td>인가 응답에 <code>iss</code></td></tr>
+      <tr><td>access token 권한 최소화(audience 제한)</td><td>토큰 재사용(다른 RS에)</td><td>클라이언트별 <code>audience</code> 화이트리스트</td></tr>
+      <tr><td>쿼리 파라미터로 토큰 전달 금지</td><td>로그·Referer 유출</td><td>Bearer 헤더 사용</td></tr>
+      <tr><td>클라이언트 인증에 비대칭 방식 권장</td><td>공유 비밀 유출</td><td><code>private_key_jwt</code> 지원</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===================================================================== -->
+  <h2 id="ecosystem">확장 RFC 생태계 지도</h2>
+
+  <p>
+    RFC 6749가 "프레임워크"로 남겨둔 빈칸은 이후 RFC들이 하나씩 메웠다. OAuth를 깊이 이해한다는 건 사실상 이 지도를 머릿속에 갖는 것이다.
+    아래 그림에서 진한 테두리가 authelia-py가 구현한 것이다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 880 470" role="img" aria-label="OAuth 확장 RFC 지도">
+      <rect class="box-accent" x="340" y="200" width="200" height="66" rx="10"/>
+      <text class="t-b" x="356" y="228">RFC 6749 · 6750</text><text class="t-s" x="356" y="250">Framework · Bearer (2012)</text>
+
+      <text class="t-accent" x="20" y="24">엔드포인트 확장</text>
+      <rect class="box-green" x="20" y="36" width="190" height="48" rx="8"/><text class="t" x="32" y="58">7009 Revocation</text><text class="t-s" x="32" y="76">토큰 폐기 (2013)</text>
+      <rect class="box-green" x="20" y="94" width="190" height="48" rx="8"/><text class="t" x="32" y="116">7662 Introspection</text><text class="t-s" x="32" y="134">토큰 상태 조회 (2015)</text>
+      <rect class="box-green" x="20" y="152" width="190" height="48" rx="8"/><text class="t" x="32" y="174">8414 AS Metadata</text><text class="t-s" x="32" y="192">디스커버리 (2018)</text>
+
+      <text class="t-accent" x="670" y="24">요청 보호</text>
+      <rect class="box-green" x="670" y="36" width="190" height="48" rx="8"/><text class="t" x="682" y="58">7636 PKCE</text><text class="t-s" x="682" y="76">code 바인딩 (2015)</text>
+      <rect class="box-green" x="670" y="94" width="190" height="48" rx="8"/><text class="t" x="682" y="116">9126 PAR</text><text class="t-s" x="682" y="134">요청 사전 등록 (2021)</text>
+      <rect class="box-green" x="670" y="152" width="190" height="48" rx="8"/><text class="t" x="682" y="174">9207 iss 파라미터</text><text class="t-s" x="682" y="192">믹스업 방지 (2022)</text>
+      <rect class="box" x="670" y="210" width="190" height="48" rx="8"/><text class="t" x="682" y="232">9101 JAR</text><text class="t-s" x="682" y="250">서명된 요청 객체</text>
+
+      <text class="t-accent" x="20" y="290">클라이언트·자격 증명</text>
+      <rect class="box-green" x="20" y="302" width="190" height="48" rx="8"/><text class="t" x="32" y="324">7523 JWT Assertion</text><text class="t-s" x="32" y="342">private_key_jwt (2015)</text>
+      <rect class="box" x="20" y="360" width="190" height="48" rx="8"/><text class="t" x="32" y="382">7591 Dynamic Reg.</text><text class="t-s" x="32" y="400">동적 클라이언트 등록</text>
+      <rect class="box" x="20" y="418" width="190" height="48" rx="8"/><text class="t" x="32" y="440">8628 Device Grant</text><text class="t-s" x="32" y="458">TV·CLI (2019)</text>
+
+      <text class="t-accent" x="670" y="290">토큰 형식·제한</text>
+      <rect class="box" x="670" y="302" width="190" height="48" rx="8"/><text class="t" x="682" y="324">9068 JWT AT Profile</text><text class="t-s" x="682" y="342">자기완결 토큰 (2021)</text>
+      <rect class="box" x="670" y="360" width="190" height="48" rx="8"/><text class="t" x="682" y="382">8707 Resource Ind.</text><text class="t-s" x="682" y="400">resource 파라미터</text>
+      <rect class="box" x="670" y="418" width="190" height="48" rx="8"/><text class="t" x="682" y="440">8705 mTLS · 9449 DPoP</text><text class="t-s" x="682" y="458">송신자 제한</text>
+
+      <text class="t-accent" x="300" y="330">보안 지침</text>
+      <rect class="box-amber" x="300" y="342" width="280" height="48" rx="8"/><text class="t" x="312" y="364">6819 위협 모델 → 9700 Security BCP</text><text class="t-s" x="312" y="382">2013 → 2025</text>
+      <rect class="box-violet" x="300" y="402" width="280" height="56" rx="8"/><text class="t" x="312" y="426">OAuth 2.1 (IETF 초안)</text><text class="t-s" x="312" y="446">6749 + BCP + PKCE를 하나로 통합</text>
+
+      <rect class="box-violet" x="300" y="40" width="280" height="56" rx="8"/><text class="t" x="312" y="64">OpenID Connect Core 1.0</text><text class="t-s" x="312" y="84">OAuth 위의 인증 계층 (8장)</text>
+      <path class="ln" d="M440 96 V198" marker-end="url(#arrow)"/>
+      <path class="ln" d="M210 120 Q280 160 338 220" marker-end="url(#arrow)"/>
+      <path class="ln" d="M668 120 Q600 160 542 220" marker-end="url(#arrow)"/>
+      <path class="ln" d="M210 326 Q280 300 338 256" marker-end="url(#arrow)"/>
+      <path class="ln" d="M668 326 Q600 300 542 256" marker-end="url(#arrow)"/>
+      <path class="ln" d="M440 340 V268" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>그림 7-12. OAuth 2.0 확장 RFC 지도. 초록 = authelia-py 구현, 흰색 = 미구현. 연도는 RFC 발행 연도.</figcaption>
+  </figure>
+
+  <div class="cards">
+    <div class="card"><span class="tag">RFC 7009</span><h4>Token Revocation</h4><p>클라이언트가 로그아웃 시 토큰을 능동적으로 폐기. 모르는 토큰에도 200을 준다(존재 여부 노출 방지).</p></div>
+    <div class="card"><span class="tag">RFC 7662</span><h4>Token Introspection</h4><p>RS가 불투명 토큰의 유효성·스코프·주체를 AS에 묻는다. 비활성은 <code>{"active": false}</code> 하나뿐.</p></div>
+    <div class="card"><span class="tag">RFC 8414</span><h4>AS Metadata</h4><p>OIDC Discovery를 OAuth 일반으로 끌어온 것. <code>/.well-known/oauth-authorization-server</code>.</p></div>
+    <div class="card"><span class="tag">RFC 7523</span><h4>JWT Bearer / Client Assertion</h4><p>공유 비밀 대신 개인키로 서명한 JWT로 클라이언트를 인증. <code>jti</code>로 재전송 방지.</p></div>
+    <div class="card"><span class="tag">RFC 9126</span><h4>PAR</h4><p>인가 요청 파라미터를 백 채널로 먼저 보내 <code>request_uri</code>만 프런트 채널에 태운다. 변조·노출 차단.</p></div>
+    <div class="card"><span class="tag">RFC 8707</span><h4>Resource Indicators</h4><p><code>resource</code> 파라미터로 토큰의 대상 RS를 지정. authelia-py는 비슷한 목적을 비표준 <code>audience</code> 파라미터로 다룬다.</p></div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="oauth21">OAuth 2.1: 10년치 교훈의 통합</h2>
+  <p>
+    RFC 6749를 지금 그대로 읽으면 함정이 많다. implicit과 ROPC가 버젓이 있고, PKCE는 별도 문서에 있으며, redirect_uri 비교 규칙은 느슨하다.
+    올바르게 구현하려면 6749, 6750, 6819, 7636, 8252, 9700을 모두 겹쳐 읽어야 한다. IETF OAuth 워킹그룹의 OAuth 2.1 초안
+    (<code>draft-ietf-oauth-v2-1</code>)은 새 기능을 추가하지 않고, 이 문서들을 하나로 합치면서 안전하지 않은 선택지를 제거한다.
+    이 글을 쓰는 시점에도 RFC가 아닌 초안 상태이므로 세부 사항은 바뀔 수 있다.
+  </p>
+  <div class="compare">
+    <div class="bad">
+      <h4>OAuth 2.0 (RFC 6749 원문)</h4>
+      <ul>
+        <li>implicit, ROPC 그랜트 존재</li>
+        <li>PKCE는 별도 확장(선택)</li>
+        <li>redirect_uri 비교 방식 느슨</li>
+        <li>bearer 토큰 쿼리 전달 허용</li>
+        <li>refresh token 보호 규정 약함</li>
+      </ul>
+    </div>
+    <div class="good">
+      <h4>OAuth 2.1 (초안)</h4>
+      <ul>
+        <li>implicit, ROPC 제거</li>
+        <li>authorization code에 PKCE 필수</li>
+        <li>redirect_uri 정확 문자열 일치</li>
+        <li>쿼리 파라미터로 bearer 전달 금지</li>
+        <li>공개 클라이언트 refresh token은 송신자 제한 또는 1회용</li>
+      </ul>
+    </div>
+  </div>
+  <p>
+    authelia-py는 기본 설정에서 공개 클라이언트에 대해서만 PKCE를 강제한다는 점(<code>enforce_pkce: public_clients_only</code>)을 빼면
+    OAuth 2.1의 방향과 거의 일치한다. <code>enforce_pkce: always</code>로 바꾸면 그 차이도 없어진다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2 id="authelia-support">authelia-py가 구현한 것과 하지 않은 것</h2>
+  <p>
+    지금까지의 지도를 authelia-py에 겹쳐 보자. 판단 근거는 디스커버리 응답을 만드는 <span class="chip file">app/entrypoints/api/oidc/endpoints.py</span>의
+    <code>_discovery</code>, 요청 검증의 <span class="chip file">app/domain/oidc/services/authorize_service.py</span>, 토큰 발급의
+    <span class="chip file">app/domain/oidc/services/token_service.py</span>, 클라이언트 인증의
+    <span class="chip file">app/domain/oidc/services/client_auth.py</span>, 그리고 <span class="chip file">config.example.yml</span>이다.
+  </p>
+  <pre data-file="app/entrypoints/api/oidc/endpoints.py"><code class="language-python">return DiscoveryResponseSchema(
+    issuer=issuer,
+    authorization_endpoint=issuer + AUTHORIZATION_PATH,
+    token_endpoint=issuer + TOKEN_PATH,
+    # ...
+    pushed_authorization_request_endpoint=issuer + PAR_PATH,
+    require_pushed_authorization_requests=config.pushed_authorizations.enforce,
+    response_types_supported=["code"],
+    response_modes_supported=["form_post", "query", "fragment"],
+    grant_types_supported=grant_types,
+    subject_types_supported=["public"],
+    # ...
+    code_challenge_methods_supported=methods,          # ["S256"] (+ "plain" 옵션)
+    token_endpoint_auth_methods_supported=auth_methods, # basic, post, private_key_jwt, none
+    prompt_values_supported=["none", "login", "consent"],
+)</code></pre>
+
+  <table>
+    <thead><tr><th>영역</th><th>지원</th><th>미지원 / 비고</th></tr></thead>
+    <tbody>
+      <tr><td>그랜트</td><td>authorization_code, refresh_token, client_credentials</td><td>implicit, ROPC, device_code, token exchange(RFC 8693)</td></tr>
+      <tr><td>response_type</td><td><code>code</code></td><td><code>token</code>, <code>id_token</code>, hybrid(<code>code id_token</code> 등)</td></tr>
+      <tr><td>response_mode</td><td>query, fragment, form_post (클라이언트별 허용 목록)</td><td>JARM(JWT 응답)</td></tr>
+      <tr><td>PKCE</td><td>S256 (plain은 옵션), 클라이언트별/전역 강제</td><td>—</td></tr>
+      <tr><td>요청 보호</td><td>PAR(RFC 9126), 전역·클라이언트별 강제</td><td>Request Object(<code>request</code>, JAR) — 명시적으로 거부</td></tr>
+      <tr><td>클라이언트 인증</td><td>client_secret_basic, client_secret_post, private_key_jwt, none</td><td>client_secret_jwt, tls_client_auth(mTLS)</td></tr>
+      <tr><td>토큰 형식</td><td>불투명 토큰 + HMAC 다이제스트 저장</td><td>JWT access token(RFC 9068)</td></tr>
+      <tr><td>송신자 제한</td><td>—</td><td>mTLS(RFC 8705), DPoP(RFC 9449)</td></tr>
+      <tr><td>토큰 관리</td><td>introspection(RFC 7662), revocation(RFC 7009)</td><td>—</td></tr>
+      <tr><td>메타데이터</td><td>OIDC Discovery + RFC 8414 경로 둘 다</td><td>—</td></tr>
+      <tr><td>믹스업 대응</td><td>인가 응답 <code>iss</code>(RFC 9207)</td><td>—</td></tr>
+      <tr><td>클라이언트 등록</td><td>설정 파일 정적 등록</td><td>Dynamic Client Registration(RFC 7591)</td></tr>
+      <tr><td>대상 제한</td><td>비표준 <code>audience</code> 파라미터 + 클라이언트 화이트리스트</td><td><code>resource</code>(RFC 8707)</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout tip">
+    <span class="callout-title">왜 이렇게 좁게 구현했나</span>
+    authelia-py의 OIDC 프로바이더는 "사내 앱들의 로그인과 API 접근"이라는 범위를 노린다. 그 범위에서 implicit·ROPC·hybrid는 공격면만 늘리고,
+    Dynamic Registration은 관리자가 통제하지 않는 클라이언트를 허용하는 셈이 된다. 구현하지 않은 것 하나하나가 곧 막힌 공격 경로다.
+    반대로 PAR, <code>private_key_jwt</code>, <code>iss</code> 파라미터처럼 비용이 작고 방어 효과가 큰 확장은 적극적으로 넣었다.
+  </div>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>OAuth는 password anti-pattern을 없애려고, 회사별 위임 프로토콜(AuthSub, BBAuth 등)을 하나로 합치며 시작됐다(2007, OAuth Core 1.0).</li>
+      <li>1.0은 TLS 없이도 안전하도록 매 요청을 서명했지만, 구현 난이도와 비밀을 숨길 수 없는 클라이언트 문제로 한계에 부딪혔다. 2009년 세션 고정 공격은 "흐름의 단계를 같은 주체에 묶어야 한다"는 교훈을 남겼다.</li>
+      <li>OAuth 2.0(RFC 6749/6750, 2012)은 서명 대신 TLS + bearer 토큰, AS/RS 분리, 다양한 그랜트를 택해 크게 확산됐지만 "프레임워크"라는 비판을 받았다.</li>
+      <li>원칙: 프런트 채널엔 짧고 일회용인 값만, 토큰은 백 채널로. implicit·ROPC는 이 원칙을 어겨 퇴출 중이다.</li>
+      <li>state(CSRF), redirect_uri 정확 일치, PKCE(가로채기·주입), <code>iss</code>(믹스업), refresh 회전이 RFC 9700과 OAuth 2.1의 핵심이다.</li>
+      <li>authelia-py는 code 그랜트 + PKCE + PAR + <code>private_key_jwt</code> + 불투명 토큰 + 회전으로 이 권고를 거의 그대로 따르고, 위험한 흐름은 아예 구현하지 않았다.</li>
+    </ul>
+  </div>
+
+  <h3>스스로 점검</h3>
+  <details class="qa">
+    <summary>OAuth 1.0a의 <code>oauth_verifier</code>와 OAuth 2.0의 PKCE는 무엇이 같고 무엇이 다른가?</summary>
+    <p>둘 다 "흐름을 시작한 쪽과 완료하는 쪽이 같다"는 것을 증명하는 바인딩 값이다. verifier는 AS가 만들어 승인한 사용자의 브라우저로 전달하므로 "승인한 사람"을 바인딩하고,
+    PKCE의 verifier는 클라이언트가 만들어 자기만 보관하므로 "흐름을 시작한 클라이언트 인스턴스"를 바인딩한다. PKCE는 해시를 써서 프런트 채널에 원본이 노출되지 않게 한다.</p>
+  </details>
+  <details class="qa">
+    <summary>기밀 클라이언트는 토큰 엔드포인트에서 secret으로 인증하는데, 왜 PKCE가 여전히 필요한가?</summary>
+    <p>클라이언트 인증은 "이 클라이언트가 교환한다"만 증명할 뿐, "이 code가 이 브라우저 세션에서 시작한 흐름의 것"임은 증명하지 않는다.
+    공격자가 훔친 code를 자기 세션에 주입하면 정당한 클라이언트가 자기 secret으로 대신 교환해 준다(code 주입). PKCE verifier는 세션에 묶여 있어 이를 막는다.</p>
+  </details>
+  <details class="qa">
+    <summary>authelia-py에서 같은 refresh token으로 동시에 두 요청이 들어오면 어떻게 되는가?</summary>
+    <p>둘 다 <code>used_at</code>이 비어 있는 레코드를 읽을 수 있지만, <code>mark_used</code>는 원자적 갱신이라 하나만 성공한다. 실패한 쪽은
+    재사용으로 간주해 <code>revoke_grant</code>로 grant 전체를 폐기하고 <code>invalid_grant</code>를 돌려준다. 보수적이지만 안전한 선택이다.</p>
+  </details>
+  <details class="qa">
+    <summary>redirect_uri 검증 실패를 왜 redirect_uri로 보내지 않는가?</summary>
+    <p>등록되지 않은 URI로 오류를 리다이렉트하면 인가 서버가 임의 URL로 사용자를 보내는 오픈 리다이렉트가 된다(RFC 6749 §4.1.2.1). 그래서 이 경우만 <code>redirectable=False</code>로 사용자에게 직접 오류를 보여준다.</p>
+  </details>
+</main>
+</body>
+</html>

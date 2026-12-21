@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>03. 비밀번호·디렉터리·1차 인증과 규제 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="03">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 03</div>
+  <h1>비밀번호·디렉터리·1차 인증과 규제</h1>
+  <p class="lead">
+    패스키가 확산되는 지금도 대부분의 로그인은 "아이디 + 비밀번호"로 시작한다. 이 장에서는 비밀번호를 <em>어떻게 저장하는가</em>(해시의 50년 역사),
+    <em>어디에 저장하는가</em>(파일과 LDAP), <em>어떻게 검증하는가</em>(1FA 오케스트레이션), 그리고 <em>무차별 대입을 어떻게 막는가</em>(규제와 타이밍 균일화)를 차례로 본다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>crypt(3)에서 Argon2까지 비밀번호 해시가 진화한 이유 — 공격자 하드웨어와의 군비 경쟁</li>
+      <li>솔트·반복·메모리 하드니스가 각각 무엇을 막는지, Modular Crypt / PHC 문자열 포맷 읽는 법</li>
+      <li><code>password_hashing.py</code>의 다중 알고리즘 검증과 상수 시간 비교, 비밀번호 정책(standard/zxcvbn)</li>
+      <li>X.500에서 LDAP까지, bind/search 인증 패턴과 필터 인젝션 방어</li>
+      <li><code>CredentialService</code>의 순서(규제 → 검증 → 기록)와 그 이유</li>
+      <li>user/ip 모드 규제 알고리즘, 수동 차단·해제 테이블, 사용자 열거·타이밍 공격 방어</li>
+    </ul>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>비밀번호 저장의 역사</h2>
+  <p>
+    비밀번호 해시의 역사는 "공격자가 DB를 훔쳤다"는 가정 위에서 쓰인다. 서버가 침해되지 않는다면 평문 저장도 문제가 없겠지만,
+    현실에서 DB 유출은 "만약"이 아니라 "언제"의 문제다. 목표는 유출 후에도 공격자가 원래 비밀번호를 알아내는 비용을 최대한 높이는 것이다.
+  </p>
+
+  <div class="timeline">
+    <div class="ev bad"><span class="when">1960~70년대</span> · <span class="what">평문 저장</span>
+      <div class="desc">초기 시분할 시스템은 비밀번호 파일을 평문으로 두고 파일 권한에만 의존했다. 파일이 한 번 새면 전부 끝이다.</div></div>
+    <div class="ev major"><span class="when">1979</span> · <span class="what">Unix crypt(3) — Morris &amp; Thompson</span>
+      <div class="desc">"Password Security: A Case History" 논문. DES를 변형해 25회 반복하고, 12비트 <strong>솔트</strong>를 도입했다. 솔트 덕에 같은 비밀번호도 사용자마다 다른 해시가 되어, 미리 계산한 사전 하나로 모든 사용자를 동시에 공격할 수 없게 됐다. 다만 비밀번호 8자 제한, 고정된 반복 횟수가 약점으로 남았다.</div></div>
+    <div class="ev"><span class="when">1994</span> · <span class="what">MD5-crypt (<code>$1$</code>) — Poul-Henning Kamp</span>
+      <div class="desc">FreeBSD에서 DES 수출 규제를 피하고 긴 비밀번호를 허용하기 위해 만든 MD5 기반 방식. <code>$id$salt$hash</code>라는 <strong>Modular Crypt Format</strong>의 시작. 반복 횟수가 고정(1000회)이라 하드웨어 발전을 따라가지 못했고, 저자 스스로 2012년 무렵 더 이상 안전하지 않다고 선언했다.</div></div>
+    <div class="ev major"><span class="when">1999</span> · <span class="what">bcrypt (<code>$2a$</code>) — Provos &amp; Mazières</span>
+      <div class="desc">USENIX 논문 "A Future-Adaptable Password Scheme". Blowfish의 비싼 키 스케줄(Eksblowfish)을 이용하고, <strong>비용 인자(cost)</strong>로 반복 횟수를 2<sup>cost</sup>로 조절한다. "하드웨어가 빨라지면 cost를 올린다"는 적응형 해시 개념을 대중화했다. 입력이 72바이트로 제한된다.</div></div>
+    <div class="ev"><span class="when">2000</span> · <span class="what">PBKDF2 — PKCS #5 v2.0, <span class="chip rfc">RFC 2898</span></span>
+      <div class="desc">RSA Laboratories의 키 유도 함수 표준(현재 <span class="chip rfc">RFC 8018</span>). HMAC을 수만~수십만 번 반복한다. 표준이라 FIPS 인증 환경에서 선호되지만, 연산만 비쌀 뿐 메모리를 거의 쓰지 않아 GPU 병렬 공격에 약하다.</div></div>
+    <div class="ev"><span class="when">2007 무렵</span> · <span class="what">SHA-crypt (<code>$5$</code>/<code>$6$</code>) — Ulrich Drepper</span>
+      <div class="desc">glibc에 들어간 SHA-256/512 기반 crypt. 반복 횟수(rounds)를 조절할 수 있어 리눅스 <code>/etc/shadow</code>의 사실상 기본값이 됐다. 역시 메모리 하드하지는 않다.</div></div>
+    <div class="ev major"><span class="when">2009</span> · <span class="what">scrypt — Colin Percival</span>
+      <div class="desc">Tarsnap 백업 서비스를 위해 설계. 최초의 실용적인 <strong>메모리 하드</strong> 함수로, 계산에 큰 메모리를 요구해 GPU·ASIC의 병렬성 이점을 깎는다. 2016년 <span class="chip rfc">RFC 7914</span>로 표준화.</div></div>
+    <div class="ev bad"><span class="when">2009 · 2012</span> · <span class="what">대형 유출 사건들</span>
+      <div class="desc">RockYou(평문 저장, 3천만 건 이상) 유출은 실제 사용자 비밀번호 분포를 공개해 이후 모든 사전 공격의 기준 데이터가 됐다. 2012년 LinkedIn 유출은 솔트 없는 SHA-1이 얼마나 빨리 깨지는지 보여 줬다.</div></div>
+    <div class="ev major"><span class="when">2013 ~ 2015</span> · <span class="what">Password Hashing Competition (PHC)</span>
+      <div class="desc">AES·SHA-3 공모전처럼 공개 경쟁으로 차세대 비밀번호 해시를 고른 행사. 2015년 Biryukov·Dinu·Khovratovich의 <strong>Argon2</strong>가 우승했다. 경쟁 과정에서 해시 문자열 표기를 통일한 <strong>PHC string format</strong>도 정리됐다.</div></div>
+    <div class="ev ok"><span class="when">2021</span> · <span class="what">Argon2 — <span class="chip rfc">RFC 9106</span></span>
+      <div class="desc">IRTF CFRG 문서로 출판. 세 변형(Argon2d: 데이터 의존 메모리 접근, Argon2i: 데이터 독립, Argon2id: 하이브리드) 중 <strong>Argon2id</strong>를 기본으로 권고한다. OWASP Password Storage Cheat Sheet도 Argon2id를 1순위로 둔다.</div></div>
+  </div>
+
+  <h3>무엇이 무엇을 막는가</h3>
+  <table>
+    <thead><tr><th>기법</th><th>막는 공격</th><th>못 막는 것</th></tr></thead>
+    <tbody>
+      <tr><td>해시(단방향)</td><td>DB를 읽은 사람이 비밀번호를 그대로 사용</td><td>사전·무차별 대입(해시를 계산해 비교)</td></tr>
+      <tr><td>솔트(사용자별 무작위)</td><td>레인보우 테이블, 여러 사용자 동시 공격, "같은 해시 = 같은 비밀번호" 노출</td><td>한 사용자에 집중한 대입</td></tr>
+      <tr><td>반복(work factor)</td><td>시도당 비용을 수만~수십만 배로 → 대입 속도 저하</td><td>병렬 하드웨어(GPU/ASIC)로 비용 상쇄</td></tr>
+      <tr><td>메모리 하드니스</td><td>코어당 메모리가 적은 GPU/ASIC의 병렬 이점 감소</td><td>약한 비밀번호 자체(<code>password123</code>은 어떤 해시로도 금방 나온다)</td></tr>
+      <tr><td>비밀번호 정책</td><td>사전 상위권 비밀번호 사용</td><td>재사용된 비밀번호(다른 사이트 유출)</td></tr>
+      <tr><td>규제·2FA</td><td>온라인 대입, 재사용 비밀번호로의 로그인</td><td>오프라인 공격(유출 후)은 해시가 담당</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="연산 하드 함수와 메모리 하드 함수의 병렬 공격 비용 비교">
+      <rect class="zone" x="10" y="10" width="410" height="280" rx="12"/>
+      <text class="t-accent" x="28" y="38">연산만 비싼 해시 (PBKDF2, SHA-crypt)</text>
+      <text class="t-s" x="28" y="60">GPU 코어 하나가 시도 하나를 맡는다. 메모리는 수백 바이트면 충분.</text>
+      <g>
+        <rect class="box-red" x="40" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="74" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="108" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="142" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="176" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="210" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="244" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="278" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="312" y="80" width="28" height="28" rx="3"/><rect class="box-red" x="346" y="80" width="28" height="28" rx="3"/>
+        <rect class="box-red" x="40" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="74" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="108" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="142" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="176" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="210" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="244" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="278" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="312" y="114" width="28" height="28" rx="3"/><rect class="box-red" x="346" y="114" width="28" height="28" rx="3"/>
+        <rect class="box-red" x="40" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="74" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="108" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="142" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="176" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="210" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="244" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="278" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="312" y="148" width="28" height="28" rx="3"/><rect class="box-red" x="346" y="148" width="28" height="28" rx="3"/>
+      </g>
+      <text class="t" x="40" y="215">= 수천 개 코어가 동시에 서로 다른 후보를 시도</text>
+      <text class="t-s" x="40" y="240">반복 횟수를 올려도 공격자와 서버가 같은 비율로 느려질 뿐,</text>
+      <text class="t-s" x="40" y="258">공격자의 하드웨어 병렬성 이점은 그대로 남는다.</text>
+
+      <rect class="zone" x="440" y="10" width="410" height="280" rx="12"/>
+      <text class="t-accent" x="458" y="38">메모리 하드 해시 (scrypt, Argon2)</text>
+      <text class="t-s" x="458" y="60">시도 하나가 수십 MiB 메모리를 잡고 무작위로 읽고 쓴다.</text>
+      <rect class="box-green" x="470" y="80" width="110" height="96" rx="6"/><text class="t-s" x="480" y="132">64 MiB</text>
+      <rect class="box-green" x="590" y="80" width="110" height="96" rx="6"/><text class="t-s" x="600" y="132">64 MiB</text>
+      <rect class="box-green" x="710" y="80" width="110" height="96" rx="6"/><text class="t-s" x="720" y="132">64 MiB</text>
+      <text class="t" x="470" y="215">= 메모리 대역폭·용량이 병렬 시도 수를 제한</text>
+      <text class="t-s" x="470" y="240">GPU 코어는 많아도 코어당 메모리는 적다.</text>
+      <text class="t-s" x="470" y="258">ASIC으로 만들어도 메모리 비용은 줄일 수 없다.</text>
+    </svg>
+    <figcaption>그림 3-1. 개념도. 메모리 하드 함수는 "공격자의 하드웨어 이점"을 서버와 비슷한 수준으로 끌어내리는 것이 목적이다.</figcaption>
+  </figure>
+
+  <!-- ===================================================================== -->
+  <h2>해시 문자열 읽기: Modular Crypt와 PHC 포맷</h2>
+  <p>
+    해시 문자열은 단순한 해시 값이 아니라 <strong>검증에 필요한 모든 매개변수를 담은 자기 기술(self-describing) 레코드</strong>다.
+    알고리즘·버전·비용·솔트가 함께 들어 있으므로, 설정을 바꿔도 예전 해시를 그대로 검증할 수 있다. authelia-py 예제 사용자 DB의 해시를 분해해 보자.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 900 220" role="img" aria-label="Argon2id PHC 해시 문자열 분해">
+      <text class="t-m" x="20" y="50" style="font-size:15px">$argon2id$v=19$m=65536,t=3,p=4$xUNEoYdB7bXMiRH67xavWw$u/xDh73ArTLgCmaEHCL/kjY3j9O+1VZtrkgFDtN5Dpw</text>
+      <rect class="box-accent" x="18" y="62" width="84" height="8" rx="2"/>
+      <rect class="box-violet" x="106" y="62" width="42" height="8" rx="2"/>
+      <rect class="box-amber" x="152" y="62" width="150" height="8" rx="2"/>
+      <rect class="box-green" x="306" y="62" width="200" height="8" rx="2"/>
+      <rect class="box-red" x="510" y="62" width="340" height="8" rx="2"/>
+      <path class="ln" d="M60 72 V110"/><text class="t-b" x="20" y="128">알고리즘</text><text class="t-s" x="20" y="146">argon2id</text>
+      <path class="ln" d="M127 72 V160"/><text class="t-b" x="100" y="178">버전</text><text class="t-s" x="100" y="196">0x13 = 19</text>
+      <path class="ln" d="M227 72 V110"/><text class="t-b" x="180" y="128">매개변수</text><text class="t-s" x="180" y="146">m=메모리 KiB(64MiB)</text><text class="t-s" x="180" y="162">t=반복, p=병렬도</text>
+      <path class="ln" d="M406 72 V110"/><text class="t-b" x="370" y="128">솔트</text><text class="t-s" x="370" y="146">16바이트, base64(패딩 없음)</text>
+      <path class="ln" d="M680 72 V110"/><text class="t-b" x="640" y="128">해시</text><text class="t-s" x="640" y="146">32바이트 출력</text>
+    </svg>
+    <figcaption>그림 3-2. PHC 문자열 포맷: <code>$id[$v=version][$param=value(,param=value)*][$salt[$hash]]</code>.</figcaption>
+  </figure>
+
+  <p>authelia-py가 검증할 수 있는 형식을 정리하면 다음과 같다.</p>
+  <table>
+    <thead><tr><th>접두사</th><th>알고리즘</th><th>구현</th><th>예</th></tr></thead>
+    <tbody>
+      <tr><td><code>$argon2id$</code>, <code>$argon2i$</code></td><td>Argon2</td><td>argon2-cffi</td><td><code>$argon2id$v=19$m=65536,t=3,p=4$salt$hash</code></td></tr>
+      <tr><td><code>$2a$</code> <code>$2b$</code> <code>$2y$</code></td><td>bcrypt</td><td>bcrypt</td><td><code>$2b$12$&lt;22자 솔트&gt;&lt;31자 해시&gt;</code></td></tr>
+      <tr><td><code>$pbkdf2$</code>, <code>-sha256</code>, <code>-sha512</code></td><td>PBKDF2-HMAC</td><td>hashlib (passlib 호환 레이아웃)</td><td><code>$pbkdf2-sha512$310000$salt$hash</code></td></tr>
+      <tr><td><code>$scrypt$</code></td><td>scrypt</td><td>hashlib</td><td><code>$scrypt$ln=16,r=8,p=1$salt$hash</code></td></tr>
+      <tr><td><code>$5$</code> / <code>$6$</code></td><td>SHA-256/512-crypt</td><td>libpass(passlib 포크)</td><td><code>$6$rounds=50000$salt$hash</code></td></tr>
+      <tr><td><code>$plaintext$</code></td><td>평문</td><td><code>hmac.compare_digest</code></td><td>개발용 OIDC client secret 전용</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout note">
+    <span class="callout-title">bcrypt의 <code>$2a$</code> · <code>$2b$</code> · <code>$2y$</code></span>
+    원래 <code>$2a$</code> 하나였는데, 2011년 무렵 PHP의 crypt_blowfish 구현에서 8비트 문자 처리 버그가 발견되어 수정판을 <code>$2y$</code>로 구분했고,
+    2014년 무렵 OpenBSD 구현에서 길이 카운터 버그가 발견되어 <code>$2b$</code>가 생겼다. 알고리즘은 같고 "어느 버그 수정판으로 만든 해시인가"의 표시다. 그래서 검증 시에는 셋을 모두 받는다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>authelia-py의 해시 구현</h2>
+  <p>
+    <span class="chip file">app/domain/user/services/password_hashing.py</span>는 두 개의 공개 함수를 가진다. <code>hash_password</code>는 <strong>설정된 한 알고리즘</strong>으로 새 해시를 만들고,
+    <code>verify_password</code>는 <strong>저장된 문자열의 접두사</strong>를 보고 알고리즘을 고른다. 이 비대칭 덕분에 bcrypt로 운영하던 조직이 설정을 argon2로 바꾸면,
+    기존 사용자는 그대로 로그인하고 비밀번호를 바꾸는 순간부터 argon2 해시로 옮겨 간다.
+  </p>
+  <pre data-file="app/domain/user/services/password_hashing.py"><code class="language-python">def verify_password(password: str, encoded: str) -&gt; bool:
+    """Constant-time check of ``password`` against a stored hash.
+
+    Raises ``UnsupportedHashError`` for an unknown scheme (a configuration problem, not a
+    wrong password).
+    """
+    if not encoded.startswith("$"):
+        raise UnsupportedHashError("hash must be in modular crypt format")
+    scheme = encoded[1:].split("$", 1)[0]
+    if scheme.startswith("argon2"):
+        try:
+            return PasswordHasher().verify(encoded, password)
+        except VerificationError:
+            return False
+        except InvalidHashError as exc:
+            raise UnsupportedHashError("malformed argon2 hash") from exc
+    # ... bcrypt ...
+    if scheme in _PBKDF2_DIGESTS:
+        try:
+            _, _, iterations, salt, digest = encoded.split("$")
+            expected = _ab64_decode(digest)
+            actual = hashlib.pbkdf2_hmac(
+                _PBKDF2_DIGESTS[scheme], password.encode(),
+                _ab64_decode(salt), int(iterations), len(expected),
+            )
+        except ValueError as exc:
+            raise UnsupportedHashError("malformed pbkdf2 hash") from exc
+        return hmac.compare_digest(actual, expected)
+    # ... scrypt, sha2crypt, plaintext ...
+    raise UnsupportedHashError(f"unsupported hash scheme {scheme!r}")</code></pre>
+
+  <p>읽을 때 주목할 점:</p>
+  <ul>
+    <li><strong>"틀린 비밀번호"와 "깨진 해시"를 구분한다.</strong> 전자는 <code>False</code>, 후자는 <code>UnsupportedHashError</code>다. 사용자 DB의 오타 난 해시가 "모두 비밀번호 틀림"으로 보이면 장애 원인을 찾기 어렵다. 이 예외는 백엔드 오류(<code>UserBackendError</code>) → <code>ServiceUnavailableError</code>(503)로 올라간다.</li>
+    <li><strong>상수 시간 비교.</strong> 직접 계산한 다이제스트는 <code>==</code>가 아니라 <code>hmac.compare_digest</code>로 비교한다. <code>==</code>는 첫 불일치 바이트에서 멈추므로 응답 시간이 "몇 바이트가 맞았는지"를 흘린다.</li>
+    <li><strong>argon2 검증은 기본 생성자로.</strong> <code>PasswordHasher().verify</code>는 매개변수를 해시 문자열에서 읽으므로 현재 설정과 무관하게 옛 해시를 검증한다.</li>
+    <li><strong>scrypt의 <code>maxmem=2**28</code></strong>. hashlib 기본 메모리 상한(32MiB)으로는 <code>n=2^16, r=8</code>(약 64MiB)을 계산할 수 없어 256MiB로 올렸다.</li>
+  </ul>
+
+  <h3>기본 매개변수</h3>
+  <pre data-file="app/infrastructure/config.py"><code class="language-python">class PasswordHashingConfig(_Section):
+    algorithm: Literal["argon2", "bcrypt", "pbkdf2", "scrypt", "sha2crypt"] = "argon2"
+    argon2_time_cost: int = 3
+    argon2_memory_cost: int = 65536
+    argon2_parallelism: int = 4
+    bcrypt_cost: int = Field(default=12, ge=10, le=31)
+    pbkdf2_iterations: int = 310000
+    sha2crypt_variant: Literal["sha256", "sha512"] = "sha512"
+    sha2crypt_iterations: int = Field(default=50000, ge=1000, le=999999999)</code></pre>
+  <p>
+    argon2 기본값(t=3, m=64MiB, p=4)은 <span class="chip rfc">RFC 9106 §4</span>가 메모리가 제한된 환경에 권고하는 두 번째 옵션과 같다.
+    bcrypt는 하한을 10으로 걸어 실수로 낮은 비용을 쓰지 못하게 했다. PBKDF2 31만 회는 OWASP가 2021년판에서 PBKDF2-HMAC-SHA256에 권고했던 값과 같은 수준이다(이후 개정판은 더 높였다).
+  </p>
+
+  <div class="callout danger">
+    <span class="callout-title">운영 주의: 해시 비용 = 서버 CPU·메모리 비용</span>
+    argon2 한 번에 64MiB를 쓰므로 동시 로그인 100건이면 순간 6.4GiB다. 비밀번호 검증은 <code>asyncio.to_thread</code>로 워커 스레드에서 돌아(이벤트 루프는 막지 않지만)
+    기본 스레드 풀 크기만큼 병렬 실행된다. 공격자가 로그인 엔드포인트를 두드리면 이것이 곧 자원 고갈 공격이 된다. 규제와 요청 수 제한이 함께 있어야 하는 이유다.
+  </div>
+
+  <div class="callout warn">
+    <span class="callout-title">bcrypt의 72바이트 한계</span>
+    bcrypt는 입력의 앞 72바이트만 사용한다. 과거 라이브러리(bcrypt 4 이하, htpasswd, passlib)는 조용히 잘라냈지만, bcrypt 5.x는 72바이트를 넘으면 <code>ValueError</code>를 던진다.
+    authelia-py는 두 방향을 다르게 처리한다(<span class="chip file">app/domain/user/services/password_hashing.py</span>).
+    <ul>
+      <li><strong>검증</strong> — 비밀번호를 앞 72바이트로 잘라 <code>checkpw</code>에 넘긴다. 기존 해시는 어차피 72바이트 이하 입력으로 만들어졌으므로 결과가 예전 동작과 같고,
+        긴 비밀번호가 "해시 손상(503)"이 아니라 일반적인 일치/불일치(200/401)로 처리된다.</li>
+      <li><strong>새 해시</strong> — 72바이트를 넘으면 잘라내지 않고 <code>PasswordTooLongError</code>로 거부한다. 사용자는 뒷부분도 비밀번호에 포함된다고 믿기 때문이다.
+        <code>UserService.reset_password</code>가 이를 <code>PasswordPolicyError("Password is too long.")</code>(400)로 바꾸고, CLI <code>crypto hash</code>는 오류로 종료한다.</li>
+    </ul>
+    UTF-8에서 한글 한 글자는 3바이트이므로 한글로는 24자가 한계다. argon2(기본값)에는 이런 제한이 없다.
+  </div>
+
+  <h3>비밀번호 정책: 구성 규칙에서 강도 추정으로</h3>
+  <p>
+    "대문자·숫자·특수문자 각 1개 이상" 같은 구성 규칙(composition rules)은 오랫동안 표준처럼 쓰였지만, 실제로는 <code>Password1!</code> 같은 예측 가능한 패턴을 낳는다.
+    NIST SP 800-63B(2017)는 구성 규칙과 주기적 강제 변경을 권장하지 않는 쪽으로 돌아섰고, 대신 최소 길이와 유출 비밀번호·사전 단어 차단을 권했다.
+  </p>
+  <p>
+    authelia-py는 두 정책을 모두 제공한다(<span class="chip file">app/domain/user/services/password_policy.py</span>).
+  </p>
+  <div class="compare">
+    <div>
+      <h4><code>standard</code> — 구성 규칙</h4>
+      <p>최소/최대 길이, 대·소문자, 숫자, 특수문자 요구. 위반한 규칙마다 별도 번역 메시지를 모아 한 번에 보여 준다(<code>PasswordPolicyError.problems</code>). 규정 준수 요구가 있는 조직용.</p>
+    </div>
+    <div>
+      <h4><code>zxcvbn</code> — 강도 추정</h4>
+      <p>Dropbox가 2012년 무렵 공개한 zxcvbn은 사전 단어, 키보드 패턴(qwerty), 반복, 날짜, l33t 치환 등을 찾아 "추측에 필요한 시도 수"를 0~4점으로 추정한다.
+      사용자명·표시 이름·이메일을 <code>user_inputs</code>로 넘겨 "내 이름이 들어간 비밀번호"도 약하게 판정한다.</p>
+    </div>
+  </div>
+  <pre data-file="app/domain/user/services/password_policy.py"><code class="language-python">elif zx.enabled:
+    # zxcvbn only looks at the first 72 characters for performance.
+    result = zxcvbn(password[:72], user_inputs=user_inputs or [])
+    if result["score"] &lt; zx.min_score:
+        raise PasswordPolicyError(N_("Password is too weak."))</code></pre>
+  <p>
+    <code>[:72]</code>는 성능 방어다. zxcvbn의 패턴 매칭은 입력 길이에 대해 비선형으로 느려질 수 있어, 아주 긴 입력이 CPU를 잡아먹는 것을 막는다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>사용자는 어디에 있는가: 파일과 LDAP</h2>
+  <p>
+    사용자 저장소는 <code>UserBackend</code> 프로토콜 뒤에 숨는다. 이 코드베이스에서 몇 안 되는 "포트와 어댑터" 지점이다.
+  </p>
+  <pre data-file="app/domain/user/repositories/user_backend.py"><code class="language-python">class UserBackendError(Exception):
+    """The backend itself failed (file unreadable, LDAP down) — not a bad password."""
+
+
+class UserBackend(Protocol):
+    """Contract shared by the file and LDAP user repositories."""
+
+    async def check_password(self, username: str, password: str) -&gt; bool:
+        """True when the credentials are valid and the account is enabled."""
+    async def get_details(self, username: str) -&gt; UserDetailsSchema | None: ...
+    async def update_password(self, username: str, new_password: str) -&gt; None: ...
+    async def ping(self) -&gt; None: ...</code></pre>
+  <p>
+    여기서도 "비밀번호 틀림(<code>False</code>)"과 "백엔드 고장(<code>UserBackendError</code>)"이 구분된다. LDAP 서버가 내려갔을 때 모든 로그인이 "비밀번호 틀림"으로 처리되면
+    규제 로그에 실패가 쌓여 장애가 끝난 뒤 정상 사용자들이 줄줄이 차단되는 2차 장애가 생긴다. 고장은 503으로 올라가고 실패로 기록되지 않는다.
+  </p>
+
+  <h3>파일 백엔드</h3>
+  <p>
+    <span class="chip file">app/domain/user/repositories/file_user_repository.py</span>는 Authelia의 <code>users_database.yml</code> 형식을 읽는다. 소규모 배포·테스트에 충분하며 몇 가지 견고성 장치를 갖췄다.
+  </p>
+  <ul>
+    <li><strong>mtime 기반 캐시</strong>: 파일 수정 시각이 바뀔 때만 다시 파싱한다. 캐시는 클래스 변수라 요청마다 새로 만드는 레포지토리 인스턴스 사이에 공유된다.</li>
+    <li><strong>원자적 쓰기</strong>: 비밀번호 변경 시 같은 디렉터리에 임시 파일을 쓰고 <code>os.replace</code>로 바꿔치기한다. 중간에 죽어도 반쯤 쓰인 사용자 DB가 남지 않는다. 원래 파일 권한도 복사한다.</li>
+    <li><strong>스레드 오프로딩</strong>: 디스크 I/O와 해시 검증을 <code>asyncio.to_thread</code>로 돌려 이벤트 루프를 막지 않는다.</li>
+    <li><strong>선택적 이메일·대소문자 무시 검색</strong>: <code>search_email</code>, <code>search_case_insensitive</code>. 정확한 키 일치가 먼저이고, 표준 사용자명(<code>name</code>)을 돌려줘 이후 세션이 일관된 이름을 쓰게 한다.</li>
+  </ul>
+
+  <h3>LDAP: 40년 된 디렉터리 프로토콜</h3>
+  <div class="callout history">
+    <span class="callout-title">X.500에서 LDAP으로</span>
+    1988년 ITU-T(당시 CCITT)는 전 세계 통합 디렉터리를 목표로 <strong>X.500</strong> 표준을 냈다. 클라이언트가 쓰는 프로토콜 DAP는 OSI 스택 전체를 요구해 무거웠다.
+    미시간 대학교의 Tim Howes 등이 TCP/IP 위에서 동작하는 "가벼운" 접근 프로토콜을 설계한 것이 <strong>LDAP</strong>(<span class="chip rfc">RFC 1487</span>, 1993)이다.
+    처음엔 X.500 서버 앞의 게이트웨이였지만 곧 독립 서버(slapd → OpenLDAP)가 생겼다. LDAPv3(<span class="chip rfc">RFC 2251</span>, 1997)를 거쳐 현재는 <span class="chip rfc">RFC 4510</span>~<span class="chip rfc">RFC 4519</span>(2006)가 기술 명세다.
+    Microsoft Active Directory(Windows 2000)가 LDAP을 기본 인터페이스로 채택하면서 기업 사용자 디렉터리의 사실상 표준이 됐다. X.500의 유산은 DN(<code>uid=john,ou=users,dc=example,dc=com</code>) 같은 이름 체계에 남아 있다.
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 860 280" role="img" aria-label="LDAP 디렉터리 정보 트리 예시">
+      <rect class="box-accent" x="330" y="10" width="200" height="40" rx="6"/><text class="t-m" x="350" y="35">dc=example,dc=com</text>
+      <rect class="box" x="160" y="90" width="160" height="40" rx="6"/><text class="t-m" x="190" y="115">ou=users</text>
+      <rect class="box" x="540" y="90" width="160" height="40" rx="6"/><text class="t-m" x="566" y="115">ou=groups</text>
+      <path class="ln" d="M430 50 V70 H240 V88"/><path class="ln" d="M430 70 H620 V88"/>
+      <rect class="box-green" x="40" y="180" width="180" height="70" rx="6"/><text class="t-m" x="52" y="202">uid=john</text><text class="t-s" x="52" y="222">objectClass=person</text><text class="t-s" x="52" y="240">mail, displayName</text>
+      <rect class="box-green" x="240" y="180" width="160" height="70" rx="6"/><text class="t-m" x="252" y="202">uid=harry</text><text class="t-s" x="252" y="222">objectClass=person</text>
+      <rect class="box-amber" x="460" y="180" width="180" height="70" rx="6"/><text class="t-m" x="472" y="202">cn=admins</text><text class="t-s" x="472" y="222">groupOfNames</text><text class="t-s" x="472" y="240">member=uid=john,…</text>
+      <rect class="box-amber" x="660" y="180" width="180" height="70" rx="6"/><text class="t-m" x="672" y="202">cn=dev</text><text class="t-s" x="672" y="222">groupOfNames</text>
+      <path class="ln" d="M240 130 V160 H130 V178"/><path class="ln" d="M240 160 H320 V178"/>
+      <path class="ln" d="M620 130 V160 H550 V178"/><path class="ln" d="M620 160 H750 V178"/>
+      <path class="ln-accent dash" d="M550 245 Q330 290 130 252" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="250" y="276">groups_filter: (&amp;(member={dn})(objectClass=groupOfNames))</text>
+    </svg>
+    <figcaption>그림 3-3. 디렉터리 정보 트리(DIT). 사용자는 <code>additional_users_dn</code>, 그룹은 <code>additional_groups_dn</code> 아래를 검색한다.</figcaption>
+  </figure>
+
+  <h3>LDAP 인증 = search 후 bind</h3>
+  <p>
+    LDAP에는 "이 비밀번호가 맞는가?"라는 질의가 없다. 대신 <strong>그 사용자로 bind(로그인)를 시도</strong>해 성공 여부를 본다. 사용자가 입력한 건 DN이 아니라 아이디이므로,
+    먼저 서비스 계정으로 bind해 DN을 찾고, 그 DN과 입력 비밀번호로 다시 bind한다.
+  </p>
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant S as CredentialService
+  participant L as LDAPUserRepository (워커 스레드)
+  participant D as LDAP 서버
+  S-&gt;&gt;L: check_password(john, pw)
+  alt 비밀번호가 빈 문자열
+    L--&gt;&gt;S: False (익명 bind 방지)
+  end
+  L-&gt;&gt;D: bind(서비스 계정 DN, 서비스 비밀번호)
+  L-&gt;&gt;D: search(ou=users, (&amp;(uid=john)(objectClass=person)), size_limit=2)
+  D--&gt;&gt;L: 엔트리 1개 - uid=john,ou=users,dc=example,dc=com
+  L-&gt;&gt;D: unbind (서비스)
+  alt 결과가 0개 또는 2개 이상
+    L--&gt;&gt;S: False (모호한 필터는 거부)
+  end
+  L-&gt;&gt;D: bind(uid=john,..., 사용자 pw)
+  alt LDAPBindError
+    L--&gt;&gt;S: False
+  else 성공
+    L-&gt;&gt;D: unbind
+    L--&gt;&gt;S: True
+  end
+    </pre>
+    <figcaption>그림 3-4. ldap3는 동기 라이브러리라 전체가 <code>asyncio.to_thread</code> 안에서 실행된다.</figcaption>
+  </figure>
+
+  <p>이 짧은 흐름에 LDAP 인증의 고전적 함정 세 가지에 대한 방어가 들어 있다.</p>
+  <ol>
+    <li><strong>빈 비밀번호 = 익명 bind.</strong> <span class="chip rfc">RFC 4513 §5.1.2</span>의 "unauthenticated bind"는 DN만 있고 비밀번호가 비면 성공으로 처리될 수 있다. 일부 서버 설정에서 이것이 "아무 비밀번호 없이 로그인"이 된다. 그래서 빈 비밀번호는 서버에 보내기 전에 거부한다.</li>
+    <li><strong>모호한 검색 결과.</strong> 필터가 잘못 설정되어 두 명이 걸리면 첫 번째로 로그인시키는 대신 거부한다(<code>size_limit=2</code>로 "2명 이상인지"만 확인).</li>
+    <li><strong>필터 인젝션.</strong> 사용자 입력이 필터 문자열에 들어가므로 <span class="chip rfc">RFC 4515 §3</span> 규칙으로 이스케이프한다.</li>
+  </ol>
+
+  <pre data-file="app/domain/user/repositories/ldap_user_repository.py"><code class="language-python">def _users_filter(self, value: str) -&gt; str:
+    attrs = self._config.attributes
+    return self._config.users_filter.format(
+        username_attribute=attrs.username,
+        mail_attribute=attrs.mail,
+        display_name_attribute=attrs.display_name,
+        input=escape_filter_chars(value),
+    )</code></pre>
+
+  <figure>
+    <svg viewBox="0 0 860 200" role="img" aria-label="LDAP 필터 인젝션 예시">
+      <text class="t-b" x="20" y="28">템플릿: (&amp;(uid={input})(objectClass=person))</text>
+      <rect class="box-red" x="20" y="44" width="820" height="62" rx="8"/>
+      <text class="t-b" x="36" y="68">이스케이프 없이 input = "*)(uid=*))(|(uid=*"</text>
+      <text class="t-m" x="36" y="92">(&amp;(uid=*)(uid=*))(|(uid=*)(objectClass=person))   → 필터 구조가 바뀌어 임의 사용자 매칭</text>
+      <rect class="box-green" x="20" y="118" width="820" height="62" rx="8"/>
+      <text class="t-b" x="36" y="142">escape_filter_chars 적용 후</text>
+      <text class="t-m" x="36" y="166">(&amp;(uid=\2a\29\28uid=\2a\29\29\28|\28uid=\2a)(objectClass=person))   → 문자 그대로 검색, 결과 0건</text>
+    </svg>
+    <figcaption>그림 3-5. <code>*</code>, <code>(</code>, <code>)</code>, <code>\</code>, NUL은 <code>\XX</code> 16진 이스케이프로 바뀐다. SQL 인젝션과 같은 구조의 문제다.</figcaption>
+  </figure>
+
+  <p>
+    비밀번호 변경은 구현체마다 다르다. Active Directory는 <code>unicodePwd</code> 속성을 특수하게 다루므로 <code>conn.extend.microsoft.modify_password</code>를,
+    그 외는 LDAP Password Modify 확장 연산(<span class="chip rfc">RFC 3062</span>)을 쓰는 <code>conn.extend.standard.modify_password</code>를 쓴다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>1차 인증 오케스트레이션</h2>
+  <p>
+    이제 조각들을 엮는 <span class="chip file">app/domain/authentication/services/first_factor_service.py</span>를 보자. 두 클래스로 나뉜다.
+  </p>
+  <ul>
+    <li><code>CredentialService</code> — "규제가 적용된 아이디/비밀번호 검증". 포털 로그인과 forward-auth의 HTTP Basic이 <strong>공유</strong>한다.</li>
+    <li><code>FirstFactorService</code> — 검증 성공 후 세션을 1FA 상태로 올린다(포털 로그인 전용).</li>
+  </ul>
+
+  <pre data-file="app/domain/authentication/services/first_factor_service.py"><code class="language-python"># Failed attempts are padded to a minimum duration (+ jitter) so response timing does
+# not reveal whether the username exists or which check failed.
+_MIN_FAILURE_SECONDS = 0.35
+_JITTER_SECONDS = 0.15
+
+
+async def _pad_failure(started: float) -&gt; None:
+    target = _MIN_FAILURE_SECONDS + secrets.randbelow(1000) / 1000 * _JITTER_SECONDS
+    remaining = target - (time.monotonic() - started)
+    if remaining &gt; 0:
+        await asyncio.sleep(remaining)
+
+
+class CredentialService:
+    async def verify(self, username, password, context, auth_type="password") -&gt; UserDetailsSchema:
+        """Raises ``AuthenticationFailedError`` (generic) on any failure."""
+        started = time.monotonic()
+        try:
+            await self._regulation.ensure_not_banned(username, context)
+            ok = await self._users.check_password(username, password)
+            await self._regulation.record(username, ok, auth_type, context)
+            if not ok:
+                raise AuthenticationFailedError("invalid_credentials")
+            details = await self._users.get_details(username)
+            if details is None:
+                raise AuthenticationFailedError("user_vanished")
+            return details
+        except AuthenticationFailedError as exc:
+            logger.info("1FA failed for %r: %s", username, exc.reason)
+            await _pad_failure(started)
+            raise
+
+
+class FirstFactorService:
+    async def login(self, session, username, password, *, keep_me_logged_in, context):
+        details = await self._credentials.verify(username, password, context)
+        return await self._sessions.mark_first_factor(
+            session, details, keep_me_logged_in=keep_me_logged_in, amr=["pwd"]
+        )</code></pre>
+
+  <figure>
+    <pre class="mermaid">
+flowchart TD
+  START(["verify 시작 - started 기록"]) --&gt; BAN{"ensure_not_banned - 사용자 또는 IP 차단?"}
+  BAN -- 차단 --&gt; LOGBAN["banned=True 로 시도 기록"] --&gt; FAIL
+  BAN -- 아님 --&gt; CHECK["check_password - 백엔드 검증"]
+  CHECK -- UserBackendError --&gt; E503["ServiceUnavailableError 503 - 실패로 기록 안 함"]
+  CHECK --&gt; REC["record - 성공 여부 기록"]
+  REC --&gt; OK{"ok?"}
+  OK -- 아니오 --&gt; FAIL
+  OK -- 예 --&gt; DET["get_details"]
+  DET -- None --&gt; FAIL
+  DET --&gt; SUCCESS(["UserDetailsSchema 반환"])
+  FAIL["AuthenticationFailedError - reason은 로그에만"] --&gt; PAD["_pad_failure - 0.35s + 지터 0~0.15s까지 대기"] --&gt; R401(["동일한 401 응답"])
+    </pre>
+    <figcaption>그림 3-6. 실패 경로는 사유와 무관하게 하나로 모인다: 같은 예외, 같은 메시지, 비슷한 응답 시간.</figcaption>
+  </figure>
+
+  <h3>왜 이 순서인가</h3>
+  <table>
+    <thead><tr><th>순서 결정</th><th>이유</th></tr></thead>
+    <tbody>
+      <tr><td>규제 확인이 비밀번호 검증보다 먼저</td><td>차단된 동안에는 비밀번호가 맞는지조차 알려주지 않는다. 먼저 검증하면 "차단 중에도 맞는 비밀번호를 넣으면 다른 반응"이 생겨 차단이 무의미해진다. 또 비싼 argon2 계산도 아낀다.</td></tr>
+      <tr><td>검증 직후, 예외 전에 기록</td><td>성공·실패 모두 감사 로그에 남는다. 성공 기록은 규제 계산에서 "연속 실패"를 끊는 역할도 한다.</td></tr>
+      <tr><td>백엔드 오류는 기록하지 않음</td><td>LDAP 장애가 규제 실패로 누적되어 장애 후 대량 차단이 되는 2차 피해 방지.</td></tr>
+      <tr><td>상세 조회 실패도 동일 실패</td><td>검증과 조회 사이에 계정이 비활성화되는 경쟁 상태도 같은 응답으로.</td></tr>
+      <tr><td>로그인 시 세션 ID 재발급</td><td><code>mark_first_factor</code>가 <code>_regenerate</code>를 호출 — 세션 고정 방지(5장). 다른 사용자로 로그인하면 기존 세션 내용을 버리고 새로 시작한다.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>엔드포인트: 두 개의 입구, 하나의 서비스</h3>
+  <p>
+    1FA는 두 경로로 들어온다. HTML 포털은 폼 POST(<code>/login</code>, CSRF 보호, 303 리다이렉트), JSON API는 <code>POST /api/v1/firstfactor</code>(JSON 강제, 리다이렉트 URL을 본문으로 반환)다.
+    둘 다 같은 <code>FirstFactorService.login</code>을 부르고, 성공 후 목적지 규칙이 2FA를 요구하는지 미리 계산한다.
+  </p>
+  <pre data-file="app/entrypoints/api/v1/endpoints/first_factor.py"><code class="language-python">@router.post("/firstfactor")
+async def first_factor(body: FirstFactorRequestSchema, response: Response, request: Request,
+                       session: CurrentSession, first_factor: FirstFactorServiceDep, ...) -&gt; RedirectResponseSchema:
+    session = await first_factor.login(
+        session, body.username, body.password,
+        keep_me_logged_in=body.keep_me_logged_in, context=context,
+    )
+    write_session_cookie(response, sessions, session, request)
+    target_url = safe_target(body.target_url, resolver)
+    if needs_second_factor(authz, target_url, body.request_method,
+                           session.username, session.groups, context.remote_ip):
+        return RedirectResponseSchema(redirect=None)   # 포털이 2FA 화면을 띄운다
+    return RedirectResponseSchema(
+        redirect=redirect_after_authentication(target_url, cookie, resolver)
+    )</code></pre>
+  <p>
+    <code>safe_target</code>가 목적지 URL을 먼저 검증한다는 점, 그리고 세션 쿠키는 반드시 <code>write_session_cookie</code> 하나로 쓴다는 점(계정 선택기 목록 갱신이 여기에 묶여 있다)은 5장에서 다시 다룬다.
+    패스키로 비밀번호 없이 1FA를 통과하는 경로(<code>/api/v1/firstfactor/passkey</code>)는 4장에서 본다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>규제: 무차별 대입 막기</h2>
+  <p>
+    온라인 대입 공격은 두 모양으로 온다. <strong>한 계정에 여러 비밀번호</strong>(표적 공격)와 <strong>여러 계정에 흔한 비밀번호 몇 개</strong>(password spraying, 크리덴셜 스터핑)다.
+    전자는 사용자 단위 차단으로, 후자는 IP 단위 차단으로 막는다. <span class="chip file">app/domain/regulation/services/regulation_service.py</span>는 두 모드를 모두 지원한다.
+  </p>
+  <pre data-file="app/infrastructure/config.py"><code class="language-python">class RegulationConfig(_Section):
+    max_retries: int = Field(default=3, ge=0)  # 0 disables regulation
+    find_time: Duration = timedelta(minutes=2)
+    ban_time: Duration = timedelta(minutes=5)
+    # "user": ban the username; "ip": ban the client IP (stops one IP from walking
+    # through many usernames). Both may be enabled.
+    modes: list[Literal["user", "ip"]] = Field(default=["user"], min_length=1)</code></pre>
+
+  <h3>판정 알고리즘</h3>
+  <p>
+    규칙은 docstring 한 문단으로 요약된다: <em>대상(사용자명 또는 IP)의 최근 <code>max_retries</code>번 시도가 모두 실패(중간에 성공 없음)이고,
+    그중 가장 오래된 것이 가장 최근 것으로부터 <code>find_time</code> 이내이면 차단한다. 차단은 가장 최근 실패로부터 <code>ban_time</code> 동안 지속된다.
+    차단 중의 시도는 <code>banned=True</code>로 기록되며 차단을 연장하지 않는다.</em>
+  </p>
+  <pre data-file="app/domain/regulation/services/regulation_service.py"><code class="language-python">async def _ban_end(self, kind, subject, now, reset_at) -&gt; datetime | None:
+    attempts = await self._repo.recent(
+        now - self._config.find_time - self._config.ban_time,
+        self._config.max_retries,
+        username=subject if kind == "user" else None,
+        remote_ip=subject if kind == "ip" else None,
+        after=reset_at,
+    )
+    if len(attempts) &lt; self._config.max_retries:
+        return None
+    if any(a.successful for a in attempts):
+        return None
+    newest, oldest = attempts[0].time, attempts[-1].time
+    if newest - oldest &gt; self._config.find_time:
+        return None
+    until = newest + self._config.ban_time
+    return until if until &gt; now else None</code></pre>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="규제 판정 타임라인 예시">
+      <text class="t-b" x="20" y="24">max_retries=3, find_time=2분, ban_time=5분</text>
+      <!-- axis -->
+      <path class="ln" d="M40 120 H830" marker-end="url(#arrow)"/>
+      <text class="t-m" x="40" y="142">0:00</text><text class="t-m" x="200" y="142">1:00</text><text class="t-m" x="360" y="142">2:00</text><text class="t-m" x="520" y="142">3:00</text><text class="t-m" x="680" y="142">4:00</text>
+      <!-- attempts -->
+      <circle cx="80" cy="120" r="9" class="box-red"/><text class="t-s" x="66" y="100">실패</text>
+      <circle cx="170" cy="120" r="9" class="box-red"/><text class="t-s" x="156" y="100">실패</text>
+      <circle cx="250" cy="120" r="9" class="box-red"/><text class="t-s" x="236" y="100">실패</text>
+      <!-- find_time bracket -->
+      <path class="ln-red" d="M80 70 H250"/><path class="ln-red" d="M80 64 V76"/><path class="ln-red" d="M250 64 V76"/>
+      <text class="t-s" x="96" y="58">oldest→newest = 1분 4초 ≤ find_time</text>
+      <!-- ban -->
+      <rect class="box-red" x="250" y="160" width="530" height="34" rx="6"/>
+      <text class="t-b" x="262" y="182">차단: newest(1:04) + ban_time(5분) = 6:04까지</text>
+      <circle cx="400" cy="120" r="9" class="box-amber"/><text class="t-s" x="360" y="100">시도(banned=True)</text>
+      <text class="t-s" x="330" y="215">차단 중 시도는 비밀번호를 확인하지 않고, 기록은 남지만 계산에서 빠진다(차단 연장 없음)</text>
+
+      <text class="t-b" x="20" y="260">차단되지 않는 경우</text>
+      <text class="t" x="20" y="284">• 최근 3번 중 성공이 하나라도 있음 — 정상 사용자의 오타는 누적되지 않는다</text>
+      <text class="t" x="20" y="306">• 3번의 실패가 find_time보다 넓게 퍼짐 — 느린 시도는 차단 대신 다른 방어(요청 수 제한, 2FA)에 맡긴다</text>
+    </svg>
+    <figcaption>그림 3-7. "최근 N번" 방식은 고정 창 카운터와 달리 창 경계에 걸친 공격에도 일관되게 반응한다.</figcaption>
+  </figure>
+
+  <p>
+    조회 범위가 <code>now - find_time - ban_time</code>인 이유: 차단은 최근 실패로부터 <code>ban_time</code>까지 이어지고, 그 실패 묶음은 <code>find_time</code> 폭을 가질 수 있다.
+    지금도 유효한 차단을 만든 실패들은 아무리 오래돼도 이 범위 안에 있다. 범위를 좁히면 진행 중인 차단을 놓치고, 넓히면 인덱스 스캔이 길어진다.
+    <code>authentication_logs</code>에 <code>(username, time)</code>, <code>(remote_ip, time)</code> 복합 인덱스가 있는 이유이기도 하다.
+  </p>
+
+  <h3>user 모드 vs ip 모드</h3>
+  <div class="compare">
+    <div>
+      <h4><code>user</code> 모드 (기본)</h4>
+      <p>표적 계정 대입을 막는다. 단점은 <strong>차단 자체가 DoS 도구</strong>가 된다는 것 — 공격자가 피해자 아이디로 일부러 3번 틀리면 피해자는 5분간 로그인하지 못한다. 짧은 <code>ban_time</code>과 2FA 조합이 이 균형점이다.</p>
+    </div>
+    <div>
+      <h4><code>ip</code> 모드</h4>
+      <p>한 IP가 여러 계정을 순회하는 spraying을 막는다. NAT 뒤 사무실 전체가 같은 IP로 보이면 한 사람의 실수가 모두를 막을 수 있다. 그리고 <strong>클라이언트 IP를 정확히 알아야</strong> 의미가 있다 — 2장의 신뢰 프록시 처리가 전제 조건이다.</p>
+    </div>
+  </div>
+  <p>두 모드를 함께 켜면 <code>banned_until</code>이 사용자·IP 각각의 차단 종료 시각 중 가장 늦은 것을 고른다.</p>
+
+  <h3>수동 차단과 해제</h3>
+  <p>
+    관리자 CLI(<code>authelia-py storage bans list|add|revoke</code>)를 위해 두 테이블이 있다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 260" role="img" aria-label="규제 관련 테이블">
+      <rect class="box" x="20" y="20" width="260" height="220" rx="8"/>
+      <text class="t-b" x="36" y="46">authentication_logs</text>
+      <text class="t-m" x="36" y="74">time, successful, banned</text>
+      <text class="t-m" x="36" y="94">username, auth_type</text>
+      <text class="t-m" x="36" y="114">remote_ip, request_uri</text>
+      <text class="t-m" x="36" y="134">request_method</text>
+      <text class="t-s" x="36" y="170">모든 1FA/2FA 시도</text>
+      <text class="t-s" x="36" y="190">auth_type: password, basic,</text>
+      <text class="t-s" x="36" y="208">totp, webauthn, duo …</text>
+
+      <rect class="box-red" x="300" y="20" width="260" height="220" rx="8"/>
+      <text class="t-b" x="316" y="46">regulation_bans</text>
+      <text class="t-m" x="316" y="74">kind (user | ip), subject</text>
+      <text class="t-m" x="316" y="94">reason, created_at</text>
+      <text class="t-m" x="316" y="114">expires_at (NULL=무기한)</text>
+      <text class="t-m" x="316" y="134">revoked_at</text>
+      <text class="t-s" x="316" y="170">관리자 수동 차단</text>
+      <text class="t-s" x="316" y="190">max_retries=0이어도 항상 적용</text>
+
+      <rect class="box-green" x="580" y="20" width="260" height="220" rx="8"/>
+      <text class="t-b" x="596" y="46">regulation_resets</text>
+      <text class="t-m" x="596" y="74">PK (kind, subject)</text>
+      <text class="t-m" x="596" y="94">reset_at</text>
+      <text class="t-s" x="596" y="130">"이 시각까지의 실패는</text>
+      <text class="t-s" x="596" y="148"> 자동 차단 계산에서 제외"</text>
+      <text class="t-s" x="596" y="184">revoke 시 수동 차단 종료 +</text>
+      <text class="t-s" x="596" y="202">reset_at 갱신 → 자동 차단 즉시 해제</text>
+    </svg>
+    <figcaption>그림 3-8. 감사 로그는 지우지 않는다. 해제는 "기준 시각"을 옮기는 방식이라 기록을 보존하면서 차단만 푼다.</figcaption>
+  </figure>
+  <p>
+    자동 차단을 풀 때 로그를 지우지 않고 <code>reset_at</code>을 기록하는 설계에 주목하자. 감사 기록(누가 언제 몇 번 실패했나)은 사고 조사에 필수라 지우면 안 되지만,
+    그대로 두면 해제 직후에도 같은 실패들 때문에 다시 차단된다. <code>recent(..., after=reset_at)</code>는 <strong>배타적(<code>&gt;</code>)</strong> 비교다.
+    MySQL DATETIME이 초 단위로 반올림되므로, 리셋과 같은 초에 저장된 시도는 리셋 이전 시도일 수 있기 때문이다(2장의 시각 규약).
+  </p>
+
+  <h3>fail-closed와 감사 쓰기 실패</h3>
+  <p>
+    규제는 비대칭적으로 실패한다. <code>ensure_not_banned</code>가 로그를 <strong>읽지</strong> 못하면 <code>StorageError</code>가 그대로 올라가 503이 된다 — 차단 여부를 모르면 로그인시키지 않는다.
+    반면 시도를 <strong>기록</strong>하지 못하면 오류 로그만 남기고 진행한다. 감사 쓰기 실패 때문에 정상 로그인이 500이 되는 것은 과하다는 판단이다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>사용자 열거와 타이밍 공격</h2>
+  <p>
+    "존재하지 않는 사용자입니다"와 "비밀번호가 틀렸습니다"를 구분해 보여 주면, 공격자는 대입 전에 유효한 아이디 목록부터 만든다(사용자 열거).
+    authelia-py는 실패 사유를 응답에서 지우는 것에 그치지 않고, <strong>응답 시간</strong>으로 새는 정보까지 막는다.
+  </p>
+
+  <div class="callout history">
+    <span class="callout-title">타이밍 공격</span>
+    1996년 Paul Kocher가 RSA·Diffie-Hellman 구현의 실행 시간 차이로 개인키를 복원할 수 있음을 보이면서 "부채널 공격"이 주목받았다. 웹에서는 훨씬 단순한 형태가 흔하다.
+    존재하지 않는 사용자는 해시 계산 없이 즉시 실패하고, 존재하는 사용자는 argon2 계산(수십~수백 ms) 후 실패한다. 응답 시간 분포만 보면 계정 존재 여부가 드러난다.
+  </div>
+
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="실패 응답 시간 패딩">
+      <text class="t-b" x="20" y="24">패딩 없음</text>
+      <text class="t-s" x="20" y="54">없는 사용자</text><rect class="box-red" x="160" y="40" width="40" height="22" rx="3"/><text class="t-s" x="208" y="56">~수 ms (파일 조회만)</text>
+      <text class="t-s" x="20" y="86">비밀번호 틀림</text><rect class="box-red" x="160" y="72" width="260" height="22" rx="3"/><text class="t-s" x="428" y="88">argon2 계산 시간</text>
+      <text class="t-s" x="20" y="118">차단됨</text><rect class="box-red" x="160" y="104" width="70" height="22" rx="3"/><text class="t-s" x="238" y="120">DB 조회만</text>
+
+      <text class="t-b" x="20" y="164">_pad_failure 적용 (최소 0.35s + 0~0.15s 무작위)</text>
+      <rect class="box-green" x="160" y="180" width="40" height="22" rx="3"/><rect class="box" x="200" y="180" width="360" height="22" rx="3"/><text class="t-s" x="20" y="196">없는 사용자</text>
+      <rect class="box-green" x="160" y="212" width="260" height="22" rx="3"/><rect class="box" x="420" y="212" width="170" height="22" rx="3"/><text class="t-s" x="20" y="228">비밀번호 틀림</text>
+      <rect class="box-green" x="160" y="244" width="70" height="22" rx="3"/><rect class="box" x="230" y="244" width="310" height="22" rx="3"/><text class="t-s" x="20" y="260">차단됨</text>
+      <path class="ln-accent dash" d="M560 172 V276"/><path class="ln-accent dash" d="M640 172 V276"/>
+      <text class="t-accent" x="600" y="194">0.35s</text><text class="t-accent" x="650" y="214">~0.5s</text>
+      <text class="t-s" x="600" y="292">모든 실패가 같은 구간에 분포</text>
+    </svg>
+    <figcaption>그림 3-9. 초록: 실제 작업 시간, 회색: 패딩. 시작 시각(<code>time.monotonic</code>)부터 잰 목표 시간까지 남은 만큼만 잔다.</figcaption>
+  </figure>
+
+  <p>세부 설계 포인트:</p>
+  <ul>
+    <li><strong>"고정 지연"이 아니라 "최소 시간"</strong>: 이미 걸린 시간을 빼고 남은 만큼만 기다린다. 고정 지연을 더하면 원래의 시간 차이가 그대로 보존된다.</li>
+    <li><strong>지터</strong>: <code>secrets.randbelow</code>로 0~150ms를 더해 경계값 측정으로 분포를 분리하기 어렵게 한다.</li>
+    <li><strong>성공은 패딩하지 않는다</strong>: 성공 응답은 세션 쿠키가 생기므로 시간으로 숨길 정보가 없다. 사용자 경험을 위해 빠르게 돌려준다.</li>
+    <li><strong>한계</strong>: argon2 계산 시간이 0.35초를 넘는 무거운 설정이면 "비밀번호 틀림"이 다른 실패보다 길어진다. 패딩 하한은 해시 비용보다 커야 의미가 있다. 이 상수는 모듈 변수라 테스트에서 0으로 바꾼다(2장 conftest).</li>
+    <li><strong>같은 원칙의 다른 적용</strong>: 비밀번호 재설정 시작은 메일 발송을 백그라운드로 돌리고 최소 시간을 맞춘다(<span class="chip file">app/domain/identity/services/password_reset_service.py</span>). "메일을 보냈다 / 사용자가 없다"가 시간으로 드러나지 않게 하기 위해서다.</li>
+  </ul>
+
+  <div class="callout std">
+    <span class="callout-title">응답 균일화의 범위</span>
+    포털 로그인 실패는 사유와 무관하게 같은 401과 같은 번역 메시지("Authentication failed. Check your credentials.")를 돌려준다.
+    사유(<code>invalid_credentials</code>, <code>banned</code>, <code>user_vanished</code>)는 <code>logger.info</code>로만 남는다. 운영자는 로그로 원인을 알고, 공격자는 응답으로 아무것도 알 수 없다.
+    다만 백엔드 장애(503)는 사용자에게 "다시 시도하라"는 신호가 필요하므로 다르게 응답한다 — 이건 계정 정보가 아니라 시스템 상태라 노출해도 된다.
+  </div>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>비밀번호 해시는 솔트(사전 공유 차단) → 반복(시도 비용) → 메모리 하드니스(병렬 하드웨어 이점 차단)로 진화했다. 기본은 Argon2id(<span class="chip rfc">RFC 9106</span>).</li>
+      <li>해시 문자열은 매개변수를 담은 자기 기술 레코드라, 새 해시는 설정 알고리즘으로 만들고 검증은 접두사로 분기한다. 비교는 상수 시간.</li>
+      <li>"비밀번호 틀림"과 "백엔드/해시 고장"을 끝까지 구분한다. 고장은 503이며 규제 실패로 기록되지 않는다.</li>
+      <li>LDAP 인증은 서비스 bind → search → 사용자 bind. 빈 비밀번호 거부, 모호한 결과 거부, RFC 4515 이스케이프가 핵심 방어다.</li>
+      <li><code>CredentialService</code>는 규제 확인 → 검증 → 기록 순서이며 포털과 HTTP Basic이 공유한다.</li>
+      <li>규제는 "최근 N번이 모두 실패이고 find_time 안"이면 ban_time 동안 차단. user/ip 모드, 수동 차단, 로그를 지우지 않는 reset.</li>
+      <li>실패 응답은 내용(같은 401·메시지)과 시간(최소 시간 + 지터) 양쪽에서 균일화된다.</li>
+    </ul>
+  </div>
+
+  <h3>스스로 점검</h3>
+  <details class="qa"><summary>왜 bcrypt cost를 10 미만으로 설정할 수 없게 했을까?</summary>
+    <p>bcrypt 비용은 2의 거듭제곱이라 1 차이가 2배다. 실수로 4나 5 같은 테스트용 값을 운영에 쓰면 대입 비용이 수십~수백 배 싸진다. 설정 검증(<code>ge=10</code>)으로 실수를 원천 차단한다.</p></details>
+  <details class="qa"><summary>LDAP 서버가 10분간 다운됐다가 복구되면, 그동안 로그인을 시도한 사용자들은 차단되는가?</summary>
+    <p>아니다. 다운 중에는 <code>UserBackendError</code> → 503이고, <code>check_password</code>가 값을 반환하지 못해 <code>record</code>가 호출되지 않는다. 실패로 기록되지 않으므로 복구 후 차단도 없다.</p></details>
+  <details class="qa"><summary>ip 모드만 켜고 user 모드를 끄면 어떤 공격이 남는가?</summary>
+    <p>여러 IP(봇넷, 프록시 풀)를 돌려 쓰는 표적 계정 대입. IP마다 <code>max_retries</code> 미만으로 시도하면 한 계정에 무제한 시도가 가능하다. 그래서 기본은 user이고, 둘 다 켜는 것이 안전하다.</p></details>
+  <details class="qa"><summary>관리자가 자동 차단을 해제할 때 authentication_logs의 실패 행을 지우지 않는 이유는?</summary>
+    <p>감사 기록 보존(사고 조사·규정 준수). 대신 <code>regulation_resets.reset_at</code>을 남겨 그 시각 이전의 실패를 계산에서 제외한다. 같은 초 문제 때문에 비교는 배타적이다.</p></details>
+</main>
+</body>
+</html>

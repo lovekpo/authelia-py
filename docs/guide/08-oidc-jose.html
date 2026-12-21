@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>08. OpenID Connect와 JOSE/JWT — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+<style>
+  .jws { font-family: var(--mono); font-size: 13px; word-break: break-all; line-height: 1.7; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin: 0 0 20px; }
+  .jws .h { color: var(--red); }
+  .jws .p { color: var(--violet); }
+  .jws .s { color: var(--accent); }
+  .jws .dot { color: var(--ink); font-weight: 800; }
+</style>
+</head>
+<body data-chapter="08">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 08</div>
+  <h1>OpenID Connect와 JOSE/JWT</h1>
+  <p class="lead">
+    OAuth 2.0은 "이 앱이 내 데이터에 접근해도 된다"는 <em>인가</em>의 언어다. 그런데 세상은 그것을 "이 사람이 누구인가"라는 <em>인증</em>에
+    쓰기 시작했고, 그 틈에서 사고가 났다. OpenID Connect는 15년 가까이 이어진 연합 인증(federated identity)의 시행착오 끝에,
+    OAuth 2.0 위에 서명된 신원 증명서 하나(ID Token)를 얹는 방식으로 이 문제를 정리했다. 이 장은 그 계보와 함께,
+    ID Token을 떠받치는 JOSE 표준(JWS/JWK/JWT)과 authelia-py의 구현을 읽는다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>OpenID 1.0/2.0, SAML, 소셜 로그인으로 이어진 연합 인증의 역사와 각자의 한계</li>
+      <li>"OAuth로 로그인"이 왜 위험한가 — 토큰 대체 공격과 audience의 부재</li>
+      <li>OpenID Connect가 OAuth 2.0에 무엇을 더했는가: ID Token, UserInfo, Discovery, 표준 스코프·클레임</li>
+      <li>JWS/JWK/JWT의 구조, <code>alg=none</code>·알고리즘 혼동 공격과 RFC 8725의 교훈</li>
+      <li>ID Token 클레임 하나하나의 의미와 RP가 해야 하는 검증 절차, authelia-py가 실제로 넣는 값</li>
+      <li>JWKS와 <code>kid</code> 기반의 무중단 키 교체, 커스텀 스코프·claims_policy 설계</li>
+    </ul>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="federation-history">연합 인증의 계보</h2>
+
+  <p>
+    "한 곳에서 로그인하고 여러 곳에서 그 사실을 믿게 한다"는 문제는 웹보다 오래됐다. 사내 네트워크에서는 Kerberos가 있었고,
+    웹에서는 2000년대 초부터 두 갈래의 흐름이 나란히 자랐다. 하나는 기업 간 신뢰 관계 위에서 XML로 서명된 단언(assertion)을 주고받는
+    <strong>SAML</strong> 계열이고, 다른 하나는 블로그 댓글 같은 개방형 웹을 위해 가볍게 시작한 <strong>OpenID</strong> 계열이다.
+    OpenID Connect는 이름은 후자에서, 많은 개념은 전자에서, 전송 골격은 OAuth 2.0에서 빌려 왔다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 880 340" role="img" aria-label="연합 인증 표준의 계보">
+      <line class="ln" x1="40" y1="300" x2="860" y2="300"/>
+      <text class="t-m" x="40" y="322">2002</text><text class="t-m" x="200" y="322">2005</text><text class="t-m" x="340" y="322">2007</text>
+      <text class="t-m" x="480" y="322">2010</text><text class="t-m" x="600" y="322">2012</text><text class="t-m" x="720" y="322">2014</text><text class="t-m" x="810" y="322">2015</text>
+
+      <text class="t-accent" x="40" y="30">엔터프라이즈 (XML)</text>
+      <rect class="box-amber" x="40" y="44" width="130" height="44" rx="8"/><text class="t" x="52" y="71">SAML 1.0 / 1.1</text>
+      <rect class="box-amber" x="200" y="44" width="130" height="44" rx="8"/><text class="t" x="212" y="71">SAML 2.0</text>
+      <rect class="box" x="200" y="100" width="150" height="40" rx="8"/><text class="t-s" x="212" y="124">Liberty ID-FF · Shibboleth</text>
+      <path class="ln" d="M170 66 H198" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M275 100 V90" marker-end="url(#arrow)"/>
+
+      <text class="t-accent" x="40" y="168">개방형 웹 (URL 신원)</text>
+      <rect class="box-green" x="200" y="180" width="130" height="44" rx="8"/><text class="t" x="212" y="207">OpenID 1.0</text>
+      <rect class="box-green" x="340" y="180" width="130" height="44" rx="8"/><text class="t" x="352" y="207">OpenID 2.0</text>
+      <path class="ln" d="M330 202 H338" marker-end="url(#arrow)"/>
+
+      <text class="t-accent" x="340" y="248">위임</text>
+      <rect class="box-accent" x="340" y="252" width="110" height="36" rx="8"/><text class="t" x="352" y="276">OAuth 1.0</text>
+      <rect class="box-accent" x="560" y="252" width="120" height="36" rx="8"/><text class="t" x="572" y="276">OAuth 2.0</text>
+      <path class="ln" d="M450 270 H558" marker-end="url(#arrow)"/>
+
+      <rect class="box-violet" x="690" y="150" width="170" height="56" rx="10"/><text class="t-b" x="702" y="174">OpenID Connect</text><text class="t-s" x="702" y="194">Core 1.0 (2014)</text>
+      <rect class="box" x="760" y="40" width="100" height="56" rx="8"/><text class="t" x="772" y="64">JOSE</text><text class="t-s" x="772" y="84">RFC 7515~19</text>
+
+      <path class="ln-accent" d="M470 202 Q600 190 688 178" marker-end="url(#arrow-accent)"/><text class="t-s" x="520" y="186">이름·사용자 중심 철학</text>
+      <path class="ln-accent" d="M650 252 Q680 230 720 208" marker-end="url(#arrow-accent)"/><text class="t-s" x="600" y="236">전송 골격</text>
+      <path class="ln-accent" d="M330 66 Q600 80 720 148" marker-end="url(#arrow-accent)"/><text class="t-s" x="470" y="90">서명된 단언·메타데이터 개념</text>
+      <path class="ln-accent" d="M800 96 V148" marker-end="url(#arrow-accent)"/>
+    </svg>
+    <figcaption>그림 8-1. OpenID Connect의 세 부모. SAML에서 "서명된 신원 단언", OpenID에서 "사용자 중심의 개방형 연합", OAuth 2.0에서 전송 흐름을 물려받았다.</figcaption>
+  </figure>
+
+  <div class="timeline">
+    <div class="ev"><div class="when">2002-11</div><div class="what">SAML 1.0 (OASIS)</div><div class="desc">기업 간 XML 서명 단언 교환. 웹 브라우저 SSO 프로필을 포함.</div></div>
+    <div class="ev major"><div class="when">2005-03</div><div class="what">SAML 2.0</div><div class="desc">SAML 1.1, Liberty Alliance ID-FF, Shibboleth의 경험을 통합. 오늘날 엔터프라이즈 SSO의 사실상 표준.</div></div>
+    <div class="ev"><div class="when">2005</div><div class="what">OpenID 1.0 — Brad Fitzpatrick, LiveJournal</div><div class="desc">"URL이 곧 신원". 블로그 댓글을 다른 사이트 계정으로 달기 위한 가벼운 프로토콜.</div></div>
+    <div class="ev"><div class="when">2007-06</div><div class="what">OpenID Foundation 설립</div><div class="desc">명세와 지적재산권을 관리하는 비영리 단체.</div></div>
+    <div class="ev major"><div class="when">2007-12</div><div class="what">OpenID Authentication 2.0</div><div class="desc">XRDS 디스커버리, OP 식별자 선택(directed identity), 확장(SReg, Attribute Exchange).</div></div>
+    <div class="ev"><div class="when">2008</div><div class="what">Facebook Connect 등 소셜 로그인 확산</div><div class="desc">사업자별 독자 프로토콜. 이후 각자 OAuth 2.0 초안 기반으로 이동.</div></div>
+    <div class="ev major"><div class="when">2014-02</div><div class="what">OpenID Connect Core 1.0 최종</div><div class="desc">OAuth 2.0 + JWT 기반의 ID Token. Discovery, Dynamic Registration 등 동반 명세.</div></div>
+    <div class="ev"><div class="when">2015-05</div><div class="what">JOSE RFC 7515~7519</div><div class="desc">JWS, JWE, JWK, JWA, JWT가 IETF 표준 트랙 RFC로 발행.</div></div>
+    <div class="ev"><div class="when">2022</div><div class="what">OIDC 로그아웃·세션 관리 명세 최종</div><div class="desc">RP-Initiated, Front-Channel, Back-Channel Logout, Session Management.</div></div>
+  </div>
+
+  <h3>SAML: 강력하지만 무거운</h3>
+  <p>
+    SAML 2.0의 웹 브라우저 SSO 프로필은 지금의 OIDC와 놀랍도록 닮았다. SP(서비스 제공자)가 사용자를 IdP로 보내고, IdP는 사용자를 인증한 뒤
+    "이 사용자는 X이고, 이 시각에 이 방법으로 인증했으며, 이 단언은 SP Y를 위한 것이고, 언제까지 유효하다"는 <strong>서명된 XML 단언</strong>을
+    브라우저를 거쳐 SP에 POST한다. Issuer, Subject, Audience, NotOnOrAfter, AuthnInstant, AuthnContext — ID Token의
+    <code>iss</code>, <code>sub</code>, <code>aud</code>, <code>exp</code>, <code>auth_time</code>, <code>acr</code>에 거의 일대일로 대응한다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant B as 브라우저
+  participant SP as Service Provider
+  participant IdP as Identity Provider
+  B->>SP: 보호된 페이지 접근
+  SP->>B: AuthnRequest 를 담은 리다이렉트 (HTTP-Redirect 바인딩)
+  B->>IdP: AuthnRequest
+  IdP->>B: 로그인 화면
+  B->>IdP: 자격 증명
+  IdP->>B: 자동 제출 HTML 폼 (서명된 SAMLResponse)
+  B->>SP: POST /acs SAMLResponse (HTTP-POST 바인딩)
+  SP->>SP: XML 서명, Audience, NotOnOrAfter, InResponseTo 검증
+  SP-->>B: 세션 쿠키 발급
+    </pre>
+    <figcaption>그림 8-2. SAML 2.0 SP-initiated 웹 SSO. OIDC의 <code>response_mode=form_post</code>는 이 HTTP-POST 바인딩과 같은 아이디어다.</figcaption>
+  </figure>
+
+  <p>
+    문제는 XML이었다. XML 서명은 문서의 일부를 정규화(canonicalization)해 서명하는데, "서명된 요소"와 "애플리케이션이 읽는 요소"가 다를 수 있다는 틈 때문에
+    <strong>XML 서명 래핑(signature wrapping)</strong> 공격이 반복해서 발견됐다(2012년 무렵 여러 SAML 구현을 대상으로 한 연구가 유명하다).
+    파서·정규화·네임스페이스를 모두 올바르게 다뤄야 하는 SAML은 모바일 앱이나 SPA, API에서 쓰기에 너무 무거웠다.
+  </p>
+
+  <h3>OpenID 1.0/2.0: 가볍지만 실패한</h3>
+  <p>
+    OpenID는 반대편에서 출발했다. 사전 계약 없이 아무 사이트(RP)나 아무 제공자(OP)를 믿을 수 있는 개방형 연합, 그리고 "내 블로그 URL이 내 신원"이라는 사용자 중심 철학이다.
+    2.0에서 디스커버리(XRDS/Yadis), 사용자가 OP만 고르면 되는 directed identity, 속성 교환(Attribute Exchange)이 추가되며 꽤 정교해졌다.
+    하지만 널리 쓰이지는 못했다. 사용자는 URL을 신원으로 이해하지 못했고, 디스커버리와 Diffie-Hellman 연관(association) 절차는 복잡했으며,
+    RP가 사용자를 임의 OP로 보내는 구조는 피싱에 취약했다. 결정적으로 OpenID는 <em>인증만</em> 해 줬다. 앱들이 원한 건 로그인과 함께
+    API 접근(주소록, 타임라인)이었는데, 그건 OAuth의 몫이었다. 둘을 같이 쓰는 "OpenID + OAuth 하이브리드" 확장까지 나왔지만 두 프로토콜을 겹쳐 쓰는 복잡함은 줄지 않았다.
+  </p>
+
+  <div class="callout history">
+    <span class="callout-title">역사 · 소셜 로그인이 시장을 가져가다</span>
+    2008년 Facebook Connect를 시작으로 대형 플랫폼이 각자의 "○○ 계정으로 로그인"을 내놓았다. 사용자 경험은 OpenID보다 훨씬 단순했고(버튼 하나),
+    로그인과 API 접근이 한 번에 됐다. 이들 중 상당수가 OAuth 2.0 초안 위에서 동작했는데, 인증 부분은 표준이 아니어서 플랫폼마다 "내 정보" API가 달랐다.
+    OpenID 커뮤니티는 이 흐름을 받아들여 OpenID의 다음 버전을 아예 <strong>OAuth 2.0 위의 프로필</strong>로 설계하기로 했고, 그것이 OpenID Connect다.
+    Core 1.0 명세의 편집자로는 Nat Sakimura, John Bradley, Michael B. Jones 등이 이름을 올렸다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="oauth-is-not-authn">"OAuth로 로그인"이 위험한 이유</h2>
+
+  <p>
+    OIDC 이전, 많은 앱이 이렇게 로그인을 구현했다. OAuth 흐름으로 access token을 받고, 그 토큰으로 <code>/me</code> API를 불러 사용자 ID를 얻은 뒤,
+    그 ID로 로그인시킨다. 서버 측 authorization code 흐름에서 클라이언트가 직접 토큰을 받는다면 그럭저럭 동작한다.
+    그러나 implicit 흐름이나 네이티브 앱처럼 <strong>토큰이 외부에서 클라이언트로 들어오는</strong> 구조에서는 치명적인 구멍이 있다.
+    access token은 "이 토큰을 가진 자가 API를 호출할 수 있다"를 말할 뿐, "누구를 위해 발급되었는지(audience)"를 말하지 않는다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="토큰 대체 공격">
+      <rect class="box-red" x="20" y="30" width="200" height="66" rx="10"/><text class="t-b" x="36" y="58">악성 앱 (공격자 운영)</text><text class="t-s" x="36" y="80">"게임" 같은 미끼 서비스</text>
+      <rect class="box" x="20" y="200" width="200" height="66" rx="10"/><text class="t-b" x="36" y="228">피해자</text><text class="t-s" x="36" y="250">악성 앱에 소셜 로그인</text>
+      <rect class="box-violet" x="330" y="110" width="200" height="66" rx="10"/><text class="t-b" x="346" y="138">소셜 플랫폼 (AS)</text><text class="t-s" x="346" y="160">GET /me → 피해자 ID</text>
+      <rect class="box-accent" x="640" y="30" width="200" height="66" rx="10"/><text class="t-b" x="656" y="58">정상 앱 (RP)</text><text class="t-s" x="656" y="80">"토큰으로 /me 호출해 로그인"</text>
+      <path class="ln" d="M220 225 Q300 200 330 160" marker-end="url(#arrow)"/><text class="t-s" x="232" y="196">① 로그인</text>
+      <path class="ln-red" d="M330 130 Q280 100 222 70" marker-end="url(#arrow-red)"/><text class="t-s" x="232" y="108">② 피해자 토큰</text>
+      <path class="ln-red" d="M220 50 H638" marker-end="url(#arrow-red)"/><text class="t-s" x="330" y="42">③ 같은 토큰을 정상 앱 로그인에 제출</text>
+      <path class="ln" d="M700 96 Q660 140 532 143" marker-end="url(#arrow)"/><text class="t-s" x="610" y="134">④ /me</text>
+      <rect class="box-red" x="560" y="200" width="280" height="76" rx="10"/>
+      <text class="t-b" x="576" y="224">결과: 공격자가 피해자로 로그인</text>
+      <text class="t-s" x="576" y="246">토큰엔 "누구를 위한 것"(aud)이 없다.</text>
+      <text class="t-s" x="576" y="266">정상 앱은 토큰 출처를 확인할 방법이 없다.</text>
+    </svg>
+    <figcaption>그림 8-3. 토큰 대체(token substitution) 공격. 다른 앱용으로 발급된 access token이 로그인 증명으로 재사용된다.</figcaption>
+  </figure>
+
+  <p>
+    핵심은 access token이 <strong>리소스 서버를 위한</strong> 자격 증명이지 <strong>클라이언트를 위한</strong> 신원 증명이 아니라는 점이다. 클라이언트에게 필요한 건
+    다음을 모두 답하는, 클라이언트가 직접 검증할 수 있는 문서다.
+  </p>
+  <ul>
+    <li><strong>누가</strong> 이 사실을 말하는가 → 발급자 <code>iss</code>, 그리고 그 발급자의 서명</li>
+    <li><strong>누구에 대한</strong> 사실인가 → 주체 <code>sub</code></li>
+    <li><strong>누구에게</strong> 말하는 것인가 → 수신자 <code>aud</code> (= 내 <code>client_id</code>여야 한다)</li>
+    <li><strong>언제</strong>, 그리고 <strong>얼마나 유효한가</strong> → <code>iat</code>, <code>exp</code>, <code>auth_time</code></li>
+    <li><strong>내가 시작한 그 로그인</strong>의 결과인가 → <code>nonce</code></li>
+  </ul>
+  <p>이것이 바로 ID Token이다. SAML 단언이 말하던 것을 JSON과 JWS로 다시 쓴 것이라고 봐도 좋다.</p>
+
+  <!-- ===================================================================== -->
+  <h2 id="oidc-design">OpenID Connect의 설계: OAuth 2.0 위의 얇은 층</h2>
+
+  <p>
+    OIDC는 OAuth 2.0을 고치지 않는다. 기존 OAuth 서버에 몇 가지를 <em>더하는</em> 방식으로 설계됐다. 덕분에 이미 OAuth 2.0을 운영하던 사업자들이 빠르게 채택할 수 있었다.
+    더한 것은 크게 다섯 가지다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 330" role="img" aria-label="OpenID Connect 계층 구조">
+      <rect class="box" x="40" y="270" width="780" height="44" rx="8"/><text class="t-b" x="56" y="297">HTTP + TLS</text>
+      <rect class="box-accent" x="40" y="214" width="780" height="48" rx="8"/><text class="t-b" x="56" y="244">OAuth 2.0 (RFC 6749 / 6750) — 인가 코드 흐름, 토큰 엔드포인트, Bearer</text>
+      <rect class="box" x="40" y="160" width="780" height="46" rx="8"/><text class="t-b" x="56" y="188">JOSE — JWS(서명) · JWK(키 표현) · JWA(알고리즘) · JWT(클레임 집합)</text>
+      <text class="t-accent" x="40" y="24">OpenID Connect가 더한 것</text>
+      <rect class="box-violet" x="40" y="36" width="150" height="110" rx="8"/><text class="t-b" x="52" y="60">ID Token</text><text class="t-s" x="52" y="82">서명된 JWT</text><text class="t-s" x="52" y="100">인증 사실 증명</text><text class="t-s" x="52" y="118">scope=openid</text>
+      <rect class="box-violet" x="198" y="36" width="150" height="110" rx="8"/><text class="t-b" x="210" y="60">UserInfo</text><text class="t-s" x="210" y="82">access token으로</text><text class="t-s" x="210" y="100">사용자 클레임 조회</text>
+      <rect class="box-violet" x="356" y="36" width="150" height="110" rx="8"/><text class="t-b" x="368" y="60">표준 스코프·클레임</text><text class="t-s" x="368" y="82">profile, email,</text><text class="t-s" x="368" y="100">address, phone</text>
+      <rect class="box-violet" x="514" y="36" width="150" height="110" rx="8"/><text class="t-b" x="526" y="60">Discovery</text><text class="t-s" x="526" y="82">.well-known 메타데이터</text><text class="t-s" x="526" y="100">+ jwks_uri</text>
+      <rect class="box" x="672" y="36" width="148" height="110" rx="8"/><text class="t-b" x="684" y="60">Dynamic Reg.</text><text class="t-s" x="684" y="82">클라이언트 자동 등록</text><text class="t-s" x="684" y="100">(authelia-py 미지원)</text>
+      <text class="t-s" x="56" y="140">✔ 구현</text><text class="t-s" x="210" y="140">✔ 구현</text><text class="t-s" x="368" y="140">✔ + groups, 커스텀</text><text class="t-s" x="526" y="140">✔ 구현</text>
+    </svg>
+    <figcaption>그림 8-4. OIDC는 OAuth 2.0을 바꾸지 않고 그 위에 신원 계층을 얹는다. <code>scope</code>에 <code>openid</code>가 있으면 OIDC 요청이 된다.</figcaption>
+  </figure>
+
+  <ol>
+    <li><strong>ID Token.</strong> 토큰 응답에 <code>id_token</code> 필드가 추가된다. 클라이언트를 audience로 하는 서명된 JWT다.</li>
+    <li><strong>UserInfo 엔드포인트.</strong> access token으로 사용자 클레임을 조회하는 표준 API. 플랫폼마다 달랐던 <code>/me</code>를 표준화했다.</li>
+    <li><strong>표준 스코프와 클레임.</strong> <code>openid</code>(필수 마커), <code>profile</code>, <code>email</code>, <code>address</code>, <code>phone</code>과 그에 대응하는 클레임 이름.</li>
+    <li><strong>요청 파라미터.</strong> <code>nonce</code>, <code>prompt</code>, <code>max_age</code>, <code>acr_values</code>, <code>login_hint</code>, <code>id_token_hint</code> 등 인증 자체를 제어하는 파라미터.</li>
+    <li><strong>동반 명세.</strong> Discovery, Dynamic Client Registration, 그리고 나중에 세션 관리·로그아웃 명세들.</li>
+  </ol>
+
+  <h3>OIDC authorization code 흐름</h3>
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  participant B as 브라우저
+  participant RP as RP (클라이언트)
+  participant OP as authelia-py (OP)
+  RP->>RP: state, nonce, code_verifier 생성 후 세션에 저장
+  RP->>B: 302 /api/oidc/authorization?scope=openid profile&amp;nonce&amp;state&amp;code_challenge
+  B->>OP: 인가 요청
+  OP->>B: 포털 로그인 (1FA, 정책상 2FA)
+  B->>OP: 인증 완료, 동의
+  OP->>B: 302 redirect_uri?code&amp;state&amp;iss
+  B->>RP: 콜백 (state, iss 검증)
+  RP->>OP: POST /api/oidc/token (code, code_verifier, 클라이언트 인증)
+  OP-->>RP: access_token, id_token, refresh_token
+  RP->>OP: GET /jwks.json (캐시)
+  RP->>RP: id_token 서명, iss, aud, exp, nonce 검증 후 세션 생성
+  RP->>OP: GET /api/oidc/userinfo (선택, Bearer)
+    </pre>
+    <figcaption>그림 8-5. OIDC code 흐름. 7장의 OAuth 흐름에 <code>openid</code> 스코프, <code>nonce</code>, <code>id_token</code>, JWKS 검증이 더해졌다.</figcaption>
+  </figure>
+
+  <h3>flow 매트릭스: authelia-py가 code만 쓰는 이유</h3>
+  <p>
+    OIDC Core는 <code>response_type</code> 조합으로 세 가지 흐름을 정의한다. code 흐름은 모든 토큰을 토큰 엔드포인트(백 채널)에서 준다.
+    implicit 흐름은 <code>id_token</code>(과 <code>token</code>)을 인가 응답 fragment로 준다. hybrid 흐름은 둘을 섞는다(<code>code id_token</code> 등).
+    hybrid는 프런트 채널 ID Token에 <code>c_hash</code>를 넣어 code와 묶는 등 정교한 장치가 있지만, 그만큼 RP가 할 검증이 늘어난다.
+  </p>
+  <table>
+    <thead><tr><th>response_type</th><th>흐름</th><th>인가 응답에 실리는 것</th><th>authelia-py</th></tr></thead>
+    <tbody>
+      <tr><td><code>code</code></td><td>Authorization Code</td><td>code</td><td>✔ 유일하게 지원</td></tr>
+      <tr><td><code>id_token</code></td><td>Implicit</td><td>id_token</td><td>✘</td></tr>
+      <tr><td><code>id_token token</code></td><td>Implicit</td><td>id_token, access_token</td><td>✘</td></tr>
+      <tr><td><code>code id_token</code></td><td>Hybrid</td><td>code, id_token(c_hash)</td><td>✘</td></tr>
+      <tr><td><code>code token</code></td><td>Hybrid</td><td>code, access_token</td><td>✘</td></tr>
+      <tr><td><code>code id_token token</code></td><td>Hybrid</td><td>code, id_token, access_token</td><td>✘</td></tr>
+    </tbody>
+  </table>
+  <pre data-file="app/domain/oidc/services/authorize_service.py"><code class="language-python">response_type = params.get("response_type", "")
+if response_type != "code" or response_type not in client.response_types:
+    raise UnsupportedResponseTypeError
+# ...
+if params.get("request"):
+    raise InvalidRequestError("Request objects are not supported.")</code></pre>
+  <p>
+    7장에서 본 대로 Security BCP와 OAuth 2.1이 implicit을 퇴출하고 있고, PKCE + PAR + <code>iss</code> 파라미터를 갖춘 code 흐름은 hybrid가 프런트 채널 ID Token으로
+    얻으려던 보호(코드 주입·믹스업 방지)를 더 단순하게 제공한다. 그래서 authelia-py의 디스커버리는 <code>response_types_supported: ["code"]</code> 하나만 광고한다.
+    code 흐름에서도 응답 전달 방식(<code>response_mode</code>)은 query, fragment, form_post를 클라이언트별로 고를 수 있다(9장).
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2 id="jose">JOSE: JWS · JWK · JWA · JWT</h2>
+
+  <p>
+    ID Token의 형식은 JWT이고, 서명은 JWS다. 이 표준들은 IETF JOSE(JSON Object Signing and Encryption) 워킹그룹에서 만들어져 2015년 5월
+    RFC 7515~7519로 함께 발행됐다. SAML의 XML 서명이 겪은 고통 — 정규화, 래핑 — 을 피하기 위해 JOSE는 처음부터 다른 선택을 했다.
+    <strong>서명 대상은 정규화된 구조가 아니라 base64url로 인코딩된 바이트열 그 자체</strong>다. 검증자는 받은 문자열을 그대로 해시하므로
+    "서명된 것"과 "파싱한 것"이 어긋날 여지가 없다.
+  </p>
+
+  <table>
+    <thead><tr><th>RFC</th><th>이름</th><th>역할</th></tr></thead>
+    <tbody>
+      <tr><td><span class="chip rfc">RFC 7515</span></td><td>JWS — JSON Web Signature</td><td>임의 페이로드에 서명/MAC을 붙이는 컨테이너 (compact · JSON 직렬화)</td></tr>
+      <tr><td><span class="chip rfc">RFC 7516</span></td><td>JWE — JSON Web Encryption</td><td>페이로드 암호화 컨테이너 (5개 파트)</td></tr>
+      <tr><td><span class="chip rfc">RFC 7517</span></td><td>JWK — JSON Web Key</td><td>키를 JSON으로 표현, 키 집합(JWKS)</td></tr>
+      <tr><td><span class="chip rfc">RFC 7518</span></td><td>JWA — JSON Web Algorithms</td><td><code>RS256</code>, <code>PS256</code>, <code>ES256</code>, <code>HS256</code> 등 알고리즘 식별자</td></tr>
+      <tr><td><span class="chip rfc">RFC 7519</span></td><td>JWT — JSON Web Token</td><td>JWS/JWE에 담기는 "클레임 집합"과 등록 클레임(iss, sub, aud, exp…)</td></tr>
+      <tr><td><span class="chip rfc">RFC 7638</span></td><td>JWK Thumbprint</td><td>키의 정규 해시. authelia-py가 <code>kid</code> 기본값으로 사용</td></tr>
+      <tr><td><span class="chip rfc">RFC 8725</span></td><td>JWT BCP</td><td>JWT를 안전하게 쓰는 법 (2020)</td></tr>
+    </tbody>
+  </table>
+
+  <h3>compact serialization 해부</h3>
+  <p>JWS compact 직렬화는 점으로 구분된 세 부분이다. 아래는 authelia-py가 발급하는 ID Token의 형태를 축약한 예다.</p>
+  <div class="jws"><span class="h">eyJhbGciOiJSUzI1NiIsImtpZCI6Im1haW4iLCJ0eXAiOiJKV1QifQ</span><span class="dot">.</span><span class="p">eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJzdWIiOiI3YjVk…</span><span class="dot">.</span><span class="s">kT3l0bU9vX2Zp…(RSA 서명 256바이트를 base64url)</span></div>
+
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="JWS compact serialization 구조">
+      <rect class="box-red" x="20" y="20" width="250" height="120" rx="10"/>
+      <text class="t-b" x="36" y="46">Protected Header</text>
+      <text class="t-m" x="36" y="72">{"alg": "RS256",</text>
+      <text class="t-m" x="36" y="92"> "kid": "main",</text>
+      <text class="t-m" x="36" y="112"> "typ": "JWT"}</text>
+      <rect class="box-violet" x="300" y="20" width="270" height="120" rx="10"/>
+      <text class="t-b" x="316" y="46">Payload (JWT Claims)</text>
+      <text class="t-m" x="316" y="72">{"iss": "https://auth…",</text>
+      <text class="t-m" x="316" y="92"> "sub": "7b5d…", "aud": […],</text>
+      <text class="t-m" x="316" y="112"> "exp": …, "nonce": …}</text>
+      <rect class="box-accent" x="600" y="20" width="240" height="120" rx="10"/>
+      <text class="t-b" x="616" y="46">Signature</text>
+      <text class="t-s" x="616" y="72">RSASSA-PKCS1-v1_5</text>
+      <text class="t-s" x="616" y="92">SHA-256, 개인키로 서명</text>
+      <text class="t-s" x="616" y="112">kid로 공개키 선택</text>
+      <path class="ln" d="M145 140 V176" marker-end="url(#arrow)"/>
+      <path class="ln" d="M435 140 V176" marker-end="url(#arrow)"/>
+      <rect class="box" x="20" y="180" width="550" height="44" rx="8"/>
+      <text class="t-m" x="36" y="207">signing input = B64URL(header) + "." + B64URL(payload)</text>
+      <path class="ln-accent" d="M570 202 H660 V142" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="20" y="256">• 서명 대상은 "인코딩된 바이트열 그대로" — 정규화 없음, 래핑 공격의 여지 없음</text>
+      <text class="t-s" x="20" y="278">• 헤더도 서명 범위 안(protected) — alg·kid를 몰래 바꾸면 서명이 깨진다. 단, 검증자가 alg를 "믿으면" 이야기가 달라진다</text>
+    </svg>
+    <figcaption>그림 8-6. JWS compact 직렬화. 세 부분 모두 base64url이고, 서명은 앞 두 부분의 ASCII 바이트에 대해 계산된다.</figcaption>
+  </figure>
+
+  <h3><code>alg</code>를 믿으면 생기는 일</h3>
+  <p>
+    JOSE의 설계에는 함정이 하나 있다. 어떤 알고리즘으로 검증할지가 <strong>검증 대상인 토큰의 헤더</strong>에 적혀 있다는 점이다.
+    2015년 무렵 Tim McLean 등이 공개한 분석에서 다수의 JWT 라이브러리가 이 헤더를 그대로 믿어 두 가지 공격에 무너졌다.
+  </p>
+  <figure>
+    <svg viewBox="0 0 860 280" role="img" aria-label="alg none 및 알고리즘 혼동 공격">
+      <rect class="box-red" x="20" y="20" width="400" height="240" rx="10"/>
+      <text class="t-b" x="36" y="48">① alg: "none"</text>
+      <text class="t-m" x="36" y="78">{"alg":"none"}.{"sub":"admin"}.</text>
+      <text class="t-s" x="36" y="108">JWS는 "서명 없음" 알고리즘을 정의한다(none).</text>
+      <text class="t-s" x="36" y="130">verify(token, key)가 헤더를 보고 none을 선택하면</text>
+      <text class="t-s" x="36" y="152">서명 없는 위조 토큰이 "검증 통과".</text>
+      <rect class="box-green" x="36" y="186" width="368" height="56" rx="8"/>
+      <text class="t-s" x="48" y="208">방어: 허용 알고리즘 목록을 검증자가 정한다.</text>
+      <text class="t-s" x="48" y="228">none은 절대 허용하지 않는다.</text>
+
+      <rect class="box-red" x="440" y="20" width="400" height="240" rx="10"/>
+      <text class="t-b" x="456" y="48">② RS256 → HS256 혼동</text>
+      <text class="t-s" x="456" y="78">서버는 RSA 공개키로 RS256 서명을 검증한다.</text>
+      <text class="t-s" x="456" y="100">공격자: 헤더를 HS256으로 바꾸고,</text>
+      <text class="t-s" x="456" y="122">공개키(누구나 앎) 바이트를 HMAC 키로 서명.</text>
+      <text class="t-s" x="456" y="144">verify(token, public_key)가 헤더를 따르면</text>
+      <text class="t-s" x="456" y="166">공개키로 HMAC 검증 → 통과.</text>
+      <rect class="box-green" x="456" y="186" width="368" height="56" rx="8"/>
+      <text class="t-s" x="468" y="208">방어: 키마다 알고리즘을 고정한다(JWK alg).</text>
+      <text class="t-s" x="468" y="228">대칭·비대칭 키를 같은 API로 받지 않는다.</text>
+    </svg>
+    <figcaption>그림 8-7. 헤더의 <code>alg</code>를 신뢰해서 생기는 두 공격. <span class="chip rfc">RFC 8725 §3.1</span>은 "알고리즘 검증을 수행하라"고 요구한다.</figcaption>
+  </figure>
+  <p>
+    RFC 8725(JWT BCP, 2020)는 이런 사고들을 정리한 문서다. 알고리즘 화이트리스트, 모든 암호 연산의 검증, 키 크기, <code>iss</code>/<code>aud</code> 검증,
+    서로 다른 종류의 JWT를 혼동하지 않도록 <code>typ</code>나 별도 검증 규칙을 쓰라는 "명시적 타이핑" 권고가 들어 있다.
+    authelia-py는 <code>joserfc</code>를 쓰는데, 디코딩 API가 <code>algorithms</code> 인자를 요구한다. 클라이언트 assertion(<code>private_key_jwt</code>) 검증에서
+    허용 알고리즘을 클라이언트 설정에서 결정하고 클레임 레지스트리로 필수 클레임을 강제하는 코드가 RFC 8725의 교과서적 적용이다.
+  </p>
+  <pre data-file="app/domain/oidc/services/client_auth.py"><code class="language-python">algorithms = (
+    [client.token_endpoint_auth_signing_alg]
+    if client.token_endpoint_auth_signing_alg
+    else sorted({k.algorithm for k in client.public_keys})
+)
+keys = self._registry.public_keys(client.client_id)
+audiences = sorted(
+    {self._issuer, self._issuer + TOKEN_PATH, self._issuer + endpoint_path}
+)
+registry = jwt.JWTClaimsRegistry(
+    leeway=_ASSERTION_LEEWAY_SECONDS,
+    iss={"essential": True, "value": client.client_id},
+    sub={"essential": True, "value": client.client_id},
+    aud={"essential": True, "values": audiences},
+    exp={"essential": True},
+    jti={"essential": True},
+)
+try:
+    token = jwt.decode(assertion, keys, algorithms=algorithms)  # 헤더 alg가 아니라 설정이 결정
+    registry.validate(token.claims)
+except (JoseError, ValueError) as exc:
+    raise InvalidClientError from exc</code></pre>
+  <div class="callout note">
+    <span class="callout-title">왜 <code>_unverified_claims</code>가 먼저 나오나</span>
+    같은 파일은 검증 전에 payload를 디코딩해 <code>iss</code>를 읽는다. 어떤 클라이언트의 키로 검증할지 알아야 하기 때문이다.
+    여기서 읽은 값은 "어느 키 집합을 쓸지 고르는 힌트"로만 쓰이고, 실제 신뢰는 그 키로 서명을 검증하고 <code>iss == sub == client_id</code>를 확인한 뒤에야 생긴다.
+    검증 안 된 클레임으로 권한을 결정하지 않는 한 이 패턴은 안전하다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="id-token">ID Token: 클레임 하나하나 읽기</h2>
+
+  <p>
+    authelia-py가 ID Token을 만드는 코드는 짧다. 짧은 만큼 각 줄이 OIDC Core의 특정 요구를 담고 있다.
+  </p>
+  <pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">def _id_token(self, client, source, scopes, user, access_token, now) -&gt; str:
+    alg, key = self._keys.signing_key("RS256")
+    digest = hashlib.sha256(access_token.encode()).digest()
+    claims: dict[str, Any] = {
+        "iss": self._issuer,
+        "sub": source.subject,
+        "aud": [client.client_id, *source.audience],
+        "azp": client.client_id,
+        "iat": epoch(now),
+        "exp": epoch(now + self._config.lifespans.id_token),
+        "jti": str(uuid.uuid4()),
+        "at_hash": base64.urlsafe_b64encode(digest[:16]).rstrip(b"=").decode(),
+    }
+    if source.extra.get("auth_time"):
+        claims["auth_time"] = source.extra["auth_time"]
+    if source.extra.get("amr"):
+        claims["amr"] = source.extra["amr"]
+    if source.extra.get("nonce"):
+        claims["nonce"] = source.extra["nonce"]
+    claims.update(self._claims.id_token_claims(client, scopes, user))
+    header = {"alg": alg, "kid": key.kid, "typ": "JWT"}
+    return jwt.encode(header, claims, key, algorithms=[alg])</code></pre>
+
+  <table>
+    <thead><tr><th>클레임</th><th>의미 (OIDC Core §2)</th><th>authelia-py가 넣는 값</th><th>RP의 검증</th></tr></thead>
+    <tbody>
+      <tr><td><code>iss</code></td><td>발급자 식별자 (https URL)</td><td>쿠키 도메인 설정에서 유도한 issuer. Host 헤더로 고르지 않는다</td><td>디스커버리의 <code>issuer</code>와 정확히 일치</td></tr>
+      <tr><td><code>sub</code></td><td>발급자 안에서 유일·불변인 사용자 식별자</td><td>사용자별 UUID (<code>user_opaque_identifiers</code>)</td><td><code>(iss, sub)</code> 쌍을 사용자 키로 사용</td></tr>
+      <tr><td><code>aud</code></td><td>수신자. client_id를 반드시 포함</td><td><code>[client_id, *승인된 audience]</code></td><td>내 client_id 포함 여부</td></tr>
+      <tr><td><code>azp</code></td><td>토큰을 요청한 당사자 (aud가 여럿일 때)</td><td>client_id</td><td>aud가 여럿이면 azp == 내 client_id</td></tr>
+      <tr><td><code>exp</code> / <code>iat</code></td><td>만료 / 발급 시각 (epoch 초)</td><td>기본 수명 1시간 (<code>lifespans.id_token</code>)</td><td>현재 시각 &lt; exp (약간의 시계 오차 허용)</td></tr>
+      <tr><td><code>auth_time</code></td><td>사용자가 실제로 인증한 시각</td><td>세션의 인증 시각</td><td><code>max_age</code>를 요청했다면 필수 확인</td></tr>
+      <tr><td><code>nonce</code></td><td>인가 요청의 nonce를 그대로 반환</td><td>요청에 있었으면 포함</td><td>세션에 저장한 값과 일치 (재전송·주입 방지)</td></tr>
+      <tr><td><code>amr</code></td><td>사용한 인증 방법 목록 (RFC 8176 값)</td><td><code>pwd</code>, <code>otp</code>, <code>hwk</code>, <code>user</code>, <code>mca</code>, <code>mfa</code></td><td>정책상 필요하면 MFA 여부 확인</td></tr>
+      <tr><td><code>acr</code></td><td>인증 컨텍스트 등급</td><td>넣지 않음 (예약 클레임으로만 등록)</td><td>—</td></tr>
+      <tr><td><code>at_hash</code></td><td>access token 해시의 왼쪽 절반 (base64url)</td><td>SHA-256 앞 16바이트</td><td>함께 받은 access token과 바인딩 확인</td></tr>
+      <tr><td><code>jti</code></td><td>토큰 고유 ID</td><td>UUID4</td><td>(선택) 재사용 추적</td></tr>
+    </tbody>
+  </table>
+
+  <h3>nonce: OIDC의 "바인딩" 장치</h3>
+  <p>
+    7장에서 OAuth 1.0a의 verifier, OAuth 2.0의 state와 PKCE가 모두 "흐름의 단계를 같은 주체에 묶는" 장치라고 했다. <code>nonce</code>는 ID Token을
+    <strong>RP가 보낸 특정 인가 요청</strong>에 묶는다. RP는 요청 전에 난수를 세션에 저장하고, ID Token의 <code>nonce</code>가 그것과 같을 때만 받아들인다.
+    다른 흐름에서 훔친 ID Token을 주입하거나 재전송해도 nonce가 맞지 않는다. implicit 흐름에서는 nonce가 필수였고, code 흐름에서도 권장된다.
+    authelia-py는 code 레코드의 <code>extra</code>에 nonce를 저장했다가 첫 ID Token에만 넣는다. refresh로 새 ID Token을 만들 때는 nonce를 비운다.
+    nonce는 원래의 인가 요청과 짝을 이루는 값이지, refresh 요청과 짝을 이루는 값이 아니기 때문이다.
+  </p>
+
+  <h3><code>amr</code>: RFC 8176 값의 실제 매핑</h3>
+  <p>
+    authelia-py는 세션에 인증 방법을 누적하고, 2차 요소가 완료되면 <code>mfa</code>를 추가한다. 이 목록이 code 레코드를 거쳐 ID Token의 <code>amr</code>이 되고,
+    6장에서 보는 Bearer forward-auth는 access token 레코드의 <code>amr</code>에 <code>mfa</code>가 있는지로 2FA 여부를 판단한다.
+  </p>
+  <figure>
+    <pre class="mermaid">
+flowchart LR
+  P["비밀번호 1FA"] -->|"pwd"| S[("세션 amr")]
+  K["패스키 로그인"] -->|"hwk"| S
+  T["TOTP"] -->|"otp + mfa"| S
+  W["WebAuthn 2FA"] -->|"hwk, user + mfa"| S
+  D["Duo Push"] -->|"mca + mfa"| S
+  S --> C["인가 코드 레코드 extra.amr"]
+  C --> I["ID Token amr"]
+  C --> A["access token extra.amr"]
+  A --> F["Bearer forward-auth: mfa 있으면 two_factor"]
+    </pre>
+    <figcaption>그림 8-8. 인증 방법이 <code>amr</code> 클레임으로 흘러가는 경로. 패스키 단독 로그인(<code>hwk</code>)은 <code>mfa</code>가 없으므로 단일 요소로 취급된다.</figcaption>
+  </figure>
+
+  <h3>RP의 ID Token 검증 절차</h3>
+  <figure>
+    <pre class="mermaid">
+flowchart TD
+  A["토큰 응답의 id_token"] --> B{"헤더 alg가 허용 목록에 있나"}
+  B -- 아니오 --> X["거부"]
+  B -- 예 --> C["kid로 JWKS에서 공개키 선택 (없으면 JWKS 재조회)"]
+  C --> D{"서명 검증"}
+  D -- 실패 --> X
+  D -- 성공 --> E{"iss == 디스커버리 issuer"}
+  E -- 아니오 --> X
+  E -- 예 --> F{"aud에 내 client_id, 여럿이면 azp 확인"}
+  F -- 아니오 --> X
+  F -- 예 --> G{"exp 미경과, iat 합리적"}
+  G -- 아니오 --> X
+  G -- 예 --> H{"nonce == 세션 값"}
+  H -- 아니오 --> X
+  H -- 예 --> I{"max_age 요청 시 auth_time 확인"}
+  I -- 초과 --> X
+  I -- 통과 --> J["로그인 성립: (iss, sub)로 사용자 식별"]
+    </pre>
+    <figcaption>그림 8-9. RP의 ID Token 검증 순서 (OIDC Core §3.1.3.7 요약). code 흐름에서 TLS로 직접 받은 경우 서명 검증을 TLS 서버 인증으로 대신할 수 있다고 명세는 허용하지만, 검증하는 것이 안전하다.</figcaption>
+  </figure>
+
+  <!-- ===================================================================== -->
+  <h2 id="subject">주체 식별자: public, pairwise, 그리고 opaque</h2>
+
+  <p>
+    <code>sub</code>는 발급자 안에서 유일하고 <strong>재할당되지 않아야</strong> 한다. 이메일이나 사용자명을 쓰면 편하지만, 이름이 바뀌거나 퇴사자의 ID가
+    신규 입사자에게 재사용되는 순간 RP 쪽 계정이 엉뚱한 사람에게 연결된다. OIDC는 두 가지 주체 유형을 정의한다. <strong>public</strong>은 모든 RP에게 같은 sub를 주고,
+    <strong>pairwise</strong>는 RP(정확히는 sector identifier)마다 다른 sub를 준다. pairwise는 서로 다른 RP들이 sub로 사용자를 대조해 추적하는 것을 막는다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 260" role="img" aria-label="public과 pairwise 주체 식별자">
+      <rect class="box-green" x="20" y="100" width="150" height="60" rx="10"/><text class="t-b" x="36" y="126">사용자 john</text><text class="t-s" x="36" y="146">username (변경 가능)</text>
+      <rect class="box-violet" x="250" y="100" width="190" height="60" rx="10"/><text class="t-b" x="266" y="126">user_opaque_identifiers</text><text class="t-s" x="266" y="146">(sector, username) → UUID</text>
+      <path class="ln" d="M170 130 H248" marker-end="url(#arrow)"/>
+      <text class="t-accent" x="490" y="30">public (authelia-py)</text>
+      <rect class="box-accent" x="490" y="40" width="160" height="40" rx="8"/><text class="t-m" x="502" y="65">RP A: sub=7b5d…</text>
+      <rect class="box-accent" x="670" y="40" width="170" height="40" rx="8"/><text class="t-m" x="682" y="65">RP B: sub=7b5d…</text>
+      <path class="ln-accent" d="M440 120 Q470 70 488 62" marker-end="url(#arrow-accent)"/>
+      <text class="t-accent" x="490" y="180">pairwise (명세상 선택, 미구현)</text>
+      <rect class="box" x="490" y="190" width="160" height="40" rx="8"/><text class="t-m" x="502" y="215">RP A: sub=c01a…</text>
+      <rect class="box" x="670" y="190" width="170" height="40" rx="8"/><text class="t-m" x="682" y="215">RP B: sub=e93f…</text>
+      <path class="ln dash" d="M440 140 Q470 200 488 208" marker-end="url(#arrow)"/>
+      <text class="t-s" x="250" y="196">sector 컬럼은 pairwise를</text>
+      <text class="t-s" x="250" y="214">위한 자리로 남아 있다(현재 "")</text>
+    </svg>
+    <figcaption>그림 8-10. authelia-py의 sub는 사용자명이 아닌 UUID다. 지금은 모든 RP에 같은 값(public)을 준다.</figcaption>
+  </figure>
+  <pre data-file="app/domain/oidc/repositories/oidc_repository.py"><code class="language-python">async def get_or_create_subject(self, username: str, sector: str = "") -&gt; str:
+    stmt = select(UserOpaqueIdentifier.identifier).where(
+        UserOpaqueIdentifier.sector == sector,
+        UserOpaqueIdentifier.username == username,
+    )
+    existing = (await self._execute(stmt)).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    identifier = str(uuid.uuid4())
+    self._session.add(UserOpaqueIdentifier(sector=sector, username=username, identifier=identifier))
+    try:
+        await self._session.commit()
+    except IntegrityError:
+        # Concurrent creation: the other writer won; read its value.
+        await self._session.rollback()
+        existing = (await self._execute(stmt)).scalar_one_or_none()
+        # ...</code></pre>
+  <p>
+    <code>(sector, username)</code>에 유니크 제약이 있어 동시에 두 요청이 같은 사용자의 첫 sub를 만들려 해도 하나만 이긴다. 진 쪽은 <code>IntegrityError</code>를 받고
+    승자의 값을 다시 읽는다. "조회 후 없으면 생성"의 경쟁 조건을 DB 제약으로 푸는 전형적인 패턴이다. 디스커버리는 정직하게 <code>subject_types_supported: ["public"]</code>을 광고한다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2 id="claims">스코프, 클레임, UserInfo</h2>
+
+  <p>
+    OIDC에서 스코프는 클레임 묶음의 이름이다. <code>profile</code>을 요청하면 이름 관련 클레임이, <code>email</code>을 요청하면 <code>email</code>과 <code>email_verified</code>가 풀린다.
+    authelia-py는 OIDC 표준 스코프 중 <code>openid</code>, <code>profile</code>, <code>email</code>을 지원하고 Authelia 관례인 <code>groups</code>와
+    refresh token을 위한 <code>offline_access</code>를 더한다. <code>address</code>, <code>phone</code>은 지원하지 않는다.
+    <code>profile</code>은 표준상 많은 클레임(family_name, picture, locale…)을 포함할 수 있지만, 디렉터리에 있는 정보만 내보내므로 <code>name</code>과
+    <code>preferred_username</code>만 준다.
+  </p>
+  <pre data-file="app/domain/oidc/services/claims.py"><code class="language-python">def build_claims(scopes: list[str], user: UserDetailsSchema) -&gt; dict[str, Any]:
+    """Standard claims released for the granted scopes."""
+    claims: dict[str, Any] = {}
+    if "profile" in scopes:
+        claims["name"] = user.display_name
+        claims["preferred_username"] = user.username
+    if "email" in scopes and user.emails:
+        claims["email"] = user.emails[0]
+        claims["email_verified"] = True
+        if len(user.emails) &gt; 1:
+            claims["alt_emails"] = user.emails[1:]
+    if "groups" in scopes:
+        claims["groups"] = list(user.groups)
+    return claims</code></pre>
+  <p>
+    <code>email_verified: True</code>를 무조건 주는 것은 사용자 정보가 관리자가 관리하는 파일·LDAP 디렉터리에서 오기 때문이다. 셀프 가입 서비스라면 위험한 단정이지만,
+    여기서는 "조직이 보증한 주소"라는 의미다.
+  </p>
+
+  <h3>커스텀 스코프와 claims_policy</h3>
+  <p>
+    조직마다 내보내고 싶은 속성이 다르다(부서, 사번…). authelia-py는 설정으로 스코프를 정의하고, 그 스코프가 어떤 클레임을 풀지, 각 클레임의 값을 사용자의 어떤 속성에서
+    가져올지, 그중 어떤 것을 ID Token에도 넣을지를 클라이언트별 정책으로 정한다.
+  </p>
+  <pre data-file="config.example.yml"><code class="language-yaml">scopes:                   # custom scopes -&gt; claims (from user attributes)
+  hr:
+    claims: [department, employee_id]
+    description: Access your HR profile   # shown on the consent page
+claims_policies:
+  hr-policy:
+    id_token: [department]          # custom claims also put in the ID token
+    custom_claims:
+      employee_id: {attribute: employee_number}   # default: same name</code></pre>
+
+  <figure>
+    <pre class="mermaid">
+flowchart LR
+  R["승인된 스코프 openid hr"] --> S{"표준 스코프?"}
+  S -- "profile/email/groups" --> STD["build_claims - 표준 클레임"]
+  S -- "hr (커스텀)" --> DEF["scopes.hr.claims = department, employee_id"]
+  DEF --> POL{"client.claims_policy 의 custom_claims 에 매핑?"}
+  POL -- "employee_id" --> ATTR1["user.attribute(employee_number)"]
+  POL -- "department" --> ATTR2["user.attribute(department) - 같은 이름"]
+  ATTR1 --> UI["UserInfo 응답 (빈 값 제외)"]
+  ATTR2 --> UI
+  STD --> UI
+  STD --> IDT["ID Token"]
+  ATTR2 -->|"policy.id_token 에 포함"| IDT
+    </pre>
+    <figcaption>그림 8-11. 클레임 결정 경로. 표준 클레임은 ID Token과 UserInfo 양쪽에, 커스텀 클레임은 UserInfo에, <code>id_token</code> 목록에 있는 것만 ID Token에도 실린다.</figcaption>
+  </figure>
+  <p>
+    ID Token에 커스텀 클레임을 기본으로 넣지 않는 이유는 크기와 노출이다. ID Token은 브라우저 저장소, 로그, 다운스트림 서비스로 퍼지기 쉽다.
+    필요한 클레임만 명시적으로 넣게 하고 나머지는 access token으로 UserInfo에서 꺼내 가게 하는 것이 최소 노출 원칙에 맞다.
+    또한 <code>iss</code>, <code>sub</code>, <code>aud</code>, <code>nonce</code>, <code>amr</code> 같은 이름은 <code>RESERVED_CLAIMS</code>로 막혀 있어,
+    설정 실수로 커스텀 클레임이 보안 클레임을 덮어쓰는 일이 원천 차단된다(<span class="chip file">app/infrastructure/config.py</span>).
+  </p>
+
+  <h3>UserInfo 엔드포인트</h3>
+  <p>
+    <code>/api/oidc/userinfo</code>는 GET·POST 모두 받고, <code>Authorization: Bearer</code> 헤더 또는 POST 본문의 <code>access_token</code>을 받는다(RFC 6750의 두 방식).
+    토큰이 활성 상태이고, <code>openid</code> 스코프로 발급됐으며, 사용자 토큰(client_credentials가 아님)이어야 한다. 사용자가 디렉터리에서 사라졌다면
+    토큰이 살아 있어도 거부한다. 응답에는 <code>Cache-Control: no-store</code>가 붙는다. ID Token은 "로그인 시점의 스냅샷"이고, UserInfo는 "지금의 정보"라는 차이를 기억하자.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2 id="discovery-jwks">Discovery와 JWKS, 그리고 무중단 키 교체</h2>
+
+  <p>
+    RP가 OP와 연동하려면 엔드포인트 URL, 지원 기능, 서명 키를 알아야 한다. OIDC Discovery는 이를 <code>{issuer}/.well-known/openid-configuration</code>
+    한 곳에 JSON으로 모았다. 나중에 IETF는 같은 개념을 OAuth 일반으로 넓혀 <span class="chip rfc">RFC 8414</span>
+    (<code>/.well-known/oauth-authorization-server</code>)를 만들었다. authelia-py는 두 경로에 같은 문서를 낸다. 문서의 <code>jwks_uri</code>(<code>/jwks.json</code>)는
+    서명 검증용 공개키 집합을 담는다.
+  </p>
+
+  <h3><code>kid</code>가 키 교체를 가능하게 한다</h3>
+  <p>
+    서명 키는 언젠가 바꿔야 한다. 그런데 RP들은 JWKS를 캐시하고, 이미 발급된 ID Token은 수명이 끝날 때까지 돌아다닌다. 새 키로 바로 서명을 시작하면
+    아직 새 키를 모르는 RP가 검증에 실패하고, 옛 키를 바로 지우면 아직 살아 있는 토큰이 검증에 실패한다. 해법은 JWS 헤더의 <code>kid</code>와
+    "공개를 서명보다 먼저, 퇴역을 만료보다 나중에" 하는 단계적 교체다. authelia-py의 <span class="chip file">app/domain/oidc/services/keys.py</span> docstring이 정확히 이 절차를 적고 있다.
+  </p>
+  <pre data-file="app/domain/oidc/services/keys.py"><code class="language-python">"""Issuer signing keys (JWKS) for ID tokens.
+
+Rotation (``identity_providers.oidc.jwks``, each step a config change + restart):
+
+1. add the new key with ``signing: false`` — it is published in the JWKS but signs
+   nothing, so every instance and every relying party's JWKS cache can learn it first;
+2. move ``signing: true`` to the new key (``signing: false`` on the old one) — new ID
+   tokens use the new ``kid`` while the old key stays published for tokens in flight;
+3. remove the old key once the ID token lifespan (plus RP JWKS caching) has passed.
+"""</code></pre>
+
+  <figure>
+    <svg viewBox="0 0 880 300" role="img" aria-label="세 단계 서명 키 교체 타임라인">
+      <line class="ln" x1="20" y1="250" x2="860" y2="250" marker-end="url(#arrow)"/>
+      <text class="t-s" x="820" y="272">시간</text>
+      <line class="ln dash" x1="220" y1="40" x2="220" y2="250"/><text class="t-accent" x="160" y="34">① 공개</text>
+      <line class="ln dash" x1="460" y1="40" x2="460" y2="250"/><text class="t-accent" x="400" y="34">② 전환</text>
+      <line class="ln dash" x1="740" y1="40" x2="740" y2="250"/><text class="t-accent" x="680" y="34">③ 퇴역</text>
+
+      <text class="t-b" x="24" y="78">key-old</text>
+      <rect class="box-accent" x="90" y="60" width="370" height="28" rx="4"/><text class="t-s" x="100" y="79">서명 + JWKS 공개</text>
+      <rect class="box" x="460" y="60" width="280" height="28" rx="4"/><text class="t-s" x="470" y="79">JWKS 공개만 (signing: false)</text>
+
+      <text class="t-b" x="24" y="128">key-new</text>
+      <rect class="box" x="220" y="110" width="240" height="28" rx="4"/><text class="t-s" x="230" y="129">JWKS 공개만 (signing: false)</text>
+      <rect class="box-green" x="460" y="110" width="400" height="28" rx="4"/><text class="t-s" x="470" y="129">서명 + JWKS 공개</text>
+
+      <text class="t-b" x="24" y="178">RP 캐시</text>
+      <rect class="box-amber" x="220" y="160" width="240" height="28" rx="4"/><text class="t-s" x="230" y="179">새 키를 미리 학습</text>
+      <rect class="box-amber" x="460" y="160" width="280" height="28" rx="4"/><text class="t-s" x="470" y="179">옛 kid 토큰도 검증 가능</text>
+
+      <text class="t-s" x="470" y="214">이 구간 ≥ lifespans.id_token + RP의 JWKS 캐시 시간</text>
+      <path class="ln" d="M460 222 H738" marker-end="url(#arrow)"/>
+      <text class="t-s" x="230" y="214">≥ RP의 JWKS 캐시 시간</text>
+      <path class="ln" d="M220 222 H458" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>그림 8-12. 무중단 키 교체. 각 단계는 설정 변경 + 재시작이며, 모든 인스턴스와 RP가 같은 키 집합을 알게 될 시간을 확보한다.</figcaption>
+  </figure>
+
+  <p>
+    <code>KeyManager</code>는 이 절차가 안전하도록 몇 가지 불변식을 기동 시점에 강제한다. <code>kid</code> 중복과 같은 키의 중복 등록을 거부하고,
+    <code>signing: true</code>인 RS256 키가 최소 하나 있어야 한다(OIDC Core가 RS256 지원을 요구하므로). 서명 키는 알고리즘별로 <code>signing: true</code>인 첫 번째가 쓰이고,
+    JWKS에는 서명 여부와 관계없이 모든 키의 <em>공개</em> 부분만 나간다. <code>kid</code>를 지정하지 않으면 <span class="chip rfc">RFC 7638</span> JWK thumbprint가 기본값이 된다.
+    키 내용에서 결정적으로 유도되므로 인스턴스마다 같은 kid가 나온다.
+  </p>
+  <pre data-file="app/domain/oidc/services/keys.py"><code class="language-python">def signing_key(self, alg: str = "RS256") -&gt; tuple[str, SigningKey]:
+    signing = [k for k in self._keys if k.signing]
+    chosen = next((k for k in signing if k.algorithm == alg), signing[0])
+    return chosen.algorithm, chosen.key
+
+def jwks(self) -&gt; dict[str, Any]:
+    """Every configured key, signing or not: relying parties verify with these."""
+    return {"keys": [k.key.as_dict(private=False) for k in self._keys]}</code></pre>
+  <div class="callout danger">
+    <span class="callout-title">개발 모드의 임시 키</span>
+    키가 하나도 없으면 운영 환경에서는 기동을 거부하고, 개발 환경에서만 <em>EPHEMERAL</em> RSA 키를 만들어 경고를 남긴다. 재시작하면 kid가 바뀌어
+    이전에 발급한 ID Token이 모두 검증 불가가 된다. 운영에서 이 상태를 허용하지 않는 이유다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="session-logout">세션 관리와 로그아웃 명세</h2>
+  <p>
+    로그인을 연합했다면 로그아웃도 연합해야 할까? OIDC는 이 문제를 별도 명세 네 개로 다룬다(2022년 최종).
+  </p>
+  <div class="cards">
+    <div class="card"><span class="tag">RP-Initiated Logout</span><h4>RP가 OP 로그아웃 요청</h4><p><code>end_session_endpoint</code>로 사용자를 보내 OP 세션을 끝내고 <code>post_logout_redirect_uri</code>로 돌아온다.</p></div>
+    <div class="card"><span class="tag">Front-Channel Logout</span><h4>브라우저 iframe으로 통지</h4><p>OP 로그아웃 페이지가 각 RP의 로그아웃 URL을 iframe으로 연다. 서드파티 쿠키 차단에 취약.</p></div>
+    <div class="card"><span class="tag">Back-Channel Logout</span><h4>서버 간 Logout Token</h4><p>OP가 각 RP에 서명된 logout token(JWT)을 POST. 브라우저와 무관해 신뢰성이 높다.</p></div>
+    <div class="card"><span class="tag">Session Management</span><h4>iframe 폴링</h4><p>RP가 OP의 check_session iframe과 postMessage로 세션 변화를 감지. 서드파티 쿠키 정책 변화로 사실상 쇠퇴.</p></div>
+  </div>
+  <p>
+    authelia-py는 이 중 어느 것도 구현하지 않는다(OIDC 라우터와 디스커버리에 <code>end_session_endpoint</code>, <code>backchannel_logout_*</code> 항목이 없다).
+    포털의 <code>/logout</code>은 authelia-py 자신의 세션만 끝낸다. 이는 OP 로그아웃과 RP 세션이 독립적이라는 뜻이다. RP는 ID Token 수명과 자체 세션 정책으로 로그인 상태를 관리해야 하고,
+    즉시 차단이 필요하면 refresh token 폐기(<span class="chip rfc">RFC 7009</span>)나 짧은 access token 수명에 기대야 한다.
+    forward-auth로 보호되는 앱은 매 요청이 authelia-py 세션을 확인하므로 이 문제가 없다는 점이 OIDC 클라이언트와의 큰 차이다(6장).
+  </p>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>연합 인증은 SAML(엔터프라이즈, XML 서명)과 OpenID(개방형 웹)의 두 갈래로 자랐고, 소셜 로그인의 확산 끝에 OAuth 2.0 위의 OpenID Connect(2014)로 수렴했다.</li>
+      <li>access token은 RS를 위한 자격 증명이라 audience가 없어 로그인 증명으로 쓰면 토큰 대체 공격에 당한다. ID Token은 RP를 aud로 하는 서명된 신원 증명이다.</li>
+      <li>JOSE는 인코딩된 바이트열을 그대로 서명해 XML 서명의 래핑 문제를 피했지만, 헤더 <code>alg</code>를 믿으면 <code>none</code>·RS/HS 혼동 공격이 생긴다. 검증자가 알고리즘을 정해야 한다(RFC 8725).</li>
+      <li>authelia-py의 ID Token은 RS256 서명, UUID 기반 <code>sub</code>, <code>aud</code>+<code>azp</code>, <code>at_hash</code>, <code>nonce</code>, RFC 8176 <code>amr</code>을 담는다.</li>
+      <li>스코프는 클레임 묶음이며, 커스텀 스코프·claims_policy로 속성 매핑과 ID Token 노출 범위를 명시적으로 정한다. 예약 클레임은 덮어쓸 수 없다.</li>
+      <li>JWKS와 <code>kid</code>로 "공개 → 전환 → 퇴역" 세 단계 무중단 키 교체를 한다. 로그아웃 연합 명세는 구현하지 않는다.</li>
+    </ul>
+  </div>
+
+  <h3>스스로 점검</h3>
+  <details class="qa">
+    <summary>code 흐름에서 ID Token은 TLS로 직접 받는데 왜 nonce가 여전히 의미가 있나?</summary>
+    <p>공격자가 다른 세션에서 얻은 code를 피해자 세션 콜백에 주입하면, RP는 정상적으로 TLS로 ID Token을 받지만 그 토큰은 공격자 흐름의 것이다.
+    nonce는 RP 세션에 저장된 값과 비교되므로 이런 주입을 잡아낸다. PKCE도 같은 공격을 막으므로 둘은 겹치는 방어선이다.</p>
+  </details>
+  <details class="qa">
+    <summary>ID Token의 <code>aud</code>에 client_id 외의 값이 들어가면 RP는 무엇을 확인해야 하나?</summary>
+    <p>aud가 여럿이면 <code>azp</code>가 있어야 하고, RP는 azp가 자기 client_id인지 확인해야 한다(OIDC Core §3.1.3.7). authelia-py는 승인된 audience를 aud에 덧붙이므로 항상 azp를 넣는다.</p>
+  </details>
+  <details class="qa">
+    <summary>키 교체 2단계 직후 옛 키를 바로 지우면 어떤 일이 생기나?</summary>
+    <p>옛 kid로 서명된 ID Token이 아직 수명(기본 1시간) 안에 있고, RP가 JWKS를 새로 받아 옛 키가 사라지면 그 토큰 검증이 실패한다. 3단계는 <code>lifespans.id_token</code>과 RP의 JWKS 캐시 시간을 모두 지난 뒤에 해야 한다.</p>
+  </details>
+  <details class="qa">
+    <summary>사용자명을 <code>sub</code>로 쓰지 않는 이유는?</summary>
+    <p>사용자명은 바뀌거나 재사용될 수 있다. sub는 발급자 안에서 영구히 한 사람만 가리켜야 하므로, authelia-py는 사용자별 UUID를 <code>user_opaque_identifiers</code>에 저장해 쓴다. 사용자명은 필요하면 <code>preferred_username</code> 클레임으로 별도 전달된다.</p>
+  </details>
+</main>
+</body>
+</html>

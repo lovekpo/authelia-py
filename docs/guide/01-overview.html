@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>01. SSO와 authelia-py의 큰 그림 — authelia-py 학습 가이드</title>
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="assets/guide.js"></script>
+</head>
+<body data-chapter="01">
+<main>
+  <div class="chapter-eyebrow">CHAPTER 01</div>
+  <h1>SSO와 authelia-py의 큰 그림</h1>
+  <p class="lead">
+    authelia-py는 리버스 프록시 뒤에 숨은 수많은 내부 앱 앞에 "한 번의 로그인"을 세워 주는 인증 포털이자,
+    다른 앱이 표준 프로토콜로 로그인을 위임할 수 있는 OpenID Connect 프로바이더다.
+    이 장에서는 코드 한 줄을 읽기 전에 알아야 할 지형을 그린다. 어떤 문제를 풀려고 존재하는지,
+    어떤 계보 위에 서 있는지, 요청 하나가 시스템을 어떻게 통과하는지를 본다.
+  </p>
+
+  <div class="objectives">
+    <h4>이 장에서 배울 것</h4>
+    <ul>
+      <li>SSO가 해결하는 문제와 그 구성 요소(IdP, 세션, 신뢰 관계)</li>
+      <li>인증(Authentication) · 인가(Authorization) · 위임(Delegation)의 구분 — 이 책 전체의 축</li>
+      <li>Kerberos에서 OIDC까지 SSO 기술의 계보와, 각 세대가 남긴 교훈</li>
+      <li>"forward-auth 게이트웨이"와 "OIDC 프로바이더"라는 두 운영 모델의 차이</li>
+      <li>Authelia(Go)와 이 저장소의 관계 — 무엇을 옮기고 무엇을 다시 설계했나</li>
+      <li>배포 토폴로지와 "요청 하나의 일생"(미인증 → 로그인 → 2FA → 200 + <code>Remote-*</code>)</li>
+    </ul>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>계정이 흩어진 세계</h2>
+  <p>
+    사내에 Grafana, 위키, CI, 관리 도구, 사내 대시보드가 있다고 하자. 각 앱이 자기 로그인 화면과 사용자 테이블을 가진다면
+    다음 문제가 동시에 생긴다.
+  </p>
+  <ul>
+    <li><strong>사용자 측</strong>: 앱 수만큼 비밀번호가 생기고, 사람들은 결국 같은 비밀번호를 재사용한다. 한 앱의 유출이 전체의 유출이 된다.</li>
+    <li><strong>운영 측</strong>: 입사·퇴사·권한 변경을 앱마다 반영해야 한다. 퇴사자 계정 하나가 남아 있으면 그게 곧 침입 경로다.</li>
+    <li><strong>보안 측</strong>: 2FA, 브루트포스 방어, 감사 로그, 비밀번호 정책을 앱마다 따로(그리고 대부분 허술하게) 구현한다.</li>
+    <li><strong>개발 측</strong>: 내부 도구를 하나 만들 때마다 로그인·세션·비밀번호 재설정을 다시 짠다. 그리고 그 코드는 가장 덜 검토된 코드가 된다.</li>
+  </ul>
+
+  <figure>
+    <svg viewBox="0 0 860 300" role="img" aria-label="앱마다 계정이 있는 구조와 SSO 구조 비교">
+      <!-- left: scattered -->
+      <rect class="zone" x="10" y="10" width="400" height="280" rx="12"/>
+      <text class="t-accent" x="28" y="38">SSO 이전: 앱마다 사용자 DB</text>
+      <circle cx="80" cy="160" r="26" class="box-accent"/>
+      <text class="t-b" x="62" y="165">사용자</text>
+      <g>
+        <rect class="box" x="230" y="60" width="160" height="40" rx="6"/><text class="t" x="244" y="85">Grafana + users</text>
+        <rect class="box" x="230" y="115" width="160" height="40" rx="6"/><text class="t" x="244" y="140">Wiki + users</text>
+        <rect class="box" x="230" y="170" width="160" height="40" rx="6"/><text class="t" x="244" y="195">CI + users</text>
+        <rect class="box" x="230" y="225" width="160" height="40" rx="6"/><text class="t" x="244" y="250">Admin + users</text>
+      </g>
+      <path class="ln-red" d="M106 150 L228 80" marker-end="url(#arrow-red)"/>
+      <path class="ln-red" d="M106 156 L228 135" marker-end="url(#arrow-red)"/>
+      <path class="ln-red" d="M106 166 L228 190" marker-end="url(#arrow-red)"/>
+      <path class="ln-red" d="M106 172 L228 245" marker-end="url(#arrow-red)"/>
+      <text class="t-s" x="118" y="225">비밀번호 4개</text>
+      <text class="t-s" x="118" y="242">(대부분 같은 값)</text>
+
+      <!-- right: SSO -->
+      <rect class="zone" x="450" y="10" width="400" height="280" rx="12"/>
+      <text class="t-accent" x="468" y="38">SSO 이후: 한 곳에서 인증</text>
+      <circle cx="510" cy="160" r="26" class="box-accent"/>
+      <text class="t-b" x="492" y="165">사용자</text>
+      <rect class="box-green" x="580" y="130" width="110" height="60" rx="8"/>
+      <text class="t-b" x="606" y="156">IdP</text>
+      <text class="t-s" x="592" y="176">로그인·2FA·정책</text>
+      <rect class="box" x="730" y="60" width="104" height="36" rx="6"/><text class="t" x="744" y="83">Grafana</text>
+      <rect class="box" x="730" y="112" width="104" height="36" rx="6"/><text class="t" x="744" y="135">Wiki</text>
+      <rect class="box" x="730" y="164" width="104" height="36" rx="6"/><text class="t" x="744" y="187">CI</text>
+      <rect class="box" x="730" y="216" width="104" height="36" rx="6"/><text class="t" x="744" y="239">Admin</text>
+      <path class="ln-green" d="M536 160 H578" marker-end="url(#arrow-green)"/>
+      <path class="ln dash" d="M690 150 L728 80" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M690 156 L728 130" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M690 166 L728 182" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M690 172 L728 234" marker-end="url(#arrow)"/>
+      <text class="t-s" x="590" y="262">앱은 "누구인지"를 IdP에게 전달받는다</text>
+    </svg>
+    <figcaption>그림 1-1. SSO의 본질은 "인증을 한 곳으로 모으고, 앱은 그 결과를 신뢰한다"는 구조 변경이다.</figcaption>
+  </figure>
+
+  <h3>SSO의 세 구성 요소</h3>
+  <p>구현 기술과 상관없이 모든 SSO 시스템은 다음 세 가지로 분해된다.</p>
+  <div class="cards">
+    <div class="card"><span class="tag">IdP</span><h4>신원 제공자 (Identity Provider)</h4><p>사용자를 실제로 인증하는 유일한 장소. 비밀번호, 2FA, 브루트포스 방어, 감사 로그가 여기에만 존재한다. authelia-py가 이 역할이다.</p></div>
+    <div class="card"><span class="tag">SESSION</span><h4>IdP 세션</h4><p>"이 브라우저는 이미 로그인했다"는 사실. 두 번째 앱에 갔을 때 다시 묻지 않는 이유가 이것이다. authelia-py에선 Redis에 저장된 서버 세션 + 쿠키다.</p></div>
+    <div class="card"><span class="tag">TRUST</span><h4>신뢰 관계</h4><p>앱(RP, Relying Party)이 IdP의 결론을 믿는 방식. 같은 네트워크의 프록시가 주는 헤더일 수도, 서명된 토큰일 수도 있다. 이 방식이 모델을 가른다.</p></div>
+  </div>
+  <p>
+    세 번째 요소, <strong>신뢰를 전달하는 방식</strong>이 SSO 기술 세대를 구분한다. Kerberos는 대칭키 티켓으로, SAML은 XML 서명으로,
+    OIDC는 JWT 서명으로, forward-auth는 "프록시만 나에게 말을 걸 수 있다"는 네트워크 경계로 신뢰를 전달한다.
+    authelia-py는 이 중 마지막 두 가지를 모두 구현한다.
+  </p>
+
+  <!-- ===================================================================== -->
+  <h2>인증 · 인가 · 위임</h2>
+  <p>
+    이 세 단어는 일상 대화에서 자주 섞이지만, 표준 문서와 이 코드베이스에서는 엄격히 다른 개념이다.
+    특히 OAuth를 처음 접할 때 생기는 혼란의 대부분은 "OAuth는 인증 프로토콜인가?"라는 질문에서 시작한다(답: 아니다. 7장과 8장에서 자세히 다룬다).
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 250" role="img" aria-label="인증, 인가, 위임의 차이">
+      <rect class="box-green" x="20" y="30" width="250" height="190" rx="10"/>
+      <text class="t-b" x="40" y="62">인증 Authentication</text>
+      <text class="t-accent" x="40" y="88">"당신은 누구인가?"</text>
+      <text class="t" x="40" y="120">비밀번호, TOTP, 패스키로</text>
+      <text class="t" x="40" y="142">신원을 증명한다.</text>
+      <text class="t-m" x="40" y="180">domain/authentication</text>
+      <text class="t-m" x="40" y="198">domain/totp, webauthn, duo</text>
+
+      <rect class="box-amber" x="305" y="30" width="250" height="190" rx="10"/>
+      <text class="t-b" x="325" y="62">인가 Authorization</text>
+      <text class="t-accent" x="325" y="88">"이걸 해도 되는가?"</text>
+      <text class="t" x="325" y="120">검증된 신원·그룹·네트워크로</text>
+      <text class="t" x="325" y="142">자원 접근을 판정한다.</text>
+      <text class="t-m" x="325" y="180">domain/authorization</text>
+      <text class="t-m" x="325" y="198">(access_control 규칙)</text>
+
+      <rect class="box-violet" x="590" y="30" width="250" height="190" rx="10"/>
+      <text class="t-b" x="610" y="62">위임 Delegation</text>
+      <text class="t-accent" x="610" y="88">"누가 누구 대신 무엇을?"</text>
+      <text class="t" x="610" y="120">사용자가 앱에게 제한된</text>
+      <text class="t" x="610" y="142">권한(토큰)을 넘겨준다.</text>
+      <text class="t-m" x="610" y="180">domain/oidc</text>
+      <text class="t-m" x="610" y="198">(OAuth 2.0 + OIDC)</text>
+
+      <path class="ln" d="M270 125 H303" marker-end="url(#arrow)"/>
+      <path class="ln" d="M555 125 H588" marker-end="url(#arrow)"/>
+    </svg>
+    <figcaption>그림 1-2. 이 가이드의 Part II · III · IV가 각각 인증 · 인가 · 위임에 대응한다.</figcaption>
+  </figure>
+
+  <table>
+    <thead><tr><th>개념</th><th>질문</th><th>실패 시 HTTP 의미</th><th>authelia-py에서</th></tr></thead>
+    <tbody>
+      <tr><td>인증</td><td>누구인가</td><td><code>401 Unauthorized</code> (이름과 달리 "인증 안 됨")</td><td>로그인 포털로 302/303, 헤더 전략이면 401 챌린지</td></tr>
+      <tr><td>인가</td><td>허용되는가</td><td><code>403 Forbidden</code></td><td>규칙 엔진의 <code>deny</code> 결과</td></tr>
+      <tr><td>위임</td><td>대리 권한이 유효한가</td><td><code>401</code> + <code>WWW-Authenticate: Bearer error="invalid_token"</code></td><td>OIDC 액세스 토큰 검증 실패</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout note">
+    <span class="callout-title">401이 "Unauthorized"인 이유</span>
+    HTTP/1.0 시절 명명된 상태 코드라 이름이 실제 의미와 어긋난다. <span class="chip rfc">RFC 9110 §15.5.2</span>는 401을
+    "유효한 인증 자격 증명이 없다"로, 403을 "이해는 했지만 수행을 거부한다"로 정의한다. authelia-py는 인증 수준이
+    모자랄 때(1FA만 했는데 2FA가 필요한 자원)도 403이 아니라 "더 인증하라"는 의미의 리다이렉트/401을 쓴다. 이 구분은 6장의 판정 표에서 다시 나온다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>SSO 기술의 계보</h2>
+  <p>
+    SSO는 새 아이디어가 아니다. 40년 가까이 같은 문제를 다른 환경(사내 LAN → 웹 → 모바일·API)에 맞게 다시 풀어 왔다.
+    각 세대는 직전 세대가 새로운 환경에서 무엇을 못 했는지에 대한 대답이다. 여기서는 개괄만 하고 OAuth·OIDC의 상세한 역사는 7·8장에서 다룬다.
+  </p>
+
+  <div class="timeline">
+    <div class="ev major"><span class="when">1980년대 중반</span> · <span class="what">Kerberos (MIT Project Athena)</span>
+      <div class="desc">캠퍼스 네트워크에서 "비밀번호를 네트워크에 흘리지 않고" 여러 서비스에 로그인하기 위한 티켓 시스템. 대칭키 기반 KDC가 TGT(티켓 발급 티켓)를 주고, 서비스별 티켓을 다시 발급한다. v5는 <span class="chip rfc">RFC 1510</span>(1993)을 거쳐 <span class="chip rfc">RFC 4120</span>(2005). 지금도 Windows Active Directory 인증의 핵심이다.</div></div>
+    <div class="ev"><span class="when">2000년대 초</span> · <span class="what">CAS (Yale Central Authentication Service)</span>
+      <div class="desc">웹 브라우저용 SSO의 원형. 앱이 사용자를 CAS 서버로 리다이렉트하고, CAS가 "서비스 티켓"을 붙여 돌려보내면 앱이 서버 간 호출로 그 티켓을 검증한다. 이 "리다이렉트 → 일회용 값 → 백채널 교환" 패턴이 OAuth 인가 코드 흐름의 직계 조상이다.</div></div>
+    <div class="ev major"><span class="when">2002 / 2005</span> · <span class="what">SAML 1.0 / 2.0 (OASIS)</span>
+      <div class="desc">기업 간(B2B) 연합 신원(federation)의 표준. XML 서명된 Assertion을 브라우저를 경유해 전달한다. 강력하지만 XML Signature의 복잡성 때문에 서명 래핑(XSW) 같은 구현 취약점이 반복됐다. 엔터프라이즈 SaaS SSO에선 아직 현역이다.</div></div>
+    <div class="ev"><span class="when">2005 / 2007</span> · <span class="what">OpenID 1.0 / 2.0</span>
+      <div class="desc">블로그 생태계(LiveJournal)에서 시작한 탈중앙 웹 신원. "URL이 곧 내 신원"이라는 발상. 사용자 경험과 보안 문제로 대중화에 실패했지만 OIDC라는 이름과 문제의식을 남겼다.</div></div>
+    <div class="ev major"><span class="when">2007 → 2012</span> · <span class="what">OAuth 1.0 → OAuth 2.0 (<span class="chip rfc">RFC 6749</span>)</span>
+      <div class="desc">"비밀번호를 주지 않고 내 사진을 다른 서비스에 보여 주기" — 인증이 아니라 <em>위임</em> 프로토콜. 7장에서 상세히.</div></div>
+    <div class="ev major"><span class="when">2014</span> · <span class="what">OpenID Connect Core 1.0</span>
+      <div class="desc">OAuth 2.0 위에 "ID 토큰(JWT)"이라는 인증 결과를 얹어 표준 로그인 프로토콜로 완성. 오늘날 "Google로 로그인"의 기반. 8장에서 상세히.</div></div>
+    <div class="ev ok"><span class="when">2019 ~</span> · <span class="what">WebAuthn / 패스키</span>
+      <div class="desc">IdP 내부의 인증 수단 자체를 공개키 기반으로 바꾸는 흐름. SSO 프로토콜과 직교하지만 IdP가 반드시 지원해야 하는 기능이 됐다. 4장에서 상세히.</div></div>
+  </div>
+
+  <div class="callout history">
+    <span class="callout-title">역사의 교훈: 신뢰 전달 방식이 환경을 따라간다</span>
+    Kerberos는 모든 참여자가 같은 관리 영역(realm)에 있고 KDC와 시계가 맞는 LAN을 전제했다. 웹에서는 브라우저만 공통분모라
+    CAS·SAML은 "브라우저 리다이렉트"를 운반 수단으로 택했다. 모바일 앱과 API 시대에는 XML 서명이 너무 무거워
+    OAuth 2.0은 TLS에 기대는 단순한 Bearer 토큰을, OIDC는 JSON 기반 JWT를 택했다. 새 기술이 나올 때마다
+    "이전 세대는 어떤 전제를 깔았고, 그 전제가 깨진 곳은 어디인가"를 물으면 설계 의도가 보인다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>두 가지 운영 모델: forward-auth 게이트웨이와 OIDC 프로바이더</h2>
+  <p>
+    authelia-py를 이해하는 가장 중요한 첫걸음은, 이 프로그램이 <strong>서로 다른 두 방식</strong>으로 앱을 보호한다는 사실을 아는 것이다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 420" role="img" aria-label="forward-auth 모델과 OIDC 모델 비교">
+      <!-- forward auth -->
+      <rect class="zone" x="10" y="10" width="410" height="400" rx="12"/>
+      <text class="t-accent" x="28" y="38">A. Forward-auth 게이트웨이 모델</text>
+      <rect class="box-accent" x="30" y="70" width="110" height="44" rx="8"/><text class="t-b" x="56" y="97">브라우저</text>
+      <rect class="box" x="175" y="70" width="110" height="44" rx="8"/><text class="t-b" x="191" y="97">리버스 프록시</text>
+      <rect class="box" x="310" y="70" width="96" height="44" rx="8"/><text class="t-b" x="332" y="97">앱(무지)</text>
+      <rect class="box-green" x="160" y="200" width="140" height="50" rx="8"/><text class="t-b" x="182" y="230">authelia-py</text>
+      <path class="ln" d="M140 92 H173" marker-end="url(#arrow)"/>
+      <path class="ln-green" d="M210 114 V198" marker-end="url(#arrow-green)"/>
+      <path class="ln-green" d="M250 198 V114" marker-end="url(#arrow-green)"/>
+      <path class="ln" d="M285 92 H308" marker-end="url(#arrow)"/>
+      <text class="t-s" x="100" y="150">① 모든 요청을</text>
+      <text class="t-s" x="100" y="166">  먼저 물어봄</text>
+      <text class="t-s" x="258" y="150">② 200 + Remote-User</text>
+      <text class="t-s" x="258" y="166">  / 302 / 403</text>
+      <text class="t" x="30" y="290">• 앱은 인증 코드를 한 줄도 갖지 않는다</text>
+      <text class="t" x="30" y="314">• 신뢰 근거: 프록시만 앱에 접근 가능(네트워크)</text>
+      <text class="t" x="30" y="338">• 규칙(access_control)으로 URL 단위 인가</text>
+      <text class="t" x="30" y="362">• 레거시·서드파티 앱에 그대로 적용</text>
+      <text class="t-m" x="30" y="392">→ 6장</text>
+
+      <!-- oidc -->
+      <rect class="zone" x="440" y="10" width="410" height="400" rx="12"/>
+      <text class="t-accent" x="458" y="38">B. OpenID Connect 프로바이더 모델</text>
+      <rect class="box-accent" x="460" y="70" width="110" height="44" rx="8"/><text class="t-b" x="486" y="97">브라우저</text>
+      <rect class="box-violet" x="720" y="70" width="110" height="44" rx="8"/><text class="t-b" x="732" y="97">앱 = RP</text>
+      <rect class="box-green" x="580" y="200" width="140" height="50" rx="8"/><text class="t-b" x="602" y="230">authelia-py</text>
+      <text class="t-s" x="612" y="266">(OpenID Provider)</text>
+      <path class="ln" d="M570 92 H718" marker-end="url(#arrow)"/>
+      <path class="ln-accent" d="M520 114 L600 198" marker-end="url(#arrow-accent)"/>
+      <path class="ln-accent dash" d="M700 198 L770 116" marker-end="url(#arrow-accent)"/>
+      <text class="t-s" x="476" y="160">① 리다이렉트로 로그인</text>
+      <text class="t-s" x="712" y="160">② 코드 → 토큰 교환</text>
+      <text class="t-s" x="712" y="176">  (백채널)</text>
+      <text class="t" x="460" y="300">• 앱이 OIDC 클라이언트 라이브러리를 가짐</text>
+      <text class="t" x="460" y="324">• 신뢰 근거: 서명된 ID 토큰 + client 인증</text>
+      <text class="t" x="460" y="348">• 앱이 토큰으로 API 호출(위임)도 가능</text>
+      <text class="t" x="460" y="372">• 네트워크 경계 밖의 앱도 연동</text>
+      <text class="t-m" x="460" y="392">→ 7~10장</text>
+    </svg>
+    <figcaption>그림 1-3. 같은 IdP, 다른 신뢰 전달 방식. A는 "프록시가 대신 묻는다", B는 "앱이 직접 표준 프로토콜로 묻는다".</figcaption>
+  </figure>
+
+  <div class="compare">
+    <div>
+      <h4>Forward-auth 모델의 강점과 한계</h4>
+      <p>앱을 수정할 수 없을 때 유일한 선택지다. 프록시 설정 몇 줄로 사내 Grafana 앞에 2FA를 세울 수 있다. 대신 앱이
+      <code>Remote-User</code> 헤더를 믿으려면 <strong>앱에 프록시를 우회하는 경로가 없어야 한다</strong>. 또 같은
+      상위 도메인의 쿠키를 공유해야 하므로 SSO 범위가 쿠키 도메인(예: <code>*.example.com</code>)에 묶인다.</p>
+    </div>
+    <div>
+      <h4>OIDC 모델의 강점과 한계</h4>
+      <p>도메인·네트워크 경계를 넘는다. 서드파티 SaaS, 모바일 앱, 다른 회사의 서비스도 연동된다. 토큰으로 API 호출까지 위임할 수 있다.
+      대신 앱이 OIDC를 지원해야 하고, 클라이언트 등록·리다이렉트 URI·키 관리 같은 운영 부담이 생긴다.
+      authelia-py는 두 모델을 섞는 다리(Bearer 토큰으로 forward-auth 통과, 6장)도 제공한다.</p>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>Authelia와 authelia-py</h2>
+
+  <h3>원본 Authelia</h3>
+  <p>
+    <a href="https://github.com/authelia/authelia">Authelia</a>는 셀프호스팅 커뮤니티에서 널리 쓰이는 오픈소스 인증 포털이다.
+    홈랩·소규모 조직에서 "Traefik이나 NGINX 앞에 로그인과 2FA를 세우는" 용도로 출발했고, 이후 OpenID Connect 프로바이더 기능이 더해졌다.
+    초기에는 Node.js로 작성되었다가 4.x 무렵 Go로 다시 작성된 것으로 알려져 있다. 단일 바이너리, 낮은 리소스 사용, YAML 하나로 끝나는 설정이 특징이다.
+  </p>
+
+  <h3>이 저장소의 성격: "코드 복사가 아니라 기능 이식"</h3>
+  <p>
+    authelia-py는 Authelia의 <em>기능 명세</em>를 Python 3.14로 다시 구현한 것이다. Go 코드를 문장 단위로 번역하지 않았고,
+    메시지·데이터·DB 구조는 Python 생태계 관례에 맞게 새로 설계했다. 그래서 원본 문서를 참고할 수는 있지만
+    설정 파일이 바이트 호환되지는 않는다(README의 표현대로 "유사하지만 바이트 호환은 아님").
+  </p>
+
+  <table>
+    <thead><tr><th>관심사</th><th>Authelia (Go)</th><th>authelia-py</th><th>이유</th></tr></thead>
+    <tbody>
+      <tr><td>웹 프레임워크</td><td>fasthttp 기반 자체 라우팅</td><td>FastAPI(ASGI) + Starlette 미들웨어</td><td>타입 힌트 기반 요청 검증, 의존성 주입, OpenAPI 문서 자동화</td></tr>
+      <tr><td>포털 UI</td><td>React SPA</td><td>Jinja2 서버 렌더링 + 소량의 바닐라 JS</td><td>빌드 체인 제거, CSRF·i18n을 서버에서 일관되게 처리</td></tr>
+      <tr><td>설정</td><td>YAML + env (자체 로더)</td><td>pydantic-settings (env &gt; SSM &gt; YAML &gt; .env)</td><td>스키마 검증·타입 강제를 모델 선언 하나로</td></tr>
+      <tr><td>저장소</td><td>SQLite/MySQL/PostgreSQL</td><td>async SQLAlchemy 2.x, MySQL 기본 + Alembic</td><td>마이그레이션 자동 생성, 계층 분리</td></tr>
+      <tr><td>세션</td><td>Redis / 메모리</td><td>Redis(단일·TLS·Sentinel), <code>memory://</code>=fakeredis</td><td>다중 워커 공유, 세션 ID는 SHA-256 digest 키로 저장</td></tr>
+      <tr><td>OIDC</td><td>fosite 기반</td><td>joserfc 등 저수준 라이브러리 + 직접 구현</td><td>흐름을 코드로 읽을 수 있게, 정책을 명시적으로</td></tr>
+      <tr><td>다국어</td><td>프런트엔드 번역</td><td>gettext(Babel) — 템플릿·예외·메일·JS 공통 카탈로그</td><td>서버 렌더링과 한 체계</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout tip">
+    <span class="callout-title">이식으로 생긴 "Python 고유" 기능들</span>
+    이식하면서 원본에 없는 기능도 생겼다. 대표적으로 <strong>계정 선택기</strong>(한 브라우저에 여러 계정 세션을 두고 비밀번호 없이 전환, 5장),
+    <strong>IP 모드 규제</strong>와 관리자 수동 차단(3장), Redis 고정 창 <strong>요청 수 제한</strong>(5장), 저장 암호화 <strong>키 검증·교체</strong>(11장)가 있다.
+    "원본이 이렇게 했으니까"가 아니라 "왜 이게 필요한가"를 다시 따져 만든 결과다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>기능 지도</h2>
+  <p>
+    다음 그림은 authelia-py의 기능을 외부 인터페이스(누가 부르는가)와 도메인 피처(무엇이 처리하는가)로 묶어 본 것이다.
+    도메인 피처 이름은 <span class="chip file">app/domain/&lt;feature&gt;</span> 디렉터리 이름과 같다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+flowchart LR
+  subgraph EXT["외부 호출자"]
+    PROXY["리버스 프록시&lt;br/&gt;Traefik · NGINX · Envoy"]
+    BROWSER["브라우저&lt;br/&gt;포털 사용자"]
+    RP["OIDC 클라이언트&lt;br/&gt;Relying Party"]
+    ADMIN["관리자 CLI"]
+  end
+  subgraph IF["entrypoints"]
+    AUTHZ["/api/v1/authz/*"]
+    PORTAL["포털 HTML + /api/v1"]
+    OIDCEP["/api/oidc/* + /.well-known"]
+    CLI["authelia-py CLI"]
+  end
+  subgraph DOM["domain"]
+    authorization
+    authentication
+    session
+    user
+    regulation
+    totp
+    webauthn
+    duo
+    identity
+    notification
+    oidc
+    ratelimit
+    encryption
+  end
+  PROXY --&gt; AUTHZ --&gt; authorization
+  AUTHZ --&gt; session
+  BROWSER --&gt; PORTAL --&gt; authentication
+  PORTAL --&gt; totp
+  PORTAL --&gt; webauthn
+  PORTAL --&gt; duo
+  PORTAL --&gt; identity --&gt; notification
+  RP --&gt; OIDCEP --&gt; oidc
+  ADMIN --&gt; CLI --&gt; regulation
+  CLI --&gt; encryption
+  authentication --&gt; user
+  authentication --&gt; regulation
+  authentication --&gt; session
+    </pre>
+    <figcaption>그림 1-4. 외부 호출자 → 진입점 → 도메인 피처. 모든 경로가 결국 session과 user로 수렴한다.</figcaption>
+  </figure>
+
+  <table>
+    <thead><tr><th>영역</th><th>핵심 기능</th><th>다루는 장</th></tr></thead>
+    <tbody>
+      <tr><td>1차 인증</td><td>파일(YAML)·LDAP 백엔드, argon2/bcrypt/pbkdf2/scrypt/sha2crypt, 비밀번호 정책(standard/zxcvbn)</td><td>3장</td></tr>
+      <tr><td>2차 인증</td><td>TOTP, WebAuthn/패스키, Duo Push, 이메일 OTC 세션 상승</td><td>4장</td></tr>
+      <tr><td>세션·웹 보안</td><td>Redis 세션, ID 재발급, 비활성 타임아웃, remember-me, CSRF, open redirect 방지, 계정 선택기, 요청 수 제한</td><td>5장</td></tr>
+      <tr><td>Forward-auth·인가</td><td>Traefik/NGINX/Envoy 연동, 규칙 엔진, Basic/Bearer 전략, 신뢰 프록시</td><td>6장</td></tr>
+      <tr><td>OIDC 프로바이더</td><td>인가 코드+PKCE, PAR, consent, refresh, client_credentials, introspection, revocation, userinfo, JWKS</td><td>7~10장</td></tr>
+      <tr><td>운영</td><td>Alembic, 저장 암호화, CLI, 로그 마스킹, 다국어, 헬스체크</td><td>11장</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===================================================================== -->
+  <h2>배포 토폴로지</h2>
+  <p>
+    운영 환경에서 authelia-py는 혼자 동작하지 않는다. 최소 구성은 리버스 프록시, authelia-py 워커 여러 개, Redis, MySQL이고,
+    선택적으로 LDAP(사용자 디렉터리), SMTP(메일), Duo(푸시 2FA), AWS SSM(비밀 값)이 붙는다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 430" role="img" aria-label="authelia-py 배포 토폴로지">
+      <rect class="zone" x="10" y="10" width="840" height="410" rx="12"/>
+      <text class="t-s" x="24" y="32">신뢰 경계 (사설 네트워크)</text>
+
+      <rect class="box-accent" x="30" y="170" width="110" height="50" rx="8"/><text class="t-b" x="56" y="200">브라우저</text>
+      <rect class="box" x="190" y="160" width="150" height="70" rx="8"/><text class="t-b" x="206" y="190">리버스 프록시</text><text class="t-s" x="206" y="210">TLS 종료, X-Forwarded-*</text>
+
+      <rect class="box-green" x="400" y="60" width="190" height="110" rx="8"/>
+      <text class="t-b" x="416" y="88">authelia-py</text>
+      <text class="t-s" x="416" y="110">gunicorn + uvicorn 워커 ×N</text>
+      <text class="t-s" x="416" y="128">상태 없음(stateless)</text>
+      <text class="t-s" x="416" y="146">:9091</text>
+
+      <rect class="box" x="400" y="250" width="190" height="60" rx="8"/><text class="t-b" x="416" y="276">보호 대상 앱들</text><text class="t-s" x="416" y="296">Remote-User 헤더 수신</text>
+
+      <rect class="box-red" x="650" y="40" width="180" height="50" rx="8"/><text class="t-b" x="666" y="62">Redis</text><text class="t-s" x="666" y="80">세션, 챌린지, 요청 카운터</text>
+      <rect class="box-red" x="650" y="105" width="180" height="50" rx="8"/><text class="t-b" x="666" y="127">MySQL</text><text class="t-s" x="666" y="145">2FA 장치, 로그, OIDC 토큰</text>
+      <rect class="box" x="650" y="170" width="180" height="40" rx="8"/><text class="t" x="666" y="195">LDAP (선택)</text>
+      <rect class="box" x="650" y="220" width="180" height="40" rx="8"/><text class="t" x="666" y="245">SMTP (선택)</text>
+      <rect class="box" x="650" y="270" width="180" height="40" rx="8"/><text class="t" x="666" y="295">Duo API (선택)</text>
+      <rect class="box" x="650" y="320" width="180" height="40" rx="8"/><text class="t" x="666" y="345">AWS SSM (선택)</text>
+
+      <path class="ln" d="M140 195 H188" marker-end="url(#arrow)"/>
+      <path class="ln-green" d="M340 180 L398 130" marker-end="url(#arrow-green)"/>
+      <path class="ln" d="M340 210 L398 270" marker-end="url(#arrow)"/>
+      <path class="ln" d="M590 80 H648" marker-end="url(#arrow)"/>
+      <path class="ln" d="M590 120 L648 130" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M590 150 L648 190" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M590 160 L648 240" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M580 170 L648 290" marker-end="url(#arrow)"/>
+      <path class="ln dash" d="M560 170 L648 340" marker-end="url(#arrow)"/>
+      <text class="t-s" x="190" y="260">포털 호스트(auth.example.com)는</text>
+      <text class="t-s" x="190" y="276">프록시가 authelia-py로 직접 전달</text>
+      <text class="t-s" x="190" y="380">앱으로 가는 다른 경로가 없어야 Remote-* 헤더를 믿을 수 있다</text>
+    </svg>
+    <figcaption>그림 1-5. authelia-py 자체는 상태가 없다. 세션은 Redis, 영속 데이터는 MySQL에 있으므로 워커와 컨테이너를 자유롭게 늘릴 수 있다.</figcaption>
+  </figure>
+
+  <p>
+    여기서 주목할 설계 결정이 둘 있다.
+  </p>
+  <ol>
+    <li><strong>무상태 프로세스.</strong> 로그인 상태, WebAuthn 챌린지, 요청 수 카운터는 Redis에, 2FA 장치·감사 로그·OIDC 토큰은 DB에 둔다.
+      그래서 gunicorn 워커 두 개가 같은 사용자를 번갈아 처리해도 결과가 같다. e2e 환경도 일부러 워커를 2개로 띄워 이것을 검증한다
+      (<span class="chip file">e2e/docker-compose.yml</span>의 주석: "two workers: sessions and rate limits must be shared").</li>
+    <li><strong>헬스체크는 모든 의존성을 본다.</strong> <span class="chip file">app/entrypoints/api/health.py</span>는 DB, Redis, 사용자 백엔드 중 하나라도
+      죽으면 503을 돌려준다. 인증 서버는 의존성 하나만 빠져도 "안전하게 판단"할 수 없기 때문이다. 오케스트레이터가 이 인스턴스로 트래픽을 보내지 않게 하는 것이 맞다.</li>
+  </ol>
+
+  <div class="callout warn">
+    <span class="callout-title">fail-closed와 fail-open</span>
+    인증 서버의 기본 자세는 <strong>fail-closed</strong>(의심스러우면 거부)다. DB를 못 읽으면 규제 판단도 못 하므로 503을 준다(<code>StorageError</code>, 2장).
+    예외적으로 요청 수 제한만은 Redis 장애 시 <strong>fail-open</strong>(통과)한다. 제한이 풀려도 로그인 자체는 규제(DB 기반)가 계속 지키기 때문에,
+    "Redis가 잠깐 끊겼다고 전체 로그인이 멈추는" 것보다 낫다는 판단이다. 어느 쪽으로 실패할지를 기능마다 명시적으로 고른 것이 이 코드베이스의 특징이다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>요청 하나의 일생</h2>
+  <p>
+    이제 가장 흔한 시나리오를 처음부터 끝까지 따라가 보자. 사용자가 로그인하지 않은 상태로 <code>https://app.example.com/report</code>를 연다.
+    이 앱은 Traefik 뒤에 있고, 접근 규칙은 <code>two_factor</code>를 요구한다.
+  </p>
+
+  <figure>
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant B as 브라우저
+  participant P as Traefik
+  participant A as authelia-py
+  participant R as Redis
+  participant D as MySQL
+  participant U as app.example.com
+  B-&gt;&gt;P: GET https://app.example.com/report
+  P-&gt;&gt;A: GET /api/v1/authz/forward-auth (X-Forwarded-Host, Uri, Proto, Method)
+  A-&gt;&gt;R: 세션 쿠키로 세션 조회
+  R--&gt;&gt;A: 없음 (익명)
+  A--&gt;&gt;P: 302 Location https://auth.example.com/?rd=...&amp;rm=GET
+  P--&gt;&gt;B: 302 그대로 전달
+  B-&gt;&gt;A: GET https://auth.example.com/?rd=... (로그인 폼)
+  B-&gt;&gt;A: POST /login (username, password, rd, CSRF 토큰)
+  A-&gt;&gt;D: 규제 확인 - 최근 실패 기록 조회
+  A-&gt;&gt;A: 비밀번호 검증 (argon2 또는 LDAP bind)
+  A-&gt;&gt;D: 인증 시도 기록
+  A-&gt;&gt;R: 세션 ID 재발급 후 1FA 세션 저장
+  A--&gt;&gt;B: 303 /2fa?rd=... + Set-Cookie authelia_session
+  B-&gt;&gt;A: POST /api/v1/secondfactor/totp (6자리 코드)
+  A-&gt;&gt;D: TOTP 비밀 복호화, 재사용 여부 확인
+  A-&gt;&gt;R: 세션 ID 재발급 후 2FA 세션 저장
+  A--&gt;&gt;B: redirect = https://app.example.com/report
+  B-&gt;&gt;P: GET /report (Cookie authelia_session)
+  P-&gt;&gt;A: forward-auth 재질의
+  A-&gt;&gt;R: 세션 조회 - two_factor 확인
+  A--&gt;&gt;P: 200 + Remote-User, Remote-Groups, Remote-Name, Remote-Email
+  P-&gt;&gt;U: 원 요청 + Remote-* 헤더
+  U--&gt;&gt;B: 200 리포트 페이지
+    </pre>
+    <figcaption>그림 1-6. 미인증 요청이 로그인과 2FA를 거쳐 200으로 끝나기까지. 세션 ID는 1FA와 2FA에서 각각 재발급된다.</figcaption>
+  </figure>
+
+  <p>단계별로 어떤 코드가 일하는지 짚어 두자. 각 단계는 뒤 장에서 하나씩 해부한다.</p>
+  <table>
+    <thead><tr><th>단계</th><th>핵심 코드</th><th>포인트</th></tr></thead>
+    <tbody>
+      <tr><td>2–6</td><td><span class="chip file">app/entrypoints/api/v1/endpoints/authz.py</span></td><td>X-Forwarded-*는 <code>server.trusted_proxies</code>에서 온 요청일 때만 믿는다. 포털 URL은 쿠키 도메인 설정에서 고른다(6장).</td></tr>
+      <tr><td>7–8</td><td><span class="chip file">app/entrypoints/web/router.py</span> <code>login_submit</code></td><td>HTML 폼 POST는 double-submit CSRF로 보호된다(5장).</td></tr>
+      <tr><td>9–12</td><td><span class="chip file">app/domain/authentication/services/first_factor_service.py</span></td><td>규제 → 비밀번호 → 기록 → 세션. 실패하면 사유와 무관하게 같은 응답 + 지연 패딩(3장).</td></tr>
+      <tr><td>13</td><td><span class="chip file">app/entrypoints/api/v1/endpoints/first_factor.py</span> <code>needs_second_factor</code></td><td>목적지 URL의 규칙이 2FA를 요구하는지 미리 계산해 /2fa로 보낼지 정한다.</td></tr>
+      <tr><td>14–17</td><td><span class="chip file">app/domain/totp/services/totp_service.py</span></td><td>사용한 time-step을 기록해 같은 코드 재사용을 막는다(4장).</td></tr>
+      <tr><td>17</td><td><span class="chip file">app/entrypoints/api/session_cookie.py</span></td><td>리다이렉트 대상은 <code>is_safe_redirection</code>을 통과해야 한다(open redirect 방지, 5장).</td></tr>
+      <tr><td>19–21</td><td><span class="chip file">app/domain/authorization/services/authz_service.py</span></td><td>규칙 정책 × 세션 인증 수준 = 200/302/403(6장).</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout note">
+    <span class="callout-title">왜 쿠키가 app.example.com에서도 보이는가</span>
+    포털은 <code>auth.example.com</code>에서 쿠키를 발급하지만 <code>Domain=example.com</code> 속성을 붙인다. 그래서 브라우저가 <code>app.example.com</code>으로
+    요청할 때도 쿠키가 실리고, 프록시가 그 쿠키를 forward-auth 요청에 그대로 넘긴다. 이것이 forward-auth SSO의 범위가 "쿠키 도메인"에 묶이는 이유다.
+    <code>session.cookies</code>에 여러 도메인을 등록하면 도메인마다 별도 쿠키와 포털 URL을 쓴다(5장).
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>저장소 구조 투어</h2>
+  <p>
+    코드는 <code>python-backend-architecture</code> 청사진의 3계층 구조를 따른다. 2장에서 근거를 자세히 다루고, 여기서는 지도만 본다.
+  </p>
+
+  <figure>
+    <svg viewBox="0 0 860 470" role="img" aria-label="저장소 디렉터리 구조">
+      <text class="t-m" x="20" y="30">authelia-py/</text>
+      <path class="ln" d="M30 38 V440"/>
+      <g>
+        <path class="ln" d="M30 60 H50"/><text class="t-m" x="56" y="64">app/</text>
+        <path class="ln" d="M70 70 V330"/>
+        <path class="ln" d="M70 92 H90"/><rect class="box-accent" x="96" y="76" width="230" height="30" rx="5"/><text class="t-m" x="106" y="96">entrypoints/</text>
+        <text class="t-s" x="340" y="88">api/v1(JSON), api/oidc, web(Jinja2 포털), cli(typer)</text>
+        <text class="t-s" x="340" y="104">dependencies.py = 조립 루트, gunicorn_conf.py</text>
+        <path class="ln" d="M70 140 H90"/><rect class="box-green" x="96" y="124" width="230" height="30" rx="5"/><text class="t-m" x="106" y="144">domain/&lt;feature&gt;/</text>
+        <text class="t-s" x="340" y="136">schemas / repositories(+models) / services</text>
+        <text class="t-s" x="340" y="152">user, session, authorization, oidc, totp … 14개 피처</text>
+        <path class="ln" d="M70 188 H90"/><rect class="box-amber" x="96" y="172" width="230" height="30" rx="5"/><text class="t-m" x="106" y="192">infrastructure/</text>
+        <text class="t-s" x="340" y="184">config, database, redis, exceptions, crypto, log</text>
+        <text class="t-s" x="340" y="200">i18n, templating, clock, orm_registry</text>
+        <path class="ln" d="M70 236 H90"/><rect class="box" x="96" y="220" width="230" height="30" rx="5"/><text class="t-m" x="106" y="240">templates/ static/ locales/</text>
+        <text class="t-s" x="340" y="240">포털·메일 템플릿, portal.js/css, ko 번역 카탈로그</text>
+        <path class="ln" d="M70 282 H90"/><rect class="box" x="96" y="266" width="230" height="30" rx="5"/><text class="t-m" x="106" y="286">main.py</text>
+        <text class="t-s" x="340" y="286">create_app(), lifespan, 미들웨어 등록</text>
+      </g>
+      <path class="ln" d="M30 350 H50"/><text class="t-m" x="56" y="354">migrations/</text><text class="t-s" x="340" y="354">Alembic 리비전 (11장)</text>
+      <path class="ln" d="M30 378 H50"/><text class="t-m" x="56" y="382">tests/</text><text class="t-s" x="340" y="382">pytest: sqlite in-memory + fakeredis, MySQL 통합 옵션</text>
+      <path class="ln" d="M30 406 H50"/><text class="t-m" x="56" y="410">e2e/</text><text class="t-s" x="340" y="410">Traefik·NGINX 뒤 실제 스택 검증 (docker compose)</text>
+      <path class="ln" d="M30 434 H50"/><text class="t-m" x="56" y="438">config.example.yml, .env.example</text><text class="t-s" x="340" y="438">기능 설정(YAML) · 인프라 값(env)</text>
+    </svg>
+    <figcaption>그림 1-7. entrypoints → domain → infrastructure 3계층. 각 피처는 같은 내부 구조(schemas/repositories/services)를 가진다.</figcaption>
+  </figure>
+
+  <p>
+    피처 디렉터리를 하나 열어 보면 구조가 반복된다는 것을 알 수 있다. 예를 들어 <code>regulation</code>은 다음과 같다.
+  </p>
+  <pre><code>app/domain/regulation/
+├── schemas/regulation.py              # AuthenticationAttemptSchema, RequestContextSchema, BanSchema …
+├── repositories/
+│   ├── authentication_log_repository.py   # AsyncSession을 받아 commit/rollback까지 소유
+│   ├── ban_repository.py
+│   └── models/                         # ORM 모델 — 여기 밖에서는 import 금지
+│       ├── authentication_log.py
+│       └── ban.py
+└── services/regulation_service.py     # 순수 로직: 스키마만 다룬다</code></pre>
+
+  <!-- ===================================================================== -->
+  <h2>로컬에서 띄워 보기</h2>
+  <p>읽기만 하는 것보다 실제로 띄워서 요청을 보내 보면 이후 장이 훨씬 잘 읽힌다. Redis·MySQL 없이도 실행된다.</p>
+  <pre><code class="language-bash">uv sync --extra dev
+cp config.example.yml config.yml
+cp users_database.example.yml users_database.yml   # john / password
+cp .env.example .env
+
+# SQLite + 인메모리 Redis(fakeredis) — 단일 프로세스 개발 전용
+export MYSQL_URL=sqlite+aiosqlite:///./authelia.db REDIS_URL=memory://
+uv run authelia-py storage migrate
+uv run authelia-py serve --reload        # http://localhost:9091, Swagger: /api/docs</code></pre>
+
+  <p>띄운 뒤 해 볼 만한 실험:</p>
+  <ul>
+    <li><code>http://localhost:9091/</code>에서 john/password로 로그인한 뒤 설정 화면에서 TOTP를 등록해 본다. 등록 전 "세션 상승" 메일 코드가 <code>notification.txt</code>에 찍힌다(파일 notifier).</li>
+    <li>forward-auth를 직접 호출해 본다. 로컬 요청은 신뢰 프록시가 아니면 X-Forwarded-*가 무시된다는 점도 확인할 수 있다.
+      <pre><code class="language-bash">curl -i http://localhost:9091/api/v1/authz/forward-auth \
+  -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-Host: app.example.com' -H 'X-Forwarded-Uri: /'</code></pre></li>
+    <li>정책 판정을 오프라인으로 확인한다:
+      <code>uv run authelia-py access-control check-policy --url https://x.example.com/ --username john --groups admins</code></li>
+    <li>틀린 비밀번호로 여러 번 로그인해 규제(ban)가 걸리는 것을 보고, <code>uv run authelia-py storage bans list</code>로 확인한 뒤 <code>revoke</code>로 풀어 본다.</li>
+  </ul>
+
+  <div class="callout warn">
+    <span class="callout-title">포털이 400을 줄 때</span>
+    포털은 <code>session.cookies</code>에 등록된 도메인에 속한 호스트에서만 열린다. 예제 설정의 <code>localhost</code> 항목이 로컬 개발용이며,
+    점 없는 도메인·IP는 <code>Domain</code> 속성 없는 호스트 전용 쿠키로 발급된다. 다른 이름(예: 127.0.0.1)으로 접속하면
+    "This host is not covered by any configured session cookie domain" 오류가 난다. Host 헤더로 쿠키 도메인이나 OIDC issuer를 바꿔치기하지 못하게 하려는 의도된 동작이다.
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2>이후 장 안내</h2>
+  <p>이 장에서 그린 큰 그림의 각 칸을 다음 장들이 채운다.</p>
+  <div class="cards">
+    <a class="card" href="02-architecture.html"><span class="tag">CH 02</span><h4>아키텍처와 인프라</h4><p>3계층의 근거, 조립 루트, 설정 소스 우선순위, 예외 매핑, 계층 규칙 테스트.</p></a>
+    <a class="card" href="03-first-factor.html"><span class="tag">CH 03</span><h4>1차 인증과 규제</h4><p>비밀번호 해시의 역사, LDAP, 1FA 오케스트레이션, 브루트포스 규제.</p></a>
+    <a class="card" href="04-second-factor.html"><span class="tag">CH 04</span><h4>다중 인증</h4><p>TOTP, WebAuthn/패스키, Duo, 세션 상승.</p></a>
+    <a class="card" href="05-session-web-security.html"><span class="tag">CH 05</span><h4>세션과 웹 보안</h4><p>쿠키, CSRF, 세션 고정, open redirect, 계정 선택기.</p></a>
+    <a class="card" href="06-forward-auth.html"><span class="tag">CH 06</span><h4>Forward-auth</h4><p>그림 1-6의 2단계와 20단계의 내부.</p></a>
+    <a class="card" href="07-oauth2-history.html"><span class="tag">CH 07–10</span><h4>OAuth 2.0 / OIDC</h4><p>그림 1-3 B 모델의 역사와 구현.</p></a>
+  </div>
+
+  <div class="summary">
+    <h4>핵심 정리</h4>
+    <ul>
+      <li>SSO = 인증을 한 곳(IdP)으로 모으고 앱은 그 결론을 신뢰하는 구조. 기술 세대는 "신뢰를 어떻게 전달하는가"로 구분된다.</li>
+      <li>인증(누구)·인가(무엇을)·위임(누구 대신)은 다른 문제이고, 이 코드에서도 다른 피처(authentication·authorization·oidc)가 맡는다.</li>
+      <li>authelia-py는 forward-auth 게이트웨이(프록시가 대신 묻는다)와 OIDC 프로바이더(앱이 표준으로 묻는다) 두 모델을 모두 제공한다.</li>
+      <li>Authelia(Go)의 기능을 Python 방식으로 재설계해 이식했다. 설정은 유사하지만 호환되지는 않는다.</li>
+      <li>프로세스는 무상태이고 세션은 Redis, 영속 데이터는 MySQL에 둔다. 의존성 장애엔 기본적으로 fail-closed다.</li>
+    </ul>
+  </div>
+
+  <h3>스스로 점검</h3>
+  <details class="qa"><summary>forward-auth 모델에서 앱이 Remote-User 헤더를 믿어도 되는 전제 조건은?</summary>
+    <p>앱에 도달하는 모든 경로가 프록시를 거쳐야 하고, 프록시가 클라이언트가 보낸 <code>Remote-*</code> 헤더를 지우거나 authelia-py 응답 값으로 덮어써야 한다.
+    앱 포트가 외부에 열려 있으면 공격자가 헤더를 직접 넣어 아무 사용자로나 위장할 수 있다.</p></details>
+  <details class="qa"><summary>왜 로그인 성공 시 세션 ID를 새로 발급하는가?</summary>
+    <p>세션 고정(session fixation) 공격 방지. 공격자가 미리 심어 둔 세션 ID로 피해자가 로그인하면, ID를 바꾸지 않는 한 공격자도 같은 인증 세션을 쓰게 된다. 5장에서 상세히 다룬다.</p></details>
+  <details class="qa"><summary>Redis가 죽으면 무엇이 멈추고, 무엇이 계속 동작하는가?</summary>
+    <p>세션을 읽을 수 없으므로 로그인 상태 판단(forward-auth 포함)이 불가능해지고 헬스체크가 503이 된다. 반면 요청 수 제한은 fail-open이라
+    그 자체로는 요청을 막지 않는다. "무엇이 fail-closed이고 무엇이 fail-open인가"는 장애 시나리오를 설계할 때 반드시 알아야 할 표다.</p></details>
+</main>
+</body>
+</html>
