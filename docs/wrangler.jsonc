@@ -1,0 +1,11 @@
+// 학습 가이드(docs/guide)를 Cloudflare Workers 정적 에셋으로 배포한다.
+//   cd docs && npx wrangler deploy
+// main에 docs/guide가 바뀌면 .github/workflows/deploy-guide.yml이 자동으로 배포한다.
+// 이 파일은 guide/ 밖에 두어 업로드 대상에 섞이지 않게 한다.
+{
+  "name": "authelia-py-guide",
+  "compatibility_date": "2026-12-21",
+  "assets": {
+    "directory": "./guide"
+  }
+}

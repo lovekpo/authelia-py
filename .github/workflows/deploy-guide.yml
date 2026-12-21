@@ -1,0 +1,40 @@
+name: Deploy guide
+
+# 학습 가이드(docs/guide)를 Cloudflare Workers 정적 에셋으로 배포한다(docs/wrangler.jsonc).
+# 필요한 저장소 시크릿: CLOUDFLARE_API_TOKEN(Workers Scripts 편집 권한), CLOUDFLARE_ACCOUNT_ID.
+# 시크릿이 없으면 배포 단계를 건너뛴다.
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/guide/**
+      - docs/wrangler.jsonc
+      - .github/workflows/deploy-guide.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 연속 push에서는 마지막 배포만 남긴다.
+concurrency:
+  group: deploy-guide
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: deploy to Cloudflare
+    runs-on: ubuntu-latest
+    env:
+      HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+    steps:
+      - name: Skip without Cloudflare secrets
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::notice::CLOUDFLARE_API_TOKEN is not set; skipping the guide deployment."
+      - uses: actions/checkout@v7
+        if: env.HAS_TOKEN == 'true'
+      - uses: cloudflare/wrangler-action@v4
+        if: env.HAS_TOKEN == 'true'
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: docs

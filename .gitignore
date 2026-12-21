@@ -27,3 +27,6 @@ build/
 # e2e stack (e2e/run.sh)
 e2e/.certs/
 e2e/.last-authelia.log
+
+# Cloudflare wrangler (docs/wrangler.jsonc) 로컬 캐시
+.wrangler/
