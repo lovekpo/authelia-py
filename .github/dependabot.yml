@@ -7,6 +7,11 @@ updates:
     groups:
       python:
         patterns: ["*"]
+    ignore:
+      # aiomysql 0.3.2 still calls converters.escape_bytes_prefixed, removed in
+      # PyMySQL 1.2.1 (see the pin in pyproject.toml). Drop once aiomysql is fixed.
+      - dependency-name: pymysql
+        versions: [">=1.2.1"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
