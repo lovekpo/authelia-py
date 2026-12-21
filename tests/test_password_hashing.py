@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from app.domain.user.services.password_hashing import (
+    PasswordTooLongError,
     UnsupportedHashError,
     hash_password,
     verify_password,
@@ -112,3 +115,46 @@ def test_sha2crypt_hash_round_trip(variant: str) -> None:
 def test_sha2crypt_malformed() -> None:
     with pytest.raises(UnsupportedHashError):
         verify_password("x", "$6$rounds=notanumber$salt$hash")
+
+
+def test_bcrypt_checks_only_the_first_72_bytes() -> None:
+    """bcrypt ignores everything past 72 bytes; bcrypt>=5 raises instead of
+    truncating, which must not turn a long password into a backend failure."""
+    import bcrypt
+
+    password = "p" * 80
+    encoded = bcrypt.hashpw(password.encode()[:72], bcrypt.gensalt(rounds=4)).decode()
+    assert verify_password(password, encoded)
+    assert verify_password("p" * 72, encoded)
+    assert not verify_password("q" + "p" * 79, encoded)
+    assert not verify_password("p" * 71, encoded)
+
+
+def test_bcrypt_refuses_to_hash_more_than_72_bytes() -> None:
+    config = PasswordHashingConfig(algorithm="bcrypt", bcrypt_cost=10)
+    assert verify_password("p" * 72, hash_password("p" * 72, config))
+    with pytest.raises(PasswordTooLongError):
+        hash_password("p" * 73, config)
+    with pytest.raises(PasswordTooLongError):  # 25 Hangul syllables = 75 UTF-8 bytes
+        hash_password("가" * 25, config)
+
+
+async def test_reset_password_rejects_password_too_long_for_bcrypt(
+    tmp_path: Path,
+) -> None:
+    from app.domain.user.repositories.file_user_repository import FileUserRepository
+    from app.domain.user.services.user_service import UserService
+    from app.infrastructure.config import FileBackendConfig
+
+    hashing = PasswordHashingConfig(algorithm="bcrypt", bcrypt_cost=10)
+    users = tmp_path / "users.yml"
+    users.write_text(
+        f'users:\n  john:\n    password: "{hash_password("password", hashing)}"\n'
+    )
+    backend = FileUserRepository(FileBackendConfig(path=users, password=hashing))
+    service = UserService(backend, PasswordPolicyService(PasswordPolicyConfig()))
+
+    with pytest.raises(PasswordPolicyError) as exc:
+        await service.reset_password("john", "x" * 73)
+    assert "too long" in str(exc.value)
+    assert await backend.check_password("john", "password")

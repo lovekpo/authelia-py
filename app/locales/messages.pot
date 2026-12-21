@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: authelia-py VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-03 12:04+0900\n"
+"POT-Creation-Date: 2026-12-21 14:18+0900\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -311,6 +311,9 @@ msgid "Password changed"
 msgstr ""
 
 msgid "Password changed."
+msgstr ""
+
+msgid "Password is too long."
 msgstr ""
 
 msgid "Password is too weak."

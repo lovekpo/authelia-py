@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: authelia-py 0.1.0\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 12:04+0900\n"
+"POT-Creation-Date: 2026-12-21 14:18+0900\n"
 "PO-Revision-Date: 2026-12-03 11:21+0900\n"
 "Last-Translator: authelia-py\n"
 "Language: ko\n"
@@ -304,6 +304,9 @@ msgstr "비밀번호를 변경했습니다"
 
 msgid "Password changed."
 msgstr "비밀번호를 변경했습니다."
+
+msgid "Password is too long."
+msgstr "비밀번호가 너무 깁니다."
 
 msgid "Password is too weak."
 msgstr "비밀번호가 너무 약합니다."

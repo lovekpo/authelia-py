@@ -30,9 +30,20 @@ _PBKDF2_DIGESTS = {
 
 _SHA2CRYPT = {"5": sha256_crypt, "6": sha512_crypt}
 
+# bcrypt only feeds the first 72 bytes of the password into the key schedule.
+BCRYPT_MAX_BYTES = 72
+
 
 class UnsupportedHashError(ValueError):
     """The stored hash uses an unknown/unsupported scheme."""
+
+
+class PasswordTooLongError(ValueError):
+    """The configured algorithm cannot hash a password this long (bcrypt: 72 bytes)."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        super().__init__(f"password exceeds {max_bytes} bytes")
 
 
 def _ab64_encode(data: bytes) -> str:
@@ -58,8 +69,12 @@ def hash_password(password: str, config: PasswordHashingConfig) -> str:
         case "argon2":
             return _argon2(config).hash(password)
         case "bcrypt":
+            # Refuse rather than truncate: a new password must count in full.
+            secret = password.encode()
+            if len(secret) > BCRYPT_MAX_BYTES:
+                raise PasswordTooLongError(BCRYPT_MAX_BYTES)
             salt = bcrypt.gensalt(rounds=config.bcrypt_cost)
-            return bcrypt.hashpw(password.encode(), salt).decode()
+            return bcrypt.hashpw(secret, salt).decode()
         case "pbkdf2":
             salt = os.urandom(16)
             iterations = config.pbkdf2_iterations
@@ -98,7 +113,13 @@ def verify_password(password: str, encoded: str) -> bool:
             raise UnsupportedHashError("malformed argon2 hash") from exc
     if scheme in ("2a", "2b", "2y"):
         try:
-            return bcrypt.checkpw(password.encode(), encoded.encode())
+            # bcrypt>=5 raises on >72 bytes instead of truncating. Existing hashes were
+            # made from at most 72 bytes (older bcrypt, htpasswd and passlib truncated),
+            # so compare the same prefix; otherwise a long password reads as a broken
+            # hash (503) rather than a wrong password.
+            return bcrypt.checkpw(
+                password.encode()[:BCRYPT_MAX_BYTES], encoded.encode()
+            )
         except ValueError as exc:
             raise UnsupportedHashError("malformed bcrypt hash") from exc
     if scheme in _PBKDF2_DIGESTS:

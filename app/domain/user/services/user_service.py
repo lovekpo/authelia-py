@@ -4,7 +4,11 @@ import logging
 
 from app.domain.user.repositories.user_backend import UserBackend, UserBackendError
 from app.domain.user.schemas.user import PasswordPolicySchema, UserDetailsSchema
-from app.domain.user.services.password_policy import PasswordPolicyService
+from app.domain.user.services.password_hashing import PasswordTooLongError
+from app.domain.user.services.password_policy import (
+    PasswordPolicyError,
+    PasswordPolicyService,
+)
 from app.infrastructure.exceptions import (
     AuthenticationFailedError,
     ServiceUnavailableError,
@@ -81,6 +85,8 @@ class UserService:
         await self.validate_new_password(username, new_password)
         try:
             await self._backend.update_password(username, new_password)
+        except PasswordTooLongError as exc:
+            raise PasswordPolicyError(N_("Password is too long.")) from exc
         except UserBackendError as exc:
             logger.error("password update failed for %s: %s", username, exc)
             raise ServiceUnavailableError(N_("Unable to update the password.")) from exc

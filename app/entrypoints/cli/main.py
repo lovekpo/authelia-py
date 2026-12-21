@@ -121,7 +121,10 @@ def crypto_hash(
     ] = "sha512",
 ) -> None:
     """Hash a password for the users database or an OIDC client secret."""
-    from app.domain.user.services.password_hashing import hash_password
+    from app.domain.user.services.password_hashing import (
+        PasswordTooLongError,
+        hash_password,
+    )
     from app.infrastructure.config import PasswordHashingConfig
 
     if password is None:
@@ -130,7 +133,13 @@ def crypto_hash(
         algorithm=algorithm,  # type: ignore[arg-type]
         sha2crypt_variant=variant,  # type: ignore[arg-type]
     )
-    typer.echo(hash_password(password, config))
+    try:
+        typer.echo(hash_password(password, config))
+    except PasswordTooLongError as exc:
+        typer.echo(
+            f"error: {algorithm} accepts at most {exc.max_bytes} bytes", err=True
+        )
+        raise typer.Exit(1) from exc
 
 
 @crypto_app.command("rand")
