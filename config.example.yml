@@ -134,23 +134,30 @@ access_control:
   networks:
     - name: internal
       networks: ["10.0.0.0/8", "192.168.0.0/16"]
-  rules:                        # first match wins
+  # First match wins: specific domains first, wildcards last. A wildcard placed
+  # earlier also matches every domain below it (e.g. secure.example.com).
+  # Check a request with `authelia-py access-control check-policy`.
+  rules:
     - domain: public.example.com
       policy: bypass
-    - domain: "*.example.com"
-      networks: [internal]
-      policy: one_factor
+    - domain: api.example.com
+      resources: ["^/v1/public/.*$"]
+      methods: [GET]
+      policy: bypass
     - domain: secure.example.com
       policy: two_factor
     - domain: admin.example.com
       subject: ["group:admins"]
       policy: two_factor
+    - domain: admin.example.com       # everyone else, internal network included
+      policy: deny
     - domain: "{user}.home.example.com"
       policy: one_factor
-    - domain: api.example.com
-      resources: ["^/v1/public/.*$"]
-      methods: [GET]
-      policy: bypass
+    - domain: "*.home.example.com"    # other users' home domains
+      policy: deny
+    - domain: "*.example.com"         # catch-all for the internal network: keep last
+      networks: [internal]
+      policy: one_factor
 
 session:
   name: authelia_session

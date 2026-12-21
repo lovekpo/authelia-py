@@ -459,28 +459,43 @@ return Response(status_code=status, headers={"Location": location})</code></pre>
   networks:
     - name: internal
       networks: ["10.0.0.0/8", "192.168.0.0/16"]
-  rules:                        # first match wins
+  # First match wins: specific domains first, wildcards last. A wildcard placed
+  # earlier also matches every domain below it (e.g. secure.example.com).
+  # Check a request with `authelia-py access-control check-policy`.
+  rules:
     - domain: public.example.com
       policy: bypass
-    - domain: "*.example.com"
-      networks: [internal]
-      policy: one_factor
+    - domain: api.example.com
+      resources: ["^/v1/public/.*$"]
+      methods: [GET]
+      policy: bypass
     - domain: secure.example.com
       policy: two_factor
     - domain: admin.example.com
       subject: ["group:admins"]
       policy: two_factor
+    - domain: admin.example.com       # everyone else, internal network included
+      policy: deny
     - domain: "{user}.home.example.com"
       policy: one_factor
-    - domain: api.example.com
-      resources: ["^/v1/public/.*$"]
-      methods: [GET]
-      policy: bypass</code></pre>
+    - domain: "*.home.example.com"    # other users' home domains
+      policy: deny
+    - domain: "*.example.com"         # catch-all for the internal network: keep last
+      networks: [internal]
+      policy: one_factor</code></pre>
 
   <div class="callout warn">
-    <span class="callout-title">순서 함정 — 이 예제 자체에 있다</span>
-    두 번째 규칙 <code>*.example.com</code> + 내부망은 <code>secure.example.com</code>도 매칭한다. 즉 사내망에서 접속하면 <code>secure</code>가 two_factor가 아니라 one_factor로 열린다.
-    의도된 것일 수도("사내망에서는 1FA면 충분") 실수일 수도 있다. 이런 순서 의존성을 눈으로 검증하기 어렵기 때문에 <code>check-policy --verbose</code> CLI가 있다(아래).
+    <span class="callout-title">순서 함정 — 이 예제도 예전에 걸려 있었다</span>
+    <p>예전 예제는 <code>*.example.com</code> + 내부망(one_factor) 규칙이 두 번째에 있었다. 와일드카드는 그 아래 모든 도메인을 먼저 가로채므로, 사내망에서는 다음 일이 벌어졌다.</p>
+    <ul>
+      <li><code>secure.example.com</code>이 two_factor가 아니라 one_factor로 열림</li>
+      <li><code>admin.example.com</code>에 admins가 아닌 사용자도 one_factor로 접근(admins도 2FA 없이)</li>
+      <li>bob이 <code>jane.home.example.com</code>에 접근</li>
+      <li>공개 API(<code>api.example.com/v1/public</code>)가 오히려 로그인을 요구</li>
+    </ul>
+    <p>고친 예제는 두 원칙을 따른다. ① 구체적인 도메인을 위에, 와일드카드를 맨 아래에. ② "조건이 맞지 않으면 아래 규칙으로 흘러간다"는 점을 막아야 하는 도메인에는
+    명시적 <code>deny</code>를 바로 뒤에 둔다(<code>admin.example.com</code>, <code>*.home.example.com</code>). subject·networks·methods 조건이 붙은 규칙은
+    맞지 않으면 <em>거부가 아니라 다음 규칙으로</em> 넘어가기 때문이다. 이런 순서 의존성은 눈으로 검증하기 어려우므로 <code>check-policy --verbose</code> CLI로 확인한다(아래).</p>
   </div>
 
   <h3 id="criteria">매칭 기준</h3>
@@ -676,7 +691,7 @@ uv run authelia-py access-control check-policy \
     --url https://api.example.com/v1/report --client-id batch-job   # Bearer client_credentials 관점</code></pre>
   <p>
     이 CLI는 <code>Authorizer.explain</code>을 호출한다. 핫패스와 <em>같은 판정</em>을 보장하면서 모든 규칙의 평가 결과(<code>match</code>/<code>no_match</code>/<code>requires_login</code>)를 수집하는 별도 경로다.
-    앞의 "순서 함정"을 확인하려면 <code>--ip 10.1.2.3</code>을 주고 <code>secure.example.com</code>을 조회해 결정 규칙이 두 번째 규칙인지 보면 된다.
+    앞의 "순서 함정"은 이렇게 잡는다. 사내 IP(<code>--ip 10.1.2.3</code>)로 <code>secure.example.com</code>·<code>admin.example.com</code>을 조회했을 때 결정 규칙이 와일드카드(<code>*.example.com</code>)라면 순서가 잘못된 것이다. 고친 예제에서는 각각 <code>secure</code>(two_factor)와 <code>admin</code>(admins면 two_factor, 아니면 deny) 규칙이 결정한다.
   </p>
 
   <h3 id="e2e">e2e: 실제 프록시가 만드는 헤더</h3>
