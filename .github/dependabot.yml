@@ -20,3 +20,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # A Python minor/major bump is a project upgrade (.python-version,
+      # requires-python, builder and runtime images together), not an image bump:
+      # bumping the runtime alone breaks the venv built for the old version.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
