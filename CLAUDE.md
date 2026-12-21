@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-authelia-py는 [Authelia](https://github.com/authelia/authelia)(Go)의 기능을 Python 3.14로 다시 구현한
+authelia-py는 [Authelia](https://github.com/authelia/authelia)(Go)의 기능을 Python 3.15로 다시 구현한
 SSO 인증 포털이다. 코드 복사가 아니라 **기능 이식**이며, 메시지·데이터·DB 구조는 Python 방식으로 새로 설계했다.
 
 - 리버스 프록시(Traefik/Caddy/NGINX/Envoy)용 **forward-auth** 인가 서버
@@ -20,7 +20,7 @@ SSO 인증 포털이다. 코드 복사가 아니라 **기능 이식**이며, 메
 ## Commands
 
 ```bash
-uv sync --extra dev                  # 의존성 설치 (Python 3.14 — .python-version)
+uv sync --extra dev                  # 의존성 설치 (Python 3.15 — .python-version)
 uv run authelia-py serve --reload    # 로컬 실행 (:9091, /api/docs Swagger)
 uv run pytest                        # 전체 테스트 (in-memory sqlite + fakeredis)
 uv run pytest tests/test_authz.py::test_basic_auth   # 단일 테스트

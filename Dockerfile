@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1
 
 # --- builder: install deps + project into /app/.venv via uv ---
-FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim AS builder
+# Same base image as the runtime: the venv links to this exact interpreter, so the
+# two stages must never drift apart (a 3.14 venv cannot run on a 3.15 runtime).
+FROM python:3.15-slim-bookworm AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -21,7 +24,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --extra memory
 
 # --- runtime: slim image with the venv + source, non-root ---
-FROM python:3.14-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 WORKDIR /app
 

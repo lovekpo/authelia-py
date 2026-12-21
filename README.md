@@ -1,6 +1,6 @@
 # authelia-py
 
-[Authelia](https://github.com/authelia/authelia)(Go)의 기능을 **Python 3.14**로 다시 구현한 SSO 인증 포털.
+[Authelia](https://github.com/authelia/authelia)(Go)의 기능을 **Python 3.15**로 다시 구현한 SSO 인증 포털.
 코드 복사가 아닌 기능 이식이며, 메시지·데이터·DB 구조는 Python 방식(FastAPI · SQLAlchemy · Jinja2)으로 새로 설계했다.
 
 ## 기능

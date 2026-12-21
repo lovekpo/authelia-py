@@ -3,7 +3,7 @@ name = "authelia-py"
 version = "0.1.0"
 description = "Python port of Authelia: SSO portal, forward-auth server, 2FA and OpenID Connect provider."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
@@ -73,7 +73,7 @@ filterwarnings = ["ignore::DeprecationWarning"]
 [tool.ruff]
 # 포맷터 폭 88, E501(lint)은 100까지 허용 (wanted-iam 과 동일 규칙)
 line-length = 88
-target-version = "py314"
+target-version = "py315"
 extend-exclude = ["migrations/versions"]
 
 [tool.ruff.lint]
