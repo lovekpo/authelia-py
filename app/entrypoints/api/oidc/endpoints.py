@@ -170,7 +170,10 @@ def _discovery(
         code_challenge_methods_supported=methods,
         token_endpoint_auth_methods_supported=auth_methods,
         token_endpoint_auth_signing_alg_values_supported=ASSERTION_ALGORITHMS,
-        introspection_endpoint_auth_methods_supported=auth_methods[:3],
+        # Public clients (none) may revoke their tokens but not introspect them.
+        introspection_endpoint_auth_methods_supported=[
+            m for m in auth_methods if m != "none"
+        ],
         revocation_endpoint_auth_methods_supported=auth_methods,
         prompt_values_supported=["none", "login", "consent"],
     )

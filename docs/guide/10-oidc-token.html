@@ -720,7 +720,10 @@ sequenceDiagram
   불투명 토큰을 쓰는 이 구현에서 외부 리소스 서버를 위한 사실상 유일한 검증 수단이다.
 </p>
 <pre data-file="app/domain/oidc/services/token_service.py"><code class="language-python">async def introspect(self, form, authorization) -&gt; IntrospectionSchema:
-    caller = await self._clients.authenticate(form, authorization, INTROSPECTION_PATH)
+    # RFC 7662 §2.1: only authenticated (confidential) clients may introspect.
+    caller = await self._clients.authenticate(
+        form, authorization, INTROSPECTION_PATH, allow_public=False
+    )
     # ...
     if (
         record is None
@@ -737,11 +740,15 @@ sequenceDiagram
         token_type="Bearer" if record.kind is TokenKind.ACCESS else "refresh_token",
     )</code></pre>
 <ul>
-  <li><strong>호출자 인증 필수</strong>: RFC 7662 §2.1은 인트로스펙션 엔드포인트를 보호하라고 요구한다. 보호하지 않으면 토큰 스캐닝(유효한 토큰 찾기) 오라클이 된다.</li>
+  <li><strong>호출자 인증 필수</strong>: RFC 7662 §2.1은 인트로스펙션 엔드포인트를 보호하라고 요구한다. 보호하지 않으면 토큰 스캐닝(유효한 토큰 찾기) 오라클이 된다.
+      그래서 <code>allow_public=False</code>로 공개 클라이언트(<code>none</code>)를 거부한다(<code>invalid_client</code>, 401). <code>client_id</code>만 보내는 것은 인증이 아니라 자기소개일 뿐이고,
+      허용하면 그 <code>client_id</code>를 아는 누구나(공개 클라이언트의 ID는 비밀이 아니다) 그 클라이언트에게 발급된 토큰의 사용자·스코프를 조회할 수 있다.
+      예전 구현은 디스커버리에서만 <code>none</code>을 빼고 실제로는 받아 주고 있었다.</li>
   <li><strong>누가 물을 수 있나</strong>: 토큰을 발급받은 클라이언트 자신, 또는 토큰의 <code>audience</code>에 이름이 있는 클라이언트(리소스 서버). 그 외에는 토큰이 유효해도 <code>active: false</code>다.
       RFC 7662 §4는 권한 없는 호출자에게 토큰 정보를 노출하지 않을 것을 권고한다.</li>
   <li><strong>실패를 구분하지 않는다</strong>: 존재하지 않음·만료·폐기·권한 없음이 모두 <code>{"active": false}</code> 하나다.</li>
-  <li><strong>디스커버리 광고</strong>: <code>introspection_endpoint_auth_methods_supported</code>에는 <code>none</code>을 뺀 세 방식만 광고한다(리소스 서버는 기밀 클라이언트라는 전제).</li>
+  <li><strong>디스커버리 광고</strong>: <code>introspection_endpoint_auth_methods_supported</code>에는 <code>none</code>을 뺀 세 방식만 광고하고, 코드도 같은 규칙을 강제한다.
+      반면 revocation은 <code>none</code>도 허용한다 — <span class="chip rfc">RFC 7009 §2.1</span>은 공개 클라이언트가 자기 토큰을 폐기할 수 있게 하고, 폐기는 정보를 흘리지 않는다.</li>
 </ul>
 
 <h3 id="revoke">Revocation (RFC 7009)</h3>

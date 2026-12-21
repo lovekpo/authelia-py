@@ -412,6 +412,51 @@ async def test_public_client_flow(client: AsyncClient) -> None:
     assert "id_token" in token.json()
 
 
+async def test_public_client_cannot_introspect(client: AsyncClient) -> None:
+    """RFC 7662 §2.1: introspection requires client authentication. A public client
+    (``none``) would otherwise learn the user and scope of any token issued to it.
+    Revocation stays open to public clients (RFC 7009 §2.1)."""
+    await login(client)
+    verifier, challenge = pkce_pair()
+    resp = await authorize(
+        client,
+        client_id="public-app",
+        redirect_uri="https://spa.example.com/callback",
+        scope="openid email",
+        code_challenge=challenge,
+        code_challenge_method="S256",
+    )
+    tokens = (
+        await client.post(
+            "/api/oidc/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": "public-app",
+                "code": query(resp)["code"],
+                "redirect_uri": "https://spa.example.com/callback",
+                "code_verifier": verifier,
+            },
+        )
+    ).json()
+
+    intro = await client.post(
+        "/api/oidc/introspection",
+        data={"token": tokens["access_token"], "client_id": "public-app"},
+    )
+    assert intro.status_code == 401
+    assert intro.json()["error"] == "invalid_client"
+
+    discovery = (await client.get("/.well-known/openid-configuration")).json()
+    assert "none" not in discovery["introspection_endpoint_auth_methods_supported"]
+    assert "none" in discovery["revocation_endpoint_auth_methods_supported"]
+
+    revoked = await client.post(
+        "/api/oidc/revocation",
+        data={"token": tokens["access_token"], "client_id": "public-app"},
+    )
+    assert revoked.status_code == 200
+
+
 # ---- consent -----------------------------------------------------------------------
 
 

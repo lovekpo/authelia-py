@@ -74,9 +74,18 @@ class ClientAuthenticator:
         self._secret = hmac_secret
 
     async def authenticate(
-        self, form: dict[str, str], authorization: str | None, endpoint_path: str
+        self,
+        form: dict[str, str],
+        authorization: str | None,
+        endpoint_path: str,
+        *,
+        allow_public: bool = True,
     ) -> OIDCClientConfig:
-        """The calling client, or ``InvalidClientError``."""
+        """The calling client, or ``InvalidClientError``.
+
+        ``allow_public=False`` refuses public clients (``none``): endpoints such as
+        introspection (RFC 7662 §2.1) require real client authentication.
+        """
         assertion_type = form.get("client_assertion_type")
         assertion = form.get("client_assertion")
         basic = bool(authorization and authorization.lower().startswith("basic "))
@@ -98,8 +107,14 @@ class ClientAuthenticator:
             return self._secret_client(
                 form.get("client_id"), form["client_secret"], "client_secret_post"
             )
-        client = self._registered(form.get("client_id"), "none")
-        return client
+        if not allow_public:
+            logger.info(
+                "oidc: public client %r refused at %s",
+                form.get("client_id"),
+                endpoint_path,
+            )
+            raise InvalidClientError
+        return self._registered(form.get("client_id"), "none")
 
     @staticmethod
     def _basic_credentials(authorization: str) -> tuple[str, str]:

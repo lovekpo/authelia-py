@@ -343,8 +343,9 @@ class TokenService:
     async def introspect(
         self, form: dict[str, str], authorization: str | None
     ) -> IntrospectionSchema:
+        # RFC 7662 §2.1: only authenticated (confidential) clients may introspect.
         caller = await self._clients.authenticate(
-            form, authorization, INTROSPECTION_PATH
+            form, authorization, INTROSPECTION_PATH, allow_public=False
         )
         token = form.get("token")
         if not token:
