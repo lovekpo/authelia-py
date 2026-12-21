@@ -258,3 +258,33 @@ def test_access_log_redacts_credentials_in_query() -> None:
     )
     RedactQueryFilter().filter(record)
     assert record.getMessage() == "GET /cb?Code=[REDACTED]&ID=[REDACTED]"
+
+
+async def test_one_time_code_digest_is_keyed(
+    client: AsyncClient, db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An elevation code has ~40 bits of entropy: a plain SHA-256 in a leaked database
+    is brute-forced offline, so the digest is an HMAC under a key the DB doesn't hold."""
+    import hashlib
+    import re
+
+    from pydantic import SecretStr
+    from sqlalchemy import select
+
+    from app.domain.identity.repositories.models.identity import OneTimeCode
+
+    await login(client)
+    assert (await client.post("/api/v1/user/session/elevation")).status_code == 200
+    code = re.search(r"^\s{4}(\w+)\s*$", read_notifications(), re.M).group(1)
+
+    stored = (await db_session.execute(select(OneTimeCode.code_digest))).scalar_one()
+    assert stored != hashlib.sha256(code.encode()).hexdigest()
+
+    # Under another storage key the same code no longer matches.
+    original = settings.storage_encryption_key
+    monkeypatch.setattr(settings, "storage_encryption_key", SecretStr("x" * 32))
+    wrong = await client.put("/api/v1/user/session/elevation", json={"code": code})
+    assert wrong.status_code == 401
+    monkeypatch.setattr(settings, "storage_encryption_key", original)
+    ok = await client.put("/api/v1/user/session/elevation", json={"code": code})
+    assert ok.status_code == 200

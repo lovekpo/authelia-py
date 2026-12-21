@@ -84,7 +84,7 @@ quota back. An unreachable Redis fails open — regulation still guards logins.
 | `authentication_logs` | regulation | every 1FA/2FA attempt (ban decisions per user / IP, audit) |
 | `user_preferences` | preference | preferred 2FA method |
 | `identity_verifications` | identity | password-reset links (token digest only) |
-| `one_time_codes` | identity | elevation codes (digest only, attempt counter) |
+| `one_time_codes` | identity | elevation codes (HMAC digest keyed from `STORAGE_ENCRYPTION_KEY`, attempt counter) |
 | `totp_configurations`, `totp_history` | totp | encrypted secrets, used time-steps (replay guard) |
 | `webauthn_credentials`, `webauthn_users` | webauthn | credentials, per-user opaque handle |
 | `duo_devices` | duo | selected Duo device/method |

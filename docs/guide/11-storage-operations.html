@@ -436,10 +436,12 @@ MYSQL_TEST_URL=mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test u
     접두사(<code>"auth_after:…"</code>, <code>"assertion:…"</code>)로 도메인을 분리해 한 용도의 값이 다른 용도로 재사용되지 않게 한다.
   </p>
   <div class="callout warn">
-    <span class="callout-title">엔트로피가 낮은 값은 예외적으로 다룬다</span>
-    세션 상승용 이메일 일회용 코드(OTC)는 사람이 입력하는 짧은 코드라(<code>random_code</code>, 혼동 문자 제외 32자 알파벳) 맨 SHA-256 digest는
-    DB가 유출되면 오프라인 대입으로 풀린다. 대신 짧은 만료, 시도 횟수 카운터(<code>attempts</code>), 세션·사용자 결합으로 위험을 제한한다.
-    "digest는 원문 엔트로피가 충분할 때만 안전하다"는 원칙을 기억해 두면, 새 기능에서 어떤 저장 방식을 쓸지 판단하기 쉽다.
+    <span class="callout-title">엔트로피가 낮은 값에는 키가 필요하다</span>
+    세션 상승용 이메일 일회용 코드(OTC)는 사람이 입력하는 짧은 코드다(<code>random_code</code>, 혼동 문자 제외 32자 알파벳, 기본 8자 ≈ 40비트).
+    맨 SHA-256 digest라면 DB가 유출됐을 때 오프라인 대입으로 금방 풀린다. 그래서 OTC는 <code>STORAGE_ENCRYPTION_KEY</code>에서 파생한 키
+    (<code>"one-time-code:" + storage_secret()</code>)로 <code>HMAC(key, "{username}:{code}")</code>를 저장한다(<span class="chip file">app/domain/identity/services/elevation_service.py</span>).
+    키가 DB 밖에 있으므로 DB만 가진 공격자는 후보 코드를 검증할 수조차 없고, 짧은 만료와 시도 횟수 카운터(<code>attempts</code>)가 온라인 대입을 막는다.
+    "digest는 원문 엔트로피가 충분할 때만 키 없이도 안전하다"는 원칙을 기억해 두면, 새 기능에서 어떤 저장 방식을 쓸지 판단하기 쉽다.
   </div>
 
   <h2 id="aes-gcm">저장 암호화: AES-256-GCM</h2>
@@ -953,7 +955,7 @@ flowchart LR
     <ul>
       <li>상태는 MySQL(영속·감사) / Redis(휘발) / 설정(선언)으로 나뉘고, 장애 시 결과가 다르다. 워커는 무상태다.</li>
       <li>DB 시각은 앱이 naive UTC로 넣고, <code>server_default</code>만 쓰지 않으며, "이후" 비교는 <code>&gt;</code>로 한다. 이 규칙들은 테스트가 강제한다.</li>
-      <li>비밀은 "원문이 다시 필요한가 / 엔트로피가 높은가"로 저장 방식을 고른다: 비밀번호는 느린 해시, 토큰·코드는 digest(OIDC는 HMAC), TOTP 비밀은 AES-GCM.</li>
+      <li>비밀은 "원문이 다시 필요한가 / 엔트로피가 높은가"로 저장 방식을 고른다: 비밀번호는 느린 해시, 토큰·코드는 digest(OIDC 토큰과 저엔트로피 OTC는 HMAC), TOTP 비밀은 AES-GCM.</li>
       <li>저장 키는 기동 시 검증값으로 확인하고, 교체는 모든 암호화 컬럼과 검증값을 한 트랜잭션으로 다시 쓴다. 새 암호화 컬럼은 <code>ENCRYPTED_COLUMNS</code>에 등록한다.</li>
       <li>설정은 env &gt; SSM &gt; YAML &gt; .env &gt; 기본값, 운영 모드는 위험한 기본값으로의 폴백을 부팅 단계에서 거부한다.</li>
       <li>접근 로그는 자격 증명 쿼리를 가리고, 다국어는 ContextVar로 요청 로캘을 전달하되 로그·OAuth 오류 설명은 영어로 둔다.</li>
@@ -965,7 +967,7 @@ flowchart LR
   <details class="qa">
     <summary>Q1. 비밀번호 재설정 토큰은 맨 SHA-256인데 OIDC 토큰은 HMAC이다. 재설정 토큰도 HMAC으로 바꿔야 할까?</summary>
     <p>필수는 아니다. 재설정 토큰은 256비트 무작위 값이라 digest만으로 역상을 구할 수 없다. HMAC의 추가 이점은 "DB만 가진 공격자가 후보 토큰을 검증조차 할 수 없게" 하는 것인데,
-    256비트 공간에서는 후보를 만들 방법 자체가 없다. 반대로 엔트로피가 낮은 OTC에는 HMAC(또는 느린 해시)이 실질적 차이를 만든다.</p>
+    256비트 공간에서는 후보를 만들 방법 자체가 없다. 반대로 엔트로피가 낮은 OTC에는 HMAC이 실질적 차이를 만들고, 그래서 OTC는 저장 키에서 파생한 키로 HMAC을 쓴다.</p>
   </details>
   <details class="qa">
     <summary>Q2. 키 교체 중 CLI 프로세스가 죽으면 DB는 어떤 상태인가?</summary>

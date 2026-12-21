@@ -15,7 +15,12 @@ from app.domain.session.services.session_service import SessionService
 from app.domain.user.schemas.user import UserDetailsSchema
 from app.infrastructure.clock import utcnow
 from app.infrastructure.config import ElevatedSessionConfig
-from app.infrastructure.crypto import constant_time_equals, random_code, token_digest
+from app.infrastructure.crypto import (
+    constant_time_equals,
+    random_code,
+    storage_secret,
+    token_digest,
+)
 from app.infrastructure.exceptions import (
     AuthenticationFailedError,
     ElevationRequiredError,
@@ -25,6 +30,17 @@ from app.infrastructure.i18n import N_
 
 INTENT_ELEVATION = "elevation"
 MAX_CODE_ATTEMPTS = 5
+
+
+def _code_digest(username: str, code: str) -> str:
+    """HMAC of the code under a key derived from STORAGE_ENCRYPTION_KEY.
+
+    A code has only ~40 bits of entropy (8 of 32 characters), so a plain SHA-256 in a
+    leaked database is brute-forced offline; the key stays outside the database. The
+    username binds a digest to its owner. Changing the storage key invalidates codes
+    still outstanding (they live minutes).
+    """
+    return token_digest(f"{username}:{code}", "one-time-code:" + storage_secret())
 
 
 class SecondFactorRequiredError(ElevationRequiredError):
@@ -81,7 +97,7 @@ class ElevationService:
         now = utcnow()
         await self._repo.create_code(
             public_id=public_id,
-            code_digest=token_digest(code),
+            code_digest=_code_digest(session.username, code),
             username=session.username,
             intent=INTENT_ELEVATION,
             issued_at=now,
@@ -111,7 +127,9 @@ class ElevationService:
         if record is None or not record.usable(now):
             raise AuthenticationFailedError("no_usable_code")
         normalized = code.strip().upper().replace(" ", "").replace("-", "")
-        if not constant_time_equals(token_digest(normalized), record.code_digest):
+        if not constant_time_equals(
+            _code_digest(session.username, normalized), record.code_digest
+        ):
             await self._repo.register_code_attempt(
                 record.public_id, MAX_CODE_ATTEMPTS, now
             )
