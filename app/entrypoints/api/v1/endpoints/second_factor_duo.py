@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from fastapi import APIRouter, Depends, Request, Response
 
 from app.entrypoints.api.dependencies import (

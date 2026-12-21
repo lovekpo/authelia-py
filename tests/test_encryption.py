@@ -1,7 +1,5 @@
 """Storage encryption key: startup check, report and rotation."""
 
-from __future__ import annotations
-
 import pytest
 from sqlalchemy import LargeBinary
 from sqlalchemy.ext.asyncio import AsyncSession

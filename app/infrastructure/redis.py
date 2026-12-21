@@ -9,8 +9,6 @@
   process only, sessions are lost on restart). Requires the ``memory`` extra.
 """
 
-from __future__ import annotations
-
 import ssl
 from collections.abc import AsyncGenerator
 from typing import Any

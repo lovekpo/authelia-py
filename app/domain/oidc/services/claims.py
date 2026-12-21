@@ -10,8 +10,6 @@
   extra attribute from the authentication backend). Empty values are omitted.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 from app.domain.user.schemas.user import UserDetailsSchema
@@ -70,7 +68,7 @@ class ClaimsResolver:
 
     @property
     def custom_claims(self) -> list[str]:
-        names = {c for s in self._config.scopes.values() for c in s.claims}
+        names = {*s.claims for s in self._config.scopes.values()}
         return sorted(names - set(STANDARD_CLAIMS))
 
     def user_scopes(self) -> set[str]:

@@ -1,7 +1,5 @@
 """OIDC compatibility: response modes, private_key_jwt, PAR, custom claims, auth_after."""
 
-from __future__ import annotations
-
 import re
 import time
 import uuid

@@ -1,7 +1,5 @@
 """Administrator tooling: policy explanation, bans, second factor management (+ CLI)."""
 
-from __future__ import annotations
-
 import asyncio
 import itertools
 import stat

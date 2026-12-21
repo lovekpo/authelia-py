@@ -1,8 +1,6 @@
 """Regression tests for the security review (open redirect, host-derived issuer,
 CSRF cookie tossing, non-JSON API calls, reset-start timing, redirect_uri schemes)."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 

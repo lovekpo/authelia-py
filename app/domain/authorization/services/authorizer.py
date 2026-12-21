@@ -15,8 +15,6 @@ evaluation stops with ``one_factor``: the user must sign in before subject-based
 rules can be decided.
 """
 
-from __future__ import annotations
-
 import ipaddress
 import re
 from dataclasses import dataclass, field
@@ -63,11 +61,10 @@ class Authorizer:
     def _compile(
         index: int, rule: AccessControlRuleConfig, named: dict[str, list[_Network]]
     ) -> _CompiledRule:
-        networks: list[_Network] = []
-        for item in rule.networks:
-            networks.extend(
-                named.get(item) or [ipaddress.ip_network(item, strict=False)]
-            )
+        networks: list[_Network] = [
+            *(named.get(item) or [ipaddress.ip_network(item, strict=False)])
+            for item in rule.networks
+        ]
         domains = tuple(d.lower() for d in rule.domain)
         regexes = tuple(re.compile(p, re.IGNORECASE) for p in rule.domain_regex)
         placeholder = any("{user}" in d or "{group}" in d for d in domains) or any(

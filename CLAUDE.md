@@ -100,6 +100,10 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
 
 ### 규약 / 주의점
 
+- 어노테이션은 PEP 649 지연 평가(3.14+ 기본)라 `from __future__ import annotations`를 쓰지 않는다. CLI처럼 시작 비용이
+  중요한 모듈은 함수 안 임포트 대신 모듈 상단 `lazy import`/`lazy from … import`(PEP 810)를 쓴다. 단 테스트가
+  교체하는 모듈 속성(`database.engine`·`AsyncSessionFactory`)은 이름이 첫 사용 때 고정되므로
+  `lazy import app.infrastructure.database as database`로 받아 속성으로 접근한다.
 - ORM 모델은 `domain/{feature}/repositories/models/` — `orm_registry`가 자동 import. 새 모델은 Alembic 리비전 필수.
 - 레포지토리가 트랜잭션을 소유(commit/rollback)하고 DB 오류는 `StorageError`로 변환. 서비스·엔드포인트는
   `AsyncSession`/`SQLAlchemyError`를 모른다. 계층 규칙은 `tests/test_architecture.py`가 강제.

@@ -14,8 +14,6 @@ Placeholders use ``%(name)s`` like Jinja's i18n extension, so translators see on
 Mark strings that are translated later (class attributes, constants) with ``N_``.
 """
 
-from __future__ import annotations
-
 import io
 from collections.abc import Iterator
 from contextlib import contextmanager

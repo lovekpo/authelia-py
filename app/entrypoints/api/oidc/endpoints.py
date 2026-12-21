@@ -4,8 +4,6 @@ Wire formats follow the RFCs rather than the ``/api/v1`` JSON conventions: proto
 errors are RFC 6749 JSON (``error``/``error_description``) or redirects to the client.
 """
 
-from __future__ import annotations
-
 import logging
 from typing import Annotated
 
@@ -120,7 +118,7 @@ def _authenticated_user(session: UserSessionSchema) -> AuthenticatedUserSchema |
 def _discovery(
     issuer: str, config: OIDCConfig, algorithms: list[str], claims: ClaimsResolver
 ) -> DiscoveryResponseSchema:
-    grant_types = sorted({g for c in config.clients for g in c.grant_types}) or [
+    grant_types = sorted({*c.grant_types for c in config.clients}) or [
         "authorization_code"
     ]
     methods = ["S256", "plain"] if config.enable_pkce_plain_challenge else ["S256"]

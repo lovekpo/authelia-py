@@ -8,8 +8,6 @@ Rate limiting is a safety net next to regulation, so an unreachable Redis fails 
 (logged) instead of taking the endpoints down.
 """
 
-from __future__ import annotations
-
 import ipaddress
 import logging
 import math

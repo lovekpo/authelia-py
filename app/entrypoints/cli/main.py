@@ -1,7 +1,5 @@
 """``authelia-py`` command line interface."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import os
@@ -12,12 +10,71 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 import typer
 
-if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
+# PEP 810 lazy imports: each module loads on first use, so `authelia-py --help` stays
+# fast and DB drivers / crypto stay out of commands that do not need them.
+lazy import uvicorn
+lazy import yaml
+lazy from alembic import command as alembic_command
+lazy from alembic.config import Config as AlembicConfig
+lazy from cryptography.hazmat.primitives import serialization
+lazy from cryptography.hazmat.primitives.asymmetric import rsa
+lazy from pydantic import ValidationError
+lazy from sqlalchemy.ext.asyncio import AsyncSession
+
+# Module, not names: tests swap database.engine / AsyncSessionFactory per test.
+lazy import app.infrastructure.database as database
+lazy from app.domain.authorization.schemas.authorization import (
+    AccessTargetSchema,
+    SubjectSchema,
+)
+lazy from app.domain.authorization.services.authorizer import Authorizer
+lazy from app.domain.encryption.repositories.encryption_repository import (
+    EncryptionRepository,
+)
+lazy from app.domain.encryption.services.encryption_service import (
+    EncryptionKeyMismatchError,
+    EncryptionService,
+    InvalidEncryptionKeyError,
+)
+lazy from app.domain.oidc.services.keys import KeyManager
+lazy from app.domain.regulation.repositories.authentication_log_repository import (
+    AuthenticationLogRepository,
+)
+lazy from app.domain.regulation.repositories.ban_repository import BanRepository
+lazy from app.domain.regulation.services.regulation_service import (
+    InvalidBanError,
+    RegulationService,
+)
+lazy from app.domain.totp.repositories.totp_repository import TOTPRepository
+lazy from app.domain.totp.services.totp_admin_service import (
+    TOTPAdminService,
+    TOTPExportError,
+)
+lazy from app.domain.user.services.password_hashing import (
+    PasswordTooLongError,
+    hash_password,
+)
+lazy from app.domain.webauthn.repositories.webauthn_repository import (
+    WebAuthnRepository,
+)
+lazy from app.domain.webauthn.services.webauthn_admin_service import (
+    WebAuthnAdminService,
+)
+lazy from app.entrypoints.cli.cleanup import run_cleanup
+lazy from app.infrastructure.config import (
+    PasswordHashingConfig,
+    Settings,
+    config_file_path,
+    parse_duration,
+    settings,
+)
+lazy from app.infrastructure.crypto import storage_secret
+lazy from app.infrastructure.log import configure_logging
 
 app = typer.Typer(
     no_args_is_help=True, help="authelia-py: SSO portal and OIDC provider."
@@ -53,10 +110,6 @@ def serve(
     reload: Annotated[bool, typer.Option(help="Auto-reload on code changes")] = False,
 ) -> None:
     """Run the server (uvicorn). Production images use gunicorn + uvicorn workers."""
-    import uvicorn
-
-    from app.infrastructure.config import settings
-
     uvicorn.run(
         "app.main:app",
         host=host or settings.server.host,
@@ -69,11 +122,7 @@ def serve(
 @app.command("validate-config")
 def validate_config() -> None:
     """Load and validate the configuration (file + environment)."""
-    from pydantic import ValidationError
-
     try:
-        from app.infrastructure.config import Settings, config_file_path
-
         loaded = Settings()
     except ValidationError as exc:
         typer.secho(f"Configuration is invalid:\n{exc}", fg=typer.colors.RED, err=True)
@@ -90,8 +139,6 @@ def validate_config() -> None:
     oidc = loaded.identity_providers.oidc
     typer.echo(f"  OIDC clients: {len(oidc.clients) if oidc else 0}")
     if oidc and oidc.issuer_private_keys:
-        from app.domain.oidc.services.keys import KeyManager
-
         try:
             keys = KeyManager.from_config(oidc, allow_ephemeral=False)
         except ValueError as exc:  # unparsable PEM, public key, duplicate kid …
@@ -121,12 +168,6 @@ def crypto_hash(
     ] = "sha512",
 ) -> None:
     """Hash a password for the users database or an OIDC client secret."""
-    from app.domain.user.services.password_hashing import (
-        PasswordTooLongError,
-        hash_password,
-    )
-    from app.infrastructure.config import PasswordHashingConfig
-
     if password is None:
         password = typer.prompt("Password", hide_input=True, confirmation_prompt=True)
     config = PasswordHashingConfig(
@@ -162,9 +203,6 @@ def crypto_rsa(
     output: Annotated[Path | None, typer.Option(help="Write the PEM here")] = None,
 ) -> None:
     """Generate an RSA private key (PEM) for identity_providers.oidc.jwks."""
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
     key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
     pem = key.private_bytes(
         serialization.Encoding.PEM,
@@ -184,12 +222,9 @@ def storage_migrate(
     revision: Annotated[str, typer.Argument(help="Target revision")] = "head",
 ) -> None:
     """Apply database migrations (alembic upgrade)."""
-    from alembic import command
-    from alembic.config import Config
-
-    config = Config(str(ROOT / "alembic.ini"))
+    config = AlembicConfig(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "migrations"))
-    command.upgrade(config, revision)
+    alembic_command.upgrade(config, revision)
 
 
 @storage_app.command("cleanup")
@@ -197,10 +232,6 @@ def storage_cleanup(
     auth_log_retention_days: Annotated[int, typer.Option(min=1)] = 30,
 ) -> None:
     """Purge expired tokens / codes and old authentication logs."""
-    from app.entrypoints.cli.cleanup import run_cleanup
-    from app.infrastructure.config import settings
-    from app.infrastructure.log import configure_logging
-
     configure_logging(settings.log)
     try:
         results = asyncio.run(run_cleanup(timedelta(days=auth_log_retention_days)))
@@ -216,28 +247,19 @@ def _run_with_session[T](action: Callable[[AsyncSession], Awaitable[T]]) -> T:
 
     Administrator actions are logged (audit trail) through the ``log`` settings.
     """
-    from app.infrastructure.config import settings
-    from app.infrastructure.database import AsyncSessionFactory, engine
-    from app.infrastructure.log import configure_logging
-
     configure_logging(settings.log)
 
     async def _run() -> T:
         try:
-            async with AsyncSessionFactory() as session:
+            async with database.AsyncSessionFactory() as session:
                 return await action(session)
         finally:
-            await engine.dispose()
+            await database.engine.dispose()
 
     return asyncio.run(_run())
 
 
-def _encryption_service(session: AsyncSession) -> Any:
-    from app.domain.encryption.repositories.encryption_repository import (
-        EncryptionRepository,
-    )
-    from app.domain.encryption.services.encryption_service import EncryptionService
-
+def _encryption_service(session: AsyncSession) -> EncryptionService:
     return EncryptionService(EncryptionRepository(session))
 
 
@@ -272,8 +294,6 @@ def encryption_check(
     verbose: Annotated[bool, typer.Option(help="Show every encrypted column")] = False,
 ) -> None:
     """Verify that STORAGE_ENCRYPTION_KEY decrypts all stored data."""
-    from app.infrastructure.crypto import storage_secret
-
     report = _run_with_session(
         lambda session: _encryption_service(session).check(storage_secret())
     )
@@ -313,12 +333,6 @@ def encryption_change_key(
     key before starting them again — instances still running with the old key would
     fail to read (and could write) secrets.
     """
-    from app.domain.encryption.services.encryption_service import (
-        EncryptionKeyMismatchError,
-        InvalidEncryptionKeyError,
-    )
-    from app.infrastructure.crypto import storage_secret
-
     if new_encryption_key is None:
         new_encryption_key = typer.prompt(
             "New encryption key", hide_input=True, confirmation_prompt=True
@@ -374,15 +388,6 @@ def check_policy(
     ] = False,
 ) -> None:
     """Show which access control rule applies to a request, and the resulting policy."""
-    from urllib.parse import urlsplit
-
-    from app.domain.authorization.schemas.authorization import (
-        AccessTargetSchema,
-        SubjectSchema,
-    )
-    from app.domain.authorization.services.authorizer import Authorizer
-    from app.infrastructure.config import settings
-
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         typer.secho(f"invalid URL: {url}", fg=typer.colors.RED, err=True)
@@ -482,14 +487,7 @@ class BanKindChoice(StrEnum):
     ip = "ip"
 
 
-def _regulation_service(session: AsyncSession) -> Any:
-    from app.domain.regulation.repositories.authentication_log_repository import (
-        AuthenticationLogRepository,
-    )
-    from app.domain.regulation.repositories.ban_repository import BanRepository
-    from app.domain.regulation.services.regulation_service import RegulationService
-    from app.infrastructure.config import settings
-
+def _regulation_service(session: AsyncSession) -> RegulationService:
     return RegulationService(
         AuthenticationLogRepository(session),
         settings.regulation,
@@ -531,9 +529,6 @@ def bans_add(
     reason: Annotated[str, typer.Option(help="Kept with the ban")] = "",
 ) -> None:
     """Ban a username or an IP address from signing in."""
-    from app.domain.regulation.services.regulation_service import InvalidBanError
-    from app.infrastructure.config import parse_duration
-
     try:
         length = parse_duration(duration) if duration else None
         ban = _run_with_session(
@@ -555,8 +550,6 @@ def bans_revoke(
     subject: Annotated[str, typer.Argument(help="Username or IP address")],
 ) -> None:
     """Lift every ban on a username or IP (manual, and automatic from past failures)."""
-    from app.domain.regulation.services.regulation_service import InvalidBanError
-
     try:
         was_banned = _run_with_session(
             lambda session: _regulation_service(session).revoke_ban(kind.value, subject)
@@ -573,27 +566,15 @@ def bans_revoke(
 # ---- storage user totp / webauthn ---------------------------------------------------
 
 
-def _totp_admin(session: AsyncSession) -> Any:
-    from app.domain.totp.repositories.totp_repository import TOTPRepository
-    from app.domain.totp.services.totp_admin_service import TOTPAdminService
-
+def _totp_admin(session: AsyncSession) -> TOTPAdminService:
     return TOTPAdminService(TOTPRepository(session))
 
 
-def _webauthn_admin(session: AsyncSession) -> Any:
-    from app.domain.webauthn.repositories.webauthn_repository import (
-        WebAuthnRepository,
-    )
-    from app.domain.webauthn.services.webauthn_admin_service import (
-        WebAuthnAdminService,
-    )
-
+def _webauthn_admin(session: AsyncSession) -> WebAuthnAdminService:
     return WebAuthnAdminService(WebAuthnRepository(session))
 
 
 def _dump_yaml(key: str, items: list[dict[str, Any]]) -> str:
-    import yaml
-
     return yaml.safe_dump({key: items}, sort_keys=False, allow_unicode=True)
 
 
@@ -642,8 +623,6 @@ def totp_export(
     output: Annotated[Path, typer.Option(help="YAML file to create (mode 0600)")],
 ) -> None:
     """Export every TOTP configuration with its secret in PLAINTEXT (backup/migration)."""
-    from app.domain.totp.services.totp_admin_service import TOTPExportError
-
     try:
         exported = _run_with_session(lambda session: _totp_admin(session).export())
     except TOTPExportError as exc:

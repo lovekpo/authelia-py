@@ -1,7 +1,5 @@
 """Operational infrastructure: Redis pool variants, logging, gunicorn worker."""
 
-from __future__ import annotations
-
 import io
 import json
 import logging

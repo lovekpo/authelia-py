@@ -1,7 +1,5 @@
 """Duo Auth API client (duo_client is synchronous → worker threads)."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from typing import Any

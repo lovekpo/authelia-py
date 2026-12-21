@@ -8,8 +8,6 @@
 * The master process logs through the same ``log`` configuration as the app.
 """
 
-from __future__ import annotations
-
 import os
 from typing import Any
 

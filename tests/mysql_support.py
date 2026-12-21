@@ -10,8 +10,6 @@ this run does.
         uv run pytest
 """
 
-from __future__ import annotations
-
 import os
 from pathlib import Path
 

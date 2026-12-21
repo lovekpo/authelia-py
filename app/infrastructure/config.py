@@ -13,8 +13,6 @@ path comes from ``CONFIG_FILE`` (default ``config.yml``). Nested values can stil
 the environment with ``__`` as the delimiter, e.g. ``SESSION__INACTIVITY=10m``.
 """
 
-from __future__ import annotations
-
 import ipaddress
 import logging
 import os

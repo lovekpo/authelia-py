@@ -7,8 +7,6 @@ refresh and 2FA rules all apply as usual), so switching never lowers the
 authentication bar. A dead session means "sign in again" with the username filled in.
 """
 
-from __future__ import annotations
-
 import base64
 import binascii
 import json

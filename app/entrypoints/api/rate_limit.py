@@ -4,8 +4,6 @@ Pure ASGI so it can see the final status code: endpoints listed with ``exempt`` 
 (e.g. a successful token request) give their quota back, so only failures count.
 """
 
-from __future__ import annotations
-
 import json
 from dataclasses import dataclass, field
 

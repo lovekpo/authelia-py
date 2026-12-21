@@ -1,7 +1,5 @@
 """Account chooser: several signed-in accounts per browser, switching between them."""
 
-from __future__ import annotations
-
 import re
 import time
 

@@ -1,7 +1,5 @@
 """TOTP (RFC 6238) second factor: registration, verification with replay protection."""
 
-from __future__ import annotations
-
 import base64
 import hashlib
 import hmac

@@ -5,8 +5,6 @@ MySQL-only construct, teach SQLite to accept it here (as wanted-iam does), not i
 Currently no MySQL-specific constructs are used; this module is the designated place.
 """
 
-from __future__ import annotations
-
 from sqlalchemy import Engine, event
 
 

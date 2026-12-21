@@ -1,7 +1,5 @@
 """Typed extra user attributes (``extra_attributes`` / ``ldap.attributes.extra``)."""
 
-from __future__ import annotations
-
 import logging
 from typing import Any
 

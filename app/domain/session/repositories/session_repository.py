@@ -8,8 +8,6 @@ The cookie carries the random session id; Redis only stores its digest, so a lea
 Redis dump does not yield usable cookies.
 """
 
-from __future__ import annotations
-
 import hashlib
 import logging
 

@@ -4,8 +4,6 @@ Models live in ``app/domain/<feature>/repositories/models/*.py``. They are disco
 automatically so a new model only needs a new module (plus an Alembic revision).
 """
 
-from __future__ import annotations
-
 import importlib
 import pkgutil
 from pathlib import Path

@@ -1,7 +1,5 @@
 """Composition root for the OIDC provider (extends app.entrypoints.api.dependencies)."""
 
-from __future__ import annotations
-
 from typing import Annotated
 
 from fastapi import Depends

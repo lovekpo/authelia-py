@@ -1,7 +1,5 @@
 """ORM model conventions that would otherwise only show up on a production MySQL."""
 
-from __future__ import annotations
-
 from sqlalchemy import DateTime
 
 import app.infrastructure.orm_registry  # noqa: F401  (registers all ORM models)

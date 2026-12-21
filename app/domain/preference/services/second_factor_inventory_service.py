@@ -1,8 +1,6 @@
 """Aggregates per-method configuration state for the portal (lives with TOTP as the
 first second-factor feature; it only reads the other features' repositories)."""
 
-from __future__ import annotations
-
 from app.domain.duo.repositories.duo_device_repository import DuoDeviceRepository
 from app.domain.preference.services.preference_service import PreferenceService
 from app.domain.totp.repositories.totp_repository import TOTPRepository

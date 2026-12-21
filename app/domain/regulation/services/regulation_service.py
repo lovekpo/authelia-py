@@ -11,8 +11,6 @@ Administrators can also ban a username or IP by hand (always enforced, even with
 failures stop counting (``regulation_resets``), so an automatic ban lifts at once.
 """
 
-from __future__ import annotations
-
 import ipaddress
 import logging
 from datetime import datetime, timedelta

@@ -11,8 +11,6 @@ Rotation (``identity_providers.oidc.jwks``, each step a config change + restart)
 Of the keys with ``signing: true``, the first of each algorithm signs.
 """
 
-from __future__ import annotations
-
 import logging
 from dataclasses import dataclass
 from typing import Any

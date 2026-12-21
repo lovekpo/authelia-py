@@ -1,7 +1,5 @@
 """Forward-auth with OIDC access tokens (Authorization: Bearer …)."""
 
-from __future__ import annotations
-
 import base64
 from datetime import timedelta
 

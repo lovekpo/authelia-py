@@ -2,8 +2,6 @@
 Response Type Encoding Practices, OAuth 2.0 Form Post Response Mode).
 """
 
-from __future__ import annotations
-
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from fastapi import Request, Response

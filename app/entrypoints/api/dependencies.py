@@ -4,8 +4,6 @@ Only this module (and ``main.py`` / CLI entrypoints) touches DB sessions and Red
 clients. Endpoints receive services through the ``*ServiceDep`` aliases.
 """
 
-from __future__ import annotations
-
 import ipaddress
 from collections.abc import Callable
 from functools import lru_cache

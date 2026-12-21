@@ -5,8 +5,6 @@ The stack publishes Traefik on 127.0.0.1:8443 and NGINX on 127.0.0.1:9443. Every
 carry the real Host/SNI and cookies are scoped exactly as a browser would scope them.
 """
 
-from __future__ import annotations
-
 import os
 import re
 import socket

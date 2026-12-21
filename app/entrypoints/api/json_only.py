@@ -12,8 +12,6 @@ The forward-auth endpoints are called by the reverse proxy with the original req
 method and are excluded.
 """
 
-from __future__ import annotations
-
 import json
 
 from starlette.types import ASGIApp, Receive, Scope, Send

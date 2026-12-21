@@ -1,7 +1,5 @@
 """Administrator operations on WebAuthn credentials (``storage user webauthn``)."""
 
-from __future__ import annotations
-
 import logging
 
 from app.domain.webauthn.repositories.webauthn_repository import WebAuthnRepository

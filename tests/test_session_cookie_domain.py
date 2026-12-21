@@ -1,7 +1,5 @@
 """Session cookies for single-label hosts and IP addresses (local development)."""
 
-from __future__ import annotations
-
 from collections.abc import Iterator
 
 import pytest

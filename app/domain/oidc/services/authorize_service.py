@@ -4,8 +4,6 @@ pushed authorization requests (RFC 9126) and response modes (query, fragment,
 form_post).
 """
 
-from __future__ import annotations
-
 import hmac
 import logging
 import re

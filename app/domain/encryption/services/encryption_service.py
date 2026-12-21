@@ -5,8 +5,6 @@ Starting with a different key fails fast instead of silently breaking every TOTP
 (or worse, writing new secrets under a second key).
 """
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Callable
 

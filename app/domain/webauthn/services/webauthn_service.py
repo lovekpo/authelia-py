@@ -4,8 +4,6 @@ Ceremony challenges live in ``session.pending`` (server-side session) and are si
 use: they are removed before the response is verified.
 """
 
-from __future__ import annotations
-
 import json
 import logging
 import secrets

@@ -1,11 +1,10 @@
-from __future__ import annotations
-
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+lazy import uvicorn  # only for run() (local dev); gunicorn workers import it anyway
 
 from app.domain.encryption.repositories.encryption_repository import (
     EncryptionRepository,
@@ -115,8 +114,6 @@ app = create_app()
 
 def run() -> None:
     """Local development server (``uv run authelia-py serve`` is the CLI equivalent)."""
-    import uvicorn
-
     uvicorn.run(
         "app.main:app",
         host=settings.server.host,

@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import logging
 
 from app.domain.user.repositories.user_backend import UserBackend, UserBackendError

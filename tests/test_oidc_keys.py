@@ -1,7 +1,5 @@
 """OIDC issuer key rotation: publish first, then sign, then retire."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

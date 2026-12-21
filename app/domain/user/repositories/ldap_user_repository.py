@@ -7,8 +7,6 @@ Filter placeholders (Authelia-compatible):
 All user-supplied values are escaped with RFC 4515 rules.
 """
 
-from __future__ import annotations
-
 import asyncio
 import ssl
 

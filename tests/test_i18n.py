@@ -1,7 +1,5 @@
 """Portal / email localisation: locale negotiation, catalog completeness, rendering."""
 
-from __future__ import annotations
-
 import json
 import re
 from datetime import timedelta
@@ -91,7 +89,7 @@ def test_catalog_is_complete(locale: str) -> None:
         strings = (
             message.string if isinstance(message.string, tuple) else (message.string,)
         )
-        expected = {p for i in ids for p in _PLACEHOLDER.findall(i)}
+        expected = {*_PLACEHOLDER.findall(i) for i in ids}
         for translated in strings:
             assert set(_PLACEHOLDER.findall(translated)) == expected, message_id
 

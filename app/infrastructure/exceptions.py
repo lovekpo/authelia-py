@@ -11,8 +11,6 @@ Messages are English gettext ids (marked with ``N_``); ``str(exc)`` stays Englis
 logs and ``exc.localized()`` translates for the response in the request's locale.
 """
 
-from __future__ import annotations
-
 import logging
 
 from fastapi import FastAPI, Request

@@ -1,7 +1,5 @@
 """Registered OAuth2 clients (from configuration)."""
 
-from __future__ import annotations
-
 from joserfc.jwk import ECKey, KeySet, RSAKey
 
 from app.infrastructure.config import (

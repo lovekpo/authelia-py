@@ -1,7 +1,5 @@
 """Duo push second factor (preauth → device selection → auth)."""
 
-from __future__ import annotations
-
 import logging
 
 from app.domain.duo.repositories.duo_client import SUPPORTED_METHODS, DuoAPIClient

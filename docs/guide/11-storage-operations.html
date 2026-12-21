@@ -234,17 +234,18 @@ erDiagram
   </table>
 
   <p>정리 워커는 <span class="chip file">app/entrypoints/cli/cleanup.py</span>에 있다. 핵심은 "작업마다 세션 하나, 실패해도 다른 작업은 계속"이다.</p>
-<pre data-file="app/entrypoints/cli/cleanup.py"><code class="language-python">        jobs.extend(_oidc_jobs(now))
+<pre data-file="app/entrypoints/cli/cleanup.py"><code class="language-python">            ("oidc", lambda s: OIDCRepository(s).purge_expired(now)),
+        ]
         for name, job in jobs:
             # One session per unit of work; a failing job does not stop the others.
             try:
-                async with AsyncSessionFactory() as session:
+                async with database.AsyncSessionFactory() as session:
                     results[name] = await job(session)
             except Exception as exc:
                 logger.exception("cleanup job %s failed", name)
                 failures.append((name, exc))
     finally:
-        await engine.dispose()
+        await database.engine.dispose()
     if failures:
         name, exc = failures[0]
         raise RuntimeError(

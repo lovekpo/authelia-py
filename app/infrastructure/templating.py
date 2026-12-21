@@ -8,8 +8,6 @@ new-style: ``_("Hi %(name)s", name=x)`` escapes ``x`` and formats after translat
 the request's locale (``i18n.get_locale``).
 """
 
-from __future__ import annotations
-
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape

@@ -5,8 +5,6 @@ Second factor and settings pages are rendered here and drive the JSON API
 (``/api/v1/...``) from ``static/portal.js`` because WebAuthn needs the browser API.
 """
 
-from __future__ import annotations
-
 import re
 from typing import Annotated
 from urllib.parse import urlencode

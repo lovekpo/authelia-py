@@ -5,8 +5,6 @@ created with the window as its TTL (``SET … NX PX``) and only ever incremented
 window cannot be extended by further requests.
 """
 
-from __future__ import annotations
-
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 

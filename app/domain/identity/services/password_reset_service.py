@@ -1,7 +1,5 @@
 """Password reset via an emailed one-time link."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import secrets

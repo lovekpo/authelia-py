@@ -4,8 +4,6 @@ The rest of the suite also runs on MySQL in that mode; these cover what SQLite c
 the migrations themselves, server time zone, binary/utf8mb4 round trips.
 """
 
-from __future__ import annotations
-
 from datetime import timedelta
 
 import pytest

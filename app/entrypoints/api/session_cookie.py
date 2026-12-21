@@ -1,7 +1,5 @@
 """Session cookie + post-login redirection helpers shared by the API and the HTML portal."""
 
-from __future__ import annotations
-
 import ipaddress
 from urllib.parse import urlencode
 

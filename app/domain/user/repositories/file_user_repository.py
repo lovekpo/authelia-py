@@ -14,8 +14,6 @@ The file is re-read whenever its mtime changes and rewritten atomically on passw
 changes. Disk IO runs in a worker thread so the event loop never blocks.
 """
 
-from __future__ import annotations
-
 import asyncio
 import os
 import tempfile

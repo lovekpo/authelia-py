@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from fastapi import APIRouter, Response
 
 from app.domain.notification.services.notification_service import (

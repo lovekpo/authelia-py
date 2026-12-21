@@ -1,7 +1,5 @@
 """Forward-auth decision: policy (from the rules) × authentication level (from the session)."""
 
-from __future__ import annotations
-
 from enum import StrEnum
 from urllib.parse import urlsplit
 

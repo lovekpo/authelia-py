@@ -8,8 +8,6 @@ other host, so a sibling subdomain (one of the protected apps, all "same-site") 
 plant a known token with ``Domain=<parent>`` and forge a matching form post.
 """
 
-from __future__ import annotations
-
 from typing import Annotated, Any
 
 from fastapi import Depends, Form, Request

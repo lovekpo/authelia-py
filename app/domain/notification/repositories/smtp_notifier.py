@@ -4,8 +4,6 @@
 ``disable_require_tls``), ``submission://`` (STARTTLS required) and ``smtps://`` (TLS).
 """
 
-from __future__ import annotations
-
 import ssl
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid

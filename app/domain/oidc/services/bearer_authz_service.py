@@ -12,8 +12,6 @@ User tokens authenticate as that user (two-factor when the grant's ``amr`` shows
 ``client_credentials`` tokens authenticate as the client (``oauth2:client:<id>``).
 """
 
-from __future__ import annotations
-
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel

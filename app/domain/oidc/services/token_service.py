@@ -2,8 +2,6 @@
 introspection (RFC 7662) and revocation (RFC 7009).
 """
 
-from __future__ import annotations
-
 import base64
 import hashlib
 import logging

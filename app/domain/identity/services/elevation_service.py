@@ -2,8 +2,6 @@
 the password) require a recent proof of mailbox ownership via an emailed one-time code.
 """
 
-from __future__ import annotations
-
 import uuid
 
 from app.domain.identity.repositories.identity_repository import IdentityRepository

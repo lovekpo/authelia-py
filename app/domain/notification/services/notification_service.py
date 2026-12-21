@@ -1,7 +1,5 @@
 """Renders notification templates (Jinja2) and hands them to the configured notifier."""
 
-from __future__ import annotations
-
 import logging
 from datetime import timedelta
 from typing import Any, Protocol

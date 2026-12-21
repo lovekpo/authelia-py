@@ -1,7 +1,5 @@
 """Consent page (HTML) for the OIDC authorization flow."""
 
-from __future__ import annotations
-
 from typing import Annotated
 from urllib.parse import urlencode
 

@@ -6,8 +6,6 @@ reaches across features: ``ENCRYPTED_COLUMNS`` is the registry of encrypted colu
 entry names the attribute whose value binds a ciphertext to its row (its AAD).
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from datetime import datetime
 

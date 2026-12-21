@@ -1,7 +1,5 @@
 """At-rest encryption (AES-256-GCM) and token helpers shared across features."""
 
-from __future__ import annotations
-
 import base64
 import functools
 import hashlib

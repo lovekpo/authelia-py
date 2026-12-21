@@ -1,7 +1,5 @@
 """Administrator operations on TOTP configurations (``storage user totp``)."""
 
-from __future__ import annotations
-
 import logging
 
 from app.domain.totp.repositories.totp_repository import TOTPRepository, secret_aad

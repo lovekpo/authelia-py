@@ -5,8 +5,6 @@ Framework-free: the entrypoints render them as JSON, redirects or an error page.
 an error must never be sent to the (untrusted) redirect_uri.
 """
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 

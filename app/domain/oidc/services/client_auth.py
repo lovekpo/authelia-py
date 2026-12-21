@@ -5,8 +5,6 @@ Methods (RFC 6749 §2.3, RFC 7523 §2.2, OIDC Core §9): ``client_secret_basic``
 must use the method it is registered for; failures never say which part was wrong.
 """
 
-from __future__ import annotations
-
 import base64
 import binascii
 import json

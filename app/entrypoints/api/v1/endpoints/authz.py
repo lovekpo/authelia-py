@@ -15,8 +15,6 @@ tokens granted the ``authelia.bearer.authz`` scope; a header strategy answers wi
 own challenge (401 / 407) instead of a portal redirect.
 """
 
-from __future__ import annotations
-
 import base64
 import binascii
 import logging

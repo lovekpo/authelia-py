@@ -4,8 +4,6 @@ Server loggers (uvicorn, gunicorn) are routed through the same root handlers so 
 line has one format — important for JSON log pipelines.
 """
 
-from __future__ import annotations
-
 import logging
 import re
 import sys

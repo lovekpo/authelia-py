@@ -1,8 +1,6 @@
 """End-to-end checks through real reverse proxies (Traefik forward-auth, NGINX
 auth_request): redirects, cookie scope, identity headers, header spoofing, 2FA, OIDC."""
 
-from __future__ import annotations
-
 import re
 import time
 import uuid
