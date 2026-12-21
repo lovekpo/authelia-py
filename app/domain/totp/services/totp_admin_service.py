@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from app.domain.totp.repositories.totp_repository import TOTPRepository
+from app.domain.totp.repositories.totp_repository import TOTPRepository, secret_aad
 from app.domain.totp.schemas.totp import TOTPConfigurationSchema, TOTPExportSchema
 from app.domain.totp.services.totp_service import build_otp
 from app.infrastructure.crypto import DecryptionError, decrypt
@@ -36,7 +36,9 @@ class TOTPAdminService:
         failed: list[str] = []
         for config in await self._repo.list_all():
             try:
-                secret = decrypt(config.secret).decode()
+                secret = decrypt(
+                    config.secret, aad=secret_aad(config.username)
+                ).decode()
             except DecryptionError:
                 failed.append(config.username)
                 continue

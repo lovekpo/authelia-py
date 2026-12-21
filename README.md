@@ -370,8 +370,14 @@ uv run pybabel init -i app/locales/messages.pot -d app/locales -l ja --no-wrap  
 
 ### 저장 데이터 암호화 키 (`STORAGE_ENCRYPTION_KEY`)
 
-TOTP 시크릿은 AES-256-GCM으로 암호화되어 저장된다. DB에는 키 검증값이 함께 저장되어,
+TOTP 시크릿은 AES-256-GCM으로 암호화되어 저장된다. 키는 `STORAGE_ENCRYPTION_KEY`에서 HKDF-SHA256으로
+파생하고, 암호문은 AAD(`테이블.컬럼` + 사용자명)로 자기 행에 묶여 다른 행에 복사하면 복호화되지 않는다.
+키는 무작위 값을 쓴다(`uv run authelia-py crypto rand`). DB에는 키 검증값이 함께 저장되어,
 **다른 키로 기동하면 워커가 시작을 거부한다**(모든 TOTP 로그인이 조용히 깨지는 것을 방지).
+
+예전 형식(SHA-256 키, AAD 없음)으로 저장된 값은 다음 기동 때 한 트랜잭션으로 새 형식으로 다시 암호화된다.
+업그레이드 전 값은 TOTP 검증에서 읽지 않으므로, 기동 시 DB에 닿지 못했다면 DB가 준비된 뒤 다시 기동한다.
+업그레이드로 계정 선택기 목록 쿠키도 한 번 비워진다. `storage encryption check`가 예전 형식으로 남은 행 수를 보여 준다.
 
 ```bash
 uv run authelia-py storage encryption check --verbose   # 현재 키로 모든 암호문 복호화 확인

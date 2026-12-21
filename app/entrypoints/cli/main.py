@@ -285,13 +285,16 @@ def encryption_check(
         case None:
             typer.echo("check value: not recorded yet (written at the next start)")
     for column in report.columns:
-        if verbose or column.invalid:
+        if verbose or column.invalid or column.legacy:
             colour = typer.colors.RED if column.invalid else None
+            legacy = f", {column.legacy} in the old format" if column.legacy else ""
             typer.secho(
                 f"{column.column}: {column.total - column.invalid}/{column.total} "
-                "decryptable",
+                f"decryptable{legacy}",
                 fg=colour,
             )
+    if any(column.legacy for column in report.columns):
+        typer.echo("old-format values are upgraded at the next start")
     if not report.valid:
         raise typer.Exit(1)
     typer.secho("storage encryption: OK", fg=typer.colors.GREEN)

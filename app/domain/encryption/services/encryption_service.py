@@ -8,6 +8,7 @@ Starting with a different key fails fast instead of silently breaking every TOTP
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from app.domain.encryption.repositories.encryption_repository import (
     EncryptionRepository,
@@ -17,12 +18,19 @@ from app.domain.encryption.schemas.encryption import (
     EncryptionReportSchema,
 )
 from app.infrastructure.clock import utcnow
-from app.infrastructure.crypto import DecryptionError, decrypt_with, encrypt_with
+from app.infrastructure.crypto import (
+    DecryptionError,
+    column_aad,
+    decrypt_with,
+    encrypt_with,
+    is_legacy,
+)
 
 logger = logging.getLogger(__name__)
 
 CHECK_NAME = "storage_encryption_key"
 CHECK_PLAINTEXT = b"authelia-py storage encryption check"
+CHECK_AAD = column_aad("encryption_checks.value", CHECK_NAME)
 MIN_KEY_LENGTH = 20
 
 
@@ -34,12 +42,20 @@ class InvalidEncryptionKeyError(ValueError):
     """The requested new key is not acceptable."""
 
 
-def _decrypts(key: str, value: bytes) -> bool:
+def _decrypts(key: str, value: bytes, aad: bytes) -> bool:
     try:
-        decrypt_with(key, value)
+        decrypt_with(key, value, aad=aad, allow_legacy=True)
     except DecryptionError:
         return False
     return True
+
+
+def _reencrypt(old_key: str, new_key: str) -> Callable[[bytes, bytes], bytes]:
+    def transform(value: bytes, aad: bytes) -> bytes:
+        plaintext = decrypt_with(old_key, value, aad=aad, allow_legacy=True)
+        return encrypt_with(new_key, plaintext, aad=aad)
+
+    return transform
 
 
 class EncryptionService:
@@ -51,14 +67,16 @@ class EncryptionService:
         matches = None
         if stored is not None:
             try:
-                matches = decrypt_with(key, stored) == CHECK_PLAINTEXT
+                plaintext = decrypt_with(key, stored, aad=CHECK_AAD, allow_legacy=True)
+                matches = plaintext == CHECK_PLAINTEXT
             except DecryptionError:
                 matches = False
         columns = [
             EncryptedColumnReportSchema(
                 column=column,
                 total=len(values),
-                invalid=sum(not _decrypts(key, v) for v in values),
+                invalid=sum(not _decrypts(key, v, aad) for v, aad in values),
+                legacy=sum(is_legacy(key, v, aad) for v, aad in values),
             )
             for column, values in (await self._repo.encrypted_values()).items()
         ]
@@ -66,16 +84,18 @@ class EncryptionService:
 
     async def ensure_key(self, key: str) -> None:
         """Startup guard. Records the check value on first use (after confirming the
-        key decrypts whatever is already stored)."""
+        key decrypts whatever is already stored), and upgrades values still in the
+        pre-v1 format (SHA-256 key, no AAD) in one transaction."""
         stored = await self._repo.get_check(CHECK_NAME)
         if stored is not None:
-            if not _decrypts(key, stored):
+            if not _decrypts(key, stored, CHECK_AAD):
                 raise EncryptionKeyMismatchError(
                     "STORAGE_ENCRYPTION_KEY does not match the key this database was "
                     "encrypted with. Restore the previous key, or rotate it with "
                     "`authelia-py storage encryption change-key`."
                 )
-            return
+            if not is_legacy(key, stored, CHECK_AAD):
+                return  # v1 check value: every value was upgraded with it
         report = await self.check(key)
         broken = [c for c in report.columns if c.invalid]
         if broken:
@@ -83,10 +103,16 @@ class EncryptionService:
             raise EncryptionKeyMismatchError(
                 f"STORAGE_ENCRYPTION_KEY cannot decrypt stored data ({details})."
             )
-        await self._repo.save_check(
-            CHECK_NAME, encrypt_with(key, CHECK_PLAINTEXT), utcnow()
+        counts = await self._repo.rewrite_all(
+            _reencrypt(key, key),
+            CHECK_NAME,
+            encrypt_with(key, CHECK_PLAINTEXT, aad=CHECK_AAD),
+            utcnow(),
         )
-        logger.info("storage encryption check value recorded")
+        if stored is None:
+            logger.info("storage encryption check value recorded")
+        else:
+            logger.warning("storage encryption upgraded to format v1 (%s)", counts)
 
     async def change_key(self, old_key: str, new_key: str) -> dict[str, int]:
         """Re-encrypt every encrypted value with ``new_key`` in one transaction."""
@@ -103,9 +129,9 @@ class EncryptionService:
                 "(run `authelia-py storage encryption check`)"
             )
         counts = await self._repo.rewrite_all(
-            lambda value: encrypt_with(new_key, decrypt_with(old_key, value)),
+            _reencrypt(old_key, new_key),
             CHECK_NAME,
-            encrypt_with(new_key, CHECK_PLAINTEXT),
+            encrypt_with(new_key, CHECK_PLAINTEXT, aad=CHECK_AAD),
             utcnow(),
         )
         logger.warning("storage encryption key changed (%s)", counts)

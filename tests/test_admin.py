@@ -30,7 +30,7 @@ from app.domain.regulation.services.regulation_service import (
     InvalidBanError,
     RegulationService,
 )
-from app.domain.totp.repositories.totp_repository import TOTPRepository
+from app.domain.totp.repositories.totp_repository import TOTPRepository, secret_aad
 from app.domain.totp.schemas.totp import TOTPConfigurationSchema
 from app.domain.totp.services.totp_admin_service import (
     TOTPAdminService,
@@ -268,7 +268,11 @@ async def _save_totp(session: AsyncSession, username: str, secret: bytes) -> Non
 
 async def test_totp_admin(db_session: AsyncSession) -> None:
     service = TOTPAdminService(TOTPRepository(db_session))
-    await _save_totp(db_session, "john", encrypt(b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"))
+    await _save_totp(
+        db_session,
+        "john",
+        encrypt(b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", aad=secret_aad("john")),
+    )
     [exported] = await service.export()
     assert exported.secret == "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
     assert exported.uri.startswith(
@@ -276,7 +280,11 @@ async def test_totp_admin(db_session: AsyncSession) -> None:
     )
     assert [c.username for c in await service.list()] == ["john"]
 
-    await _save_totp(db_session, "harry", encrypt_with("another-key-0123456789", b"X"))
+    await _save_totp(
+        db_session,
+        "harry",
+        encrypt_with("another-key-0123456789", b"X", aad=secret_aad("harry")),
+    )
     with pytest.raises(TOTPExportError, match="harry"):
         await service.export()
 
@@ -389,7 +397,11 @@ def test_bans_cli(cli_db: async_sessionmaker[AsyncSession]) -> None:
 def test_totp_cli(cli_db: async_sessionmaker[AsyncSession], tmp_path: Path) -> None:
     _seed(
         cli_db,
-        lambda s: _save_totp(s, "john", encrypt(b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")),
+        lambda s: _save_totp(
+            s,
+            "john",
+            encrypt(b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", aad=secret_aad("john")),
+        ),
     )
     assert "john" in runner.invoke(cli, ["storage", "user", "totp", "list"]).output
 

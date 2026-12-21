@@ -24,7 +24,7 @@ from app.domain.regulation.schemas.regulation import RequestContextSchema
 from app.domain.regulation.services.regulation_service import RegulationService
 from app.domain.session.schemas.session import UserSessionSchema
 from app.domain.session.services.session_service import SessionService
-from app.domain.totp.repositories.totp_repository import TOTPRepository
+from app.domain.totp.repositories.totp_repository import TOTPRepository, secret_aad
 from app.domain.totp.schemas.totp import (
     TOTPConfigurationSchema,
     TOTPRegistrationSchema,
@@ -166,7 +166,9 @@ class TOTPService:
                 algorithm=pending["algorithm"],
                 digits=pending["digits"],
                 period=pending["period"],
-                secret=encrypt(pending["secret"].encode()),
+                secret=encrypt(
+                    pending["secret"].encode(), aad=secret_aad(session.username)
+                ),
             )
         )
         # The confirmation code itself cannot be replayed for sign-in.
@@ -206,10 +208,13 @@ class TOTPService:
         if config is None:
             return False
         try:
-            secret = decrypt(config.secret).decode()
+            secret = decrypt(config.secret, aad=secret_aad(username)).decode()
         except DecryptionError:
             logger.error(
-                "cannot decrypt TOTP secret for %s (encryption key?)", username
+                "cannot decrypt TOTP secret for %s (wrong encryption key, a value "
+                "moved from another row, or a pre-v1 value not yet upgraded: "
+                "restart to run the startup upgrade)",
+                username,
             )
             return False
         step = matching_step(

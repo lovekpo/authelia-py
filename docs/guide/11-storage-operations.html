@@ -455,20 +455,37 @@ MYSQL_TEST_URL=mysql+aiomysql://authelia:authelia@127.0.0.1:3307/authelia_test u
 
   <p>구현은 놀랄 만큼 짧다.</p>
 <pre data-file="app/infrastructure/crypto.py"><code class="language-python">_NONCE_SIZE = 12
+# Ciphertext layout: version (1 byte) || nonce (12) || AES-256-GCM ciphertext + tag.
+_FORMAT_V1 = b"\x01"
+_HKDF_SALT = b"authelia-py storage encryption"
+_HKDF_INFO = b"aes-256-gcm key v1"
 
+@functools.lru_cache(maxsize=16)
 def _derive_key(secret: str) -&gt; bytes:
-    return hashlib.sha256(secret.encode()).digest()
+    hkdf = HKDF(algorithm=hashes.SHA256(), length=32, salt=_HKDF_SALT, info=_HKDF_INFO)
+    return hkdf.derive(secret.encode())
 
-def encrypt_with(secret: str, plaintext: bytes) -&gt; bytes:
+def column_aad(column: str, row_key: str) -&gt; bytes:
+    return f"{column}\x00{row_key}".encode()
+
+def encrypt_with(secret: str, plaintext: bytes, *, aad: bytes) -&gt; bytes:
     nonce = os.urandom(_NONCE_SIZE)
-    return nonce + AESGCM(_derive_key(secret)).encrypt(nonce, plaintext, None)
+    body = AESGCM(_derive_key(secret)).encrypt(nonce, plaintext, aad)
+    return _FORMAT_V1 + nonce + body
 
-def decrypt_with(secret: str, ciphertext: bytes) -&gt; bytes:
-    nonce, body = ciphertext[:_NONCE_SIZE], ciphertext[_NONCE_SIZE:]
-    try:
-        return AESGCM(_derive_key(secret)).decrypt(nonce, body, None)
-    except (InvalidTag, ValueError) as exc:
-        raise DecryptionError("unable to decrypt stored value") from exc</code></pre>
+def decrypt_with(
+    secret: str, ciphertext: bytes, *, aad: bytes, allow_legacy: bool = False
+) -&gt; bytes:
+    plaintext = _decrypt_v1(secret, ciphertext, aad)
+    if plaintext is None and allow_legacy:
+        plaintext = _decrypt_legacy(secret, ciphertext)   # SHA-256 키, AAD 없음
+    if plaintext is None:
+        raise DecryptionError("unable to decrypt stored value")
+    return plaintext</code></pre>
+  <p>
+    TOTP 비밀의 AAD는 <code>column_aad("totp_configurations.secret", username)</code>이다(<span class="chip file">app/domain/totp/repositories/totp_repository.py</span>의 <code>secret_aad</code>).
+    AAD는 암호문에 들어가지 않지만 태그 계산에 섞이므로, 복호화하는 쪽이 같은 값을 제시해야만 태그 검증을 통과한다.
+  </p>
 
   <figure>
     <svg viewBox="0 0 860 280" role="img" aria-label="AES-GCM 키 파생과 저장 바이트 레이아웃">
@@ -476,7 +493,7 @@ def decrypt_with(secret: str, ciphertext: bytes) -&gt; bytes:
       <text class="t-m" x="34" y="50">STORAGE_ENCRYPTION_KEY</text>
       <path class="ln" d="M250 45 H300" marker-end="url(#arrow)"/>
       <rect class="box" x="300" y="20" width="130" height="50" rx="8"/>
-      <text class="t-b" x="326" y="50">SHA-256</text>
+      <text class="t-b" x="306" y="44">HKDF-SHA256</text><text class="t-s" x="306" y="62">salt·info 고정 라벨</text>
       <path class="ln" d="M430 45 H480" marker-end="url(#arrow)"/>
       <rect class="box-violet" x="480" y="20" width="180" height="50" rx="8"/>
       <text class="t" x="496" y="50">AES-256 키 (32B)</text>
@@ -487,21 +504,23 @@ def decrypt_with(secret: str, ciphertext: bytes) -&gt; bytes:
       <text class="t" x="318" y="140">평문 비밀</text>
       <rect class="box-accent" x="480" y="100" width="180" height="70" rx="8"/>
       <text class="t-b" x="512" y="130">AESGCM.encrypt</text>
-      <text class="t-s" x="506" y="152">aad = None</text>
+      <text class="t-s" x="490" y="152">aad = column \0 username</text>
       <path class="ln" d="M570 70 V100" marker-end="url(#arrow)"/>
       <path class="ln" d="M430 135 H480" marker-end="url(#arrow)"/>
       <path class="ln" d="M160 135 Q240 180 480 150" marker-end="url(#arrow)"/>
 
       <text class="t-b" x="20" y="214">DB에 저장되는 바이트 (LargeBinary)</text>
-      <rect class="box-amber" x="20" y="226" width="150" height="40" rx="4"/>
-      <text class="t-m" x="40" y="251">nonce 12B</text>
-      <rect class="box-violet" x="170" y="226" width="440" height="40" rx="4"/>
-      <text class="t-m" x="320" y="251">ciphertext (평문 길이)</text>
+      <rect class="box-red" x="20" y="226" width="80" height="40" rx="4"/>
+      <text class="t-m" x="32" y="251">ver 1B</text>
+      <rect class="box-amber" x="100" y="226" width="130" height="40" rx="4"/>
+      <text class="t-m" x="120" y="251">nonce 12B</text>
+      <rect class="box-violet" x="230" y="226" width="380" height="40" rx="4"/>
+      <text class="t-m" x="340" y="251">ciphertext (평문 길이)</text>
       <rect class="box-green" x="610" y="226" width="160" height="40" rx="4"/>
       <text class="t-m" x="630" y="251">GCM tag 16B</text>
       <path class="ln dash" d="M570 170 V226" marker-end="url(#arrow)"/>
     </svg>
-    <figcaption>nonce를 매번 무작위로 만들어 암호문 앞에 붙인다. 태그 검증이 실패하면 <code>InvalidTag</code> → <code>DecryptionError</code>.</figcaption>
+    <figcaption>형식 버전 1바이트와 매번 무작위인 nonce를 암호문 앞에 붙인다. AAD는 저장하지 않고 행에서 다시 계산한다. 태그 검증이 실패하면 <code>DecryptionError</code>.</figcaption>
   </figure>
 
   <h3 id="aes-choices">설계 선택과 그 한계</h3>
@@ -509,8 +528,9 @@ def decrypt_with(secret: str, ciphertext: bytes) -&gt; bytes:
     <thead><tr><th>선택</th><th>이유</th><th>트레이드오프 / 개선 여지</th></tr></thead>
     <tbody>
       <tr><td>96비트 무작위 nonce</td><td>GCM 권장 길이. 상태(카운터)를 공유할 필요가 없어 다중 워커에 안전</td><td>같은 키로 대략 2<sup>32</sup>개 이상 암호화하면 nonce 충돌 확률이 무시 못할 수준이 된다는 NIST 권고가 있지만, TOTP 비밀 수는 사용자 수 수준이라 무관하다</td></tr>
-      <tr><td>키 파생 = SHA-256 한 번</td><td>운영자가 준 임의 길이 문자열을 32바이트 키로 맞추기 위함. 최소 20자를 설정 검증에서 강제</td><td>비밀이 사람이 고른 짧은 문자열이라면 SHA-256은 늘림(stretching)이 없다. 고엔트로피 랜덤 키(<code>authelia-py crypto rand</code>)를 쓰는 것이 전제다. HKDF로 용도별 키를 분리하는 것도 가능한 개선</td></tr>
-      <tr><td>AAD 없음</td><td>단순함</td><td>암호문을 다른 행(예: 다른 사용자의 <code>secret</code>)에 복사해 붙이는 "잘라 붙이기" 공격을 막으려면 <code>table.column:username</code>을 AAD로 묶는 방법이 있다. DB 쓰기 권한이 있는 공격자 모델에서만 의미가 있다</td></tr>
+      <tr><td>키 파생 = HKDF-SHA256</td><td>운영자가 준 임의 길이 문자열에서 용도 라벨(salt·info)이 붙은 32바이트 키를 뽑는다. 다른 용도의 키와 섞이지 않고, 형식을 올릴 때 info만 바꾸면 된다. 최소 20자를 설정 검증에서 강제</td><td>HKDF는 비밀번호 KDF가 아니라 늘림(stretching)이 없다. 고엔트로피 랜덤 키(<code>authelia-py crypto rand</code>)를 쓰는 것이 전제다</td></tr>
+      <tr><td>AAD = <code>table.column \0 행 키</code></td><td>DB 쓰기 권한이 있는 공격자가 자기 TOTP 암호문(비밀을 아는 값)을 피해자 행에 복사하는 "잘라 붙이기" 공격을 막는다. 다른 컬럼으로 옮겨도 마찬가지로 복호화되지 않는다</td><td>행 키(사용자명)가 바뀌면 다시 암호화해야 한다. 레지스트리가 행 키 속성을 함께 적는 이유다</td></tr>
+      <tr><td>형식 버전 바이트</td><td>예전 형식(SHA-256 키, AAD 없음)과 구분하고 앞으로의 변경에 대비한다</td><td>예전 형식은 키 확인·교체·업그레이드 경로에서만 읽는다. 서비스 경로가 읽어 주면 AAD 결합을 우회할 수 있기 때문이다</td></tr>
       <tr><td>암호화 대상은 TOTP 비밀뿐</td><td>WebAuthn은 <em>공개</em>키만 저장하므로 비밀이 아니다. 토큰·코드는 digest만 저장</td><td>새 비밀 컬럼은 레지스트리에 등록하지 않으면 테스트가 실패한다(다음 절)</td></tr>
     </tbody>
   </table>
@@ -523,7 +543,8 @@ reaches across features: ``ENCRYPTED_COLUMNS`` is the registry of encrypted colu
 (add new ones here — ``tests/test_encryption.py`` checks it against the models).
 """
 # ...
-ENCRYPTED_COLUMNS = [(TOTPConfiguration, "secret")]</code></pre>
+# (model, encrypted attribute, row-key attribute) — AAD = column_aad("table.column", key)
+ENCRYPTED_COLUMNS = [(TOTPConfiguration, "secret", "username")]</code></pre>
   <p>
     레지스트리의 진짜 가치는 테스트에 있다. <span class="chip file">tests/test_encryption.py</span>의
     <code>test_registry_covers_every_binary_column</code>은 모든 <code>LargeBinary</code> 컬럼을 훑어, 명시적 예외
@@ -549,27 +570,30 @@ sequenceDiagram
   L->>S: ensure_key(storage_secret())
   S->>R: get_check("storage_encryption_key")
   R->>DB: SELECT encryption_checks
-  alt 검증값 있음
-    S->>S: decrypt_with(key, stored)
-    alt 복호화 실패
-      S--xL: EncryptionKeyMismatchError
-      Note over L: CRITICAL 로그 후 기동 중단
-    else 성공
-      S-->>L: OK
-    end
-  else 첫 기동 - 검증값 없음
+  alt 검증값이 v1 형식으로 풀림
+    S-->>L: OK
+  else 어떤 형식으로도 안 풀림
+    S--xL: EncryptionKeyMismatchError
+    Note over L: CRITICAL 로그 후 기동 중단
+  else 첫 기동이거나 검증값이 예전 형식
     S->>R: encrypted_values()
-    S->>S: 모든 암호화 컬럼이 이 키로 풀리는지 확인
+    S->>S: 모든 값이 이 키로 풀리는지 확인 - 예전 형식 허용
     alt 하나라도 실패
       S--xL: EncryptionKeyMismatchError
     else 전부 성공
-      S->>R: save_check(encrypt_with(key, CHECK_PLAINTEXT))
+      S->>R: rewrite_all - 모든 값과 검증값을 v1로 다시 암호화
       S-->>L: OK
     end
   end
 </pre>
     <figcaption>첫 기동에서도 "이미 저장된 데이터가 이 키로 풀리는가"를 먼저 본다. 검증값 테이블이 나중에 추가된 기존 DB를 위한 배려다.</figcaption>
   </figure>
+  <p>
+    같은 경로가 <strong>형식 업그레이드</strong>도 맡는다. 검증값이 예전 형식(SHA-256 키, AAD 없음)이면 모든 암호화 값을 HKDF 키·AAD를 쓰는 v1 형식으로 다시 암호화하고
+    검증값도 v1로 바꾼다. 하나의 트랜잭션이라 중간에 죽어도 예전 상태가 그대로 남는다. 검증값이 v1이라는 것은 "모든 값이 함께 업그레이드됐다"는 뜻이므로
+    이후 기동에서는 테이블을 훑지 않는다. 업그레이드가 끝나기 전의 값은 서비스 경로(TOTP 검증)에서 읽히지 않으므로, 업그레이드는 서버가 요청을 받기 전에 일어나야 한다.
+    <code>storage encryption check</code>는 예전 형식으로 남은 행 수를 보여 준다.
+  </p>
   <p>
     한 가지 의도적 비대칭이 있다. DB에 <em>닿지 못하면</em>(<code>StorageError</code>) 기동을 막지 않고 에러 로그만 남긴다
     (<span class="chip file">app/main.py</span> <code>verify_storage_encryption_key</code>). 마이그레이션 전이거나 DB가 잠깐 늦게 뜨는 상황에서 앱이 크래시 루프에 빠지지 않게 하고,

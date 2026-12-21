@@ -210,7 +210,7 @@
   <table class="threat-table">
     <thead><tr><th>공격 / 사고</th><th>시나리오</th><th>방어와 위치</th><th>장</th></tr></thead>
     <tbody>
-      <tr><td>DB 유출</td><td>백업 파일이 외부로 샘</td><td>토큰·링크는 digest만, OIDC는 HMAC, TOTP 비밀은 AES-GCM. 키는 DB 밖.<br><span class="chip file">app/infrastructure/crypto.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
+      <tr><td>DB 유출</td><td>백업 파일이 외부로 샘</td><td>토큰·링크는 digest만, OIDC는 HMAC, TOTP 비밀은 AES-GCM(HKDF 키, 행에 묶인 AAD). 키는 DB 밖.<br><span class="chip file">app/infrastructure/crypto.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
       <tr><td>로그 유출</td><td>접근 로그의 <code>?token=</code>·<code>?code=</code></td><td><code>RedactQueryFilter</code>, SQLAlchemy <code>hide_parameters</code>.<br><span class="chip file">app/infrastructure/log.py</span> <span class="chip file">app/infrastructure/database.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
       <tr><td>서명 키 유출</td><td>OIDC 서명 키가 새면 임의 ID 토큰 위조 가능</td><td>공개 → 전환 → 퇴역 순서의 무중단 교체.<br><span class="chip file">app/domain/oidc/services/keys.py</span></td><td><a href="08-oidc-jose.html">08</a></td></tr>
       <tr><td>저장 키 불일치</td><td>틀린 키로 기동해 데이터가 두 키로 섞임</td><td>기동 시 검증값으로 확인, 교체는 단일 트랜잭션.<br><span class="chip file">app/domain/encryption/services/encryption_service.py</span></td><td><a href="11-storage-operations.html">11</a></td></tr>
@@ -540,7 +540,8 @@ flowchart TB
   <ol>
     <li><code>LargeBinary</code> 컬럼을 모델에 추가하고 <code>default=utcnow</code> 규약을 지키며 Alembic 리비전을 만든다.</li>
     <li>레지스트리 등록 <em>전에</em> <code>uv run pytest tests/test_encryption.py</code>를 돌려 <code>test_registry_covers_every_binary_column</code>이 실패하는지 확인한다.</li>
-    <li><code>ENCRYPTED_COLUMNS</code>에 등록하고, 레포지토리에서 <code>encrypt</code>/<code>decrypt</code>를 쓰게 한다.</li>
+    <li><code>ENCRYPTED_COLUMNS</code>에 <code>(모델, 컬럼, 행 키 속성)</code>으로 등록하고, <code>encrypt</code>/<code>decrypt</code>에 <code>column_aad("테이블.컬럼", 행 키)</code>를 AAD로 넘긴다.
+      다른 행의 암호문을 복사해 넣으면 복호화가 실패하는지 테스트한다.</li>
     <li><code>storage encryption change-key</code>가 새 컬럼도 재암호화하는지 테스트를 추가한다.</li>
   </ol>
   <h3 id="ex-rate-limit">과제 2. 새 엔드포인트에 요청 수 제한 붙이기</h3>

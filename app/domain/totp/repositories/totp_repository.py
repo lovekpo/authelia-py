@@ -8,7 +8,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.totp.repositories.models.totp import TOTPConfiguration, TOTPHistory
 from app.domain.totp.schemas.totp import TOTPConfigurationSchema
+from app.infrastructure.crypto import column_aad
 from app.infrastructure.exceptions import StorageError
+
+SECRET_COLUMN = "totp_configurations.secret"
+
+
+def secret_aad(username: str) -> bytes:
+    """Associated data for a user's encrypted TOTP secret (bound to the username)."""
+    return column_aad(SECRET_COLUMN, username)
 
 
 class TOTPRepository:

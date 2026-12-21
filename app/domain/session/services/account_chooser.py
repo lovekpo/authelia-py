@@ -37,6 +37,10 @@ _MAX_DISPLAY_NAME = 64
 _MAX_SESSION_ID = 128
 
 
+# Cookies written before the v1 format no longer decrypt: the list starts empty once.
+_AAD = b"__Host-authelia_accounts"
+
+
 def _secret() -> str:
     # Purpose-bound so the list cookie never decrypts as (or with) stored data.
     return "account-chooser:" + storage_secret()
@@ -45,7 +49,7 @@ def _secret() -> str:
 def encode_accounts(accounts: list[RememberedAccountSchema]) -> str:
     rows = [[a.username, a.display_name, a.session_id] for a in accounts]
     plaintext = json.dumps(rows, separators=(",", ":")).encode()
-    return b64url(encrypt_with(_secret(), plaintext))
+    return b64url(encrypt_with(_secret(), plaintext, aad=_AAD))
 
 
 def decode_accounts(value: str | None) -> list[RememberedAccountSchema]:
@@ -54,7 +58,7 @@ def decode_accounts(value: str | None) -> list[RememberedAccountSchema]:
         return []
     try:
         raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-        plaintext = decrypt_with(_secret(), raw)
+        plaintext = decrypt_with(_secret(), raw, aad=_AAD)
         rows = json.loads(plaintext)
     except DecryptionError, binascii.Error, ValueError, UnicodeError:
         logger.info("discarding unreadable account chooser cookie")

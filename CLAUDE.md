@@ -57,7 +57,7 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
 - `app/infrastructure/` — `config`(pydantic-settings: env > SSM > YAML > .env), `database`(async
   SQLAlchemy, MySQL 기본), `redis`(단일/TLS/Sentinel 풀, `memory://` = fakeredis), `log`(text/json·파일),
   `exceptions`(도메인 예외 + HTTP 매핑),
-  `orm_registry`(모델 자동 탐색), `crypto`(AES-GCM, 토큰 digest), `templating`(Jinja2), `clock`
+  `orm_registry`(모델 자동 탐색), `crypto`(AES-GCM + HKDF·AAD, 토큰 digest), `templating`(Jinja2), `clock`
 - `app/domain/<feature>/{schemas,repositories(/models),services}` — 피처:
   `user`(백엔드·해싱·정책), `regulation`, `session`, `authorization`(규칙 엔진 + forward-auth 판정),
   `authentication`(1FA 오케스트레이션), `preference`, `identity`(재설정 링크·elevation 코드),
@@ -108,8 +108,10 @@ entrypoints(controller) →  domain.services  →  domain.repositories  →  inf
 - 인증 실패 사유(미존재/불일치/차단/비활성)는 응답으로 구분하지 않는다 — 로그에만.
 - X-Forwarded-* 헤더는 `server.trusted_proxies` 피어에서 온 경우에만 신뢰(`dependencies.client_ip`).
   uvicorn/gunicorn의 proxy headers·`--forwarded-allow-ips`는 켜지 않는다(IP 위조 경로).
-- 새 암호화 컬럼은 `encryption_repository.ENCRYPTED_COLUMNS`에 등록(테스트가 LargeBinary 컬럼과 대조).
-  기동 시 `STORAGE_ENCRYPTION_KEY`가 DB 검증값과 다르면 시작을 거부한다.
+- 새 암호화 컬럼은 `encryption_repository.ENCRYPTED_COLUMNS`에 `(모델, 컬럼, 행 키 속성)`으로 등록하고
+  (테스트가 LargeBinary 컬럼과 대조), 읽고 쓸 때 `crypto.column_aad("테이블.컬럼", 행 키)`를 AAD로 넘긴다.
+  기동 시 `STORAGE_ENCRYPTION_KEY`가 DB 검증값과 다르면 시작을 거부하고, 예전 형식 값은 그때 v1로 다시 암호화한다.
+  `allow_legacy=True`는 키 확인·교체·업그레이드 경로에서만 쓴다(서비스 경로가 읽으면 AAD 결합이 무의미해짐).
 - HTML 폼 POST는 double-submit CSRF(`web/rendering.py`). HTTPS에서는 쿠키 이름이 `__Host-authelia_csrf`라
   보호 대상 앱(형제 서브도메인)이 상위 도메인 쿠키로 토큰을 심을 수 없다. JSON API(`/api/v1`, authz 제외)의
   POST/PUT/PATCH/DELETE는 본문이 없어도 `Content-Type: application/json`이어야 한다(`json_only.py`, 415).

@@ -7,6 +7,7 @@ class EncryptedColumnReportSchema(BaseModel):
     column: str  # "table.column"
     total: int
     invalid: int  # rows the key cannot decrypt
+    legacy: int = 0  # rows still in the pre-v1 format (upgraded at the next start)
 
 
 class EncryptionReportSchema(BaseModel):
